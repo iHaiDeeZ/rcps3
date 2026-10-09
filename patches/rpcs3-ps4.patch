@@ -763,6 +763,26 @@ index 5f9eb7954..f6e3a4048 100644
  
  // Error Codes
  enum CellMicInError : u32
+diff --git a/rpcs3/Emu/Cell/Modules/cellVdec.cpp b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
+index d6471ab00..6eaa6b3dc 100644
+--- a/rpcs3/Emu/Cell/Modules/cellVdec.cpp
++++ b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
+@@ -313,6 +313,15 @@ struct vdec_context final
+ 		// Carry the AU userdata from each packet to the picture decoded from it, across the frame reordering
+ 		ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+ 
++#ifdef __ORBIS__
++		// PS4 (rcps3): FFmpeg's default is one decoding thread - enough on a desktop core, not on a 1.6 GHz
++		// Jaguar: God of War's cutscenes fell to 40 fps and their sound stuttered (v01.20). Frame threads
++		// (a little more latency, which the picture queue absorbs) and the speed-over-spec shortcuts
++		ctx->thread_count = 3;
++		ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
++		ctx->flags2 |= AV_CODEC_FLAG2_FAST;
++#endif
++
+ 		AVDictionary* opts = nullptr;
+ 
+ 		std::lock_guard lock(g_mutex_avcodec_open2);
 diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
 index 10ac8aa83..dd24f1e06 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
@@ -1676,10 +1696,10 @@ index 000000000..ab0a09bf0
 +print(f"{output}: {len(seen)} entry points")
 diff --git a/rpcs3/ps4/ps4_audio_backend.cpp b/rpcs3/ps4/ps4_audio_backend.cpp
 new file mode 100644
-index 000000000..fbe7d4330
+index 000000000..f909d2e34
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_audio_backend.cpp
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,184 @@
 +#include "stdafx.h"
 +#include "ps4_audio_backend.h"
 +#include "ps4_platform.h"
@@ -1689,6 +1709,7 @@ index 000000000..fbe7d4330
 +#include <orbis/AudioOut.h>
 +#include <orbis/libkernel.h>
 +
++#include <chrono>
 +#include <cstring>
 +#include <mutex>
 +
@@ -1815,15 +1836,45 @@ index 000000000..fbe7d4330
 +
 +	const u32 bytes = static_cast<u32>(m_buffer.size());
 +
++	// Stutter accounting: grains played while the emulator had less than a grain ready (the rest is
++	// silence), logged every 10 s when there were any
++	u64 grains = 0, short_grains = 0, missing_bytes = 0;
++	auto last_report = std::chrono::steady_clock::now();
++
 +	while (m_running)
 +	{
 +		u32 written = 0;
++		bool playing = false;
 +		{
 +			std::unique_lock lock(m_cb_mutex, std::defer_lock);
 +			if (m_playing && lock.try_lock_for(std::chrono::milliseconds(1)) && m_write_callback)
 +			{
++				playing = true;
 +				written = std::min(m_write_callback(bytes, m_buffer.data()), bytes);
 +			}
++		}
++
++		if (playing)
++		{
++			grains++;
++
++			if (written < bytes)
++			{
++				short_grains++;
++				missing_bytes += bytes - written;
++			}
++		}
++
++		if (const auto now = std::chrono::steady_clock::now(); now - last_report >= std::chrono::seconds(10))
++		{
++			if (short_grains)
++			{
++				ps4_audio_log.warning("%u of %u grains short (%.0f ms of silence inserted in 10 s)", short_grains, grains,
++					missing_bytes * 1000. / (bytes / static_cast<f64>(c_grain_frames)) / c_output_rate);
++			}
++
++			grains = short_grains = missing_bytes = 0;
++			last_report = now;
 +		}
 +
 +		// the emulator is behind (or paused): silence for the rest
