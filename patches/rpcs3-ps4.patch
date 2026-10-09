@@ -1620,10 +1620,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..882817948
+index 000000000..b59c9bb1e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,584 @@
+@@ -0,0 +1,634 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2010,6 +2010,46 @@ index 000000000..882817948
 +		ps4_trace("first start: Vulkan renderer, settings saved to %sconfig.yml", fs::get_config_dir(true).c_str());
 +	}
 +
++	// The Vulkan device's name, which RPCS3 wants as the default adapter (the desktop GUI lists the
++	// GPUs the same way); also the first test that RADV runs
++	std::string find_vulkan_adapter()
++	{
++		VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++		app.pApplicationName = "rcps3";
++		app.apiVersion = VK_API_VERSION_1_1;
++		VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++		info.pApplicationInfo = &app;
++
++		VkInstance instance = VK_NULL_HANDLE;
++		if (const VkResult r = vkCreateInstance(&info, nullptr, &instance); r != VK_SUCCESS)
++		{
++			ps4_trace("vulkan: vkCreateInstance failed (%d)", static_cast<int>(r));
++			return {};
++		}
++
++		std::string name;
++		u32 count = 0;
++		vkEnumeratePhysicalDevices(instance, &count, nullptr);
++		std::vector<VkPhysicalDevice> gpus(count);
++		vkEnumeratePhysicalDevices(instance, &count, gpus.data());
++
++		for (VkPhysicalDevice gpu : gpus)
++		{
++			VkPhysicalDeviceProperties props{};
++			vkGetPhysicalDeviceProperties(gpu, &props);
++			ps4_trace("vulkan: GPU '%s', Vulkan %u.%u.%u, driver 0x%x", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
++				VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion), props.driverVersion);
++
++			if (name.empty())
++			{
++				name = props.deviceName;
++			}
++		}
++
++		vkDestroyInstance(instance, nullptr);
++		return name;
++	}
++
 +	// launch.txt: a game to boot directly (first line), consumed once
 +	std::string take_launch_target()
 +	{
@@ -2155,8 +2195,18 @@ index 000000000..882817948
 +	Emu.SetHasGui(true);
 +	Emu.SetHeadless(false);
 +	Emu.SetUsr("00000001");
-+	Emu.SetDefaultRenderer(video_renderer::vulkan);
-+	Emu.SetSupportedRenderers({video_renderer::null, video_renderer::vulkan});
++	if (const std::string adapter = find_vulkan_adapter(); !adapter.empty())
++	{
++		Emu.SetDefaultRenderer(video_renderer::vulkan);
++		Emu.SetDefaultGraphicsAdapter(adapter);
++		Emu.SetSupportedRenderers({video_renderer::null, video_renderer::vulkan});
++	}
++	else
++	{
++		ps4_trace("vulkan: no GPU - rendering nothing (null renderer)");
++		Emu.SetDefaultRenderer(video_renderer::null);
++		Emu.SetSupportedRenderers({video_renderer::null});
++	}
 +	Emu.Init();
 +	apply_first_start_defaults();
 +
@@ -3794,7 +3844,7 @@ index 0f4149e90..948e6d797 100644
  			CTL_KERN,
  			KERN_PROC,
 diff --git a/rpcs3/util/sysinfo.cpp b/rpcs3/util/sysinfo.cpp
-index f17e274d3..5e83d3ae3 100755
+index f17e274d3..80d883d25 100755
 --- a/rpcs3/util/sysinfo.cpp
 +++ b/rpcs3/util/sysinfo.cpp
 @@ -930,10 +930,18 @@ namespace utils
@@ -3816,6 +3866,28 @@ index f17e274d3..5e83d3ae3 100755
  #ifdef ARCH_ARM64
  		u64 r = 0;
  		__asm__ volatile("mrs %0, cntfrq_el0" : "=r" (r));
+@@ -1119,6 +1127,10 @@ u64 utils::get_total_memory()
+ 	memInfo.dwLength = sizeof(memInfo);
+ 	::GlobalMemoryStatusEx(&memInfo);
+ 	return memInfo.ullTotalPhys;
++#elif defined(__ORBIS__)
++	// PS4: what an application gets - its direct memory (4.5 GiB for homebrew) plus flexible memory
++	extern usz ps4_direct_memory_size() __asm__("sceKernelGetDirectMemorySize");
++	return ps4_direct_memory_size() + (512ull << 20);
+ #else
+ 	return ::sysconf(_SC_PHYS_PAGES) * ::sysconf(_SC_PAGE_SIZE);
+ #endif
+@@ -1132,6 +1144,10 @@ u32 utils::get_thread_count()
+ 		::SYSTEM_INFO sysInfo;
+ 		::GetNativeSystemInfo(&sysInfo);
+ 		return sysInfo.dwNumberOfProcessors;
++#elif defined(__ORBIS__)
++		// PS4: an application runs on 7 of the 8 Jaguar cores (the 7th shared with the system);
++		// sysconf answered -1 here
++		return 7u;
+ #else
+ 		return ::sysconf(_SC_NPROCESSORS_ONLN);
+ #endif
 diff --git a/rpcs3/util/vm.hpp b/rpcs3/util/vm.hpp
 index 560823cb3..263da3c53 100644
 --- a/rpcs3/util/vm.hpp
