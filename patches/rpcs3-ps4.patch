@@ -2042,10 +2042,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..e48d16962
+index 000000000..1228efbfb
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,725 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2087,6 +2087,8 @@ index 000000000..e48d16962
 +#include "util/sysinfo.hpp"
 +#include "util/video_source.h"
 +#include "rpcs3_version.h"
++
++extern atomic_t<bool> g_big_picture_mode_active; // Emu/System.cpp: the game list is showing
 +
 +#include <orbis/Sysmodule.h>
 +#include <orbis/UserService.h>
@@ -2249,6 +2251,19 @@ index 000000000..e48d16962
 +				s_main_cv.notify_one();
 +				return true;
 +			}
++
++			// A game stopped (Emulator::Stop asks to quit RPCS3 without forcing it). A game booted from
++			// launch.txt had no Big Picture mode to go back to, so nothing drew the screen any more: the
++			// app looked frozen after exiting a game (v01.12). Show the game list instead; when Big Picture
++			// mode is already coming back (the game was started from it), this finds it active
++			queue_main_call([]()
++			{
++				if (!g_big_picture_mode_active && Emu.IsStopped())
++				{
++					ps4_trace("game stopped: back to Big Picture mode");
++					Emu.BootBigPictureMode();
++				}
++			}, nullptr);
 +
 +			return false;
 +		};
@@ -2433,6 +2448,24 @@ index 000000000..e48d16962
 +
 +			return true;
 +		};
++	}
++
++	// PS4 defaults v3: the game often runs below full speed here, and the desktop's 34 ms audio buffer
++	// ran dry (the game's FMOD: "LIBAUDIO DROPOUT", v01.12): a longer buffer, and time stretching to
++	// slow the sound down smoothly instead of breaking up
++	void apply_defaults_v3()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v3";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.audio.desired_buffer_duration.set(100);
++		g_cfg.audio.enable_time_stretching.set(true);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rcps3 defaults v3 written\n"));
++		ps4_trace("defaults v3: audio buffer 100 ms, time stretching on");
 +	}
 +
 +	// PS4 defaults added later, applied once to existing configurations too
@@ -2688,6 +2721,7 @@ index 000000000..e48d16962
 +	Emu.Init();
 +	apply_first_start_defaults();
 +	apply_defaults_v2();
++	apply_defaults_v3();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
