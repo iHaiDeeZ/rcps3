@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Pre-flight checks of the linked ELF (lessons from DolphinPS4/PSChrome): libraries must be imported
+# by name (a full path gives CE-41839-5), the runtime's wraps/overrides must be defined (T) rather
+# than imported, and there must be exactly one RW PT_LOAD.
+set -uo pipefail
+ELF="${1:-$HOME/rcps3-build/build/rpcs3/bin/rcps3}"
+echo "== imported libraries"; llvm-readelf-21 -d "$ELF" | grep NEEDED
+if llvm-readelf-21 -d "$ELF" | grep NEEDED | grep -q '/'; then echo "ERROR: library imported by path"; fi
+echo "== runtime symbols"
+for s in __wrap_malloc __wrap_free __wrap_mmap __wrap_clock_gettime __wrap_pthread_once getentropy \
+         ac_ps4_submit_flip vk_icdGetInstanceProcAddr vkCreateInstance vkGetInstanceProcAddr; do
+    printf '%-28s %s\n' "$s" "$(llvm-nm-21 "$ELF" | awk -v s="$s" '$NF==s{print $(NF-1)}' | head -1)"
+done
+echo "== program headers"; llvm-readelf-21 -lW "$ELF" | grep -E 'LOAD|TLS'

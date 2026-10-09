@@ -1,0 +1,4409 @@
+diff --git a/3rdparty/CMakeLists.txt b/3rdparty/CMakeLists.txt
+index b25afb883..9d2d525c3 100644
+--- a/3rdparty/CMakeLists.txt
++++ b/3rdparty/CMakeLists.txt
+@@ -97,7 +97,7 @@ add_subdirectory(yaml-cpp)
+ 
+ # OpenGL
+ 
+-if (NOT ANDROID AND NOT APPLE)
++if (NOT ANDROID AND NOT APPLE AND NOT PS4)
+ 	find_package(OpenGL REQUIRED OPTIONAL_COMPONENTS EGL)
+ 
+ 	add_library(3rdparty_opengl INTERFACE)
+@@ -124,7 +124,11 @@ add_subdirectory(stblib)
+ add_subdirectory(discord-rpc)
+ 
+ # Cubeb
+-if(USE_SYSTEM_CUBEB)
++if(PS4)
++	# PS4: sound goes out through sceAudioOut (rpcs3/ps4), no cubeb
++	add_library(3rdparty_cubeb INTERFACE)
++	add_library(3rdparty::cubeb ALIAS 3rdparty_cubeb)
++elseif(USE_SYSTEM_CUBEB)
+ 	find_package(cubeb REQUIRED GLOBAL)
+ 	message(STATUS "Using system cubeb version '${cubeb_VERSION}'")
+ 	add_library(3rdparty::cubeb ALIAS cubeb::cubeb)
+@@ -154,7 +158,14 @@ endif()
+ 
+ # Vulkan
+ set(VULKAN_TARGET 3rdparty_dummy_lib)
+-if(USE_VULKAN)
++if(USE_VULKAN AND PS4)
++	# PS4: Mesa's RADV on the GNM winsys is linked into the executable (rpcs3/ps4: ps4_link_mesa),
++	# Mesa's own Vulkan headers; the loader entry points come from rpcs3/ps4/ps4_vulkan.cpp
++	add_library(3rdparty_vulkan INTERFACE)
++	target_compile_definitions(3rdparty_vulkan INTERFACE -DHAVE_VULKAN)
++	target_include_directories(3rdparty_vulkan SYSTEM INTERFACE "${PS4_MESA_SOURCE}/include")
++	set(VULKAN_TARGET 3rdparty_vulkan)
++elseif(USE_VULKAN)
+ 	if(APPLE)
+ 		if(USE_SYSTEM_MVK)
+ 			message(STATUS "RPCS3: Using system MoltenVK")
+@@ -232,7 +243,7 @@ if(USE_SDL)
+ endif()
+ 
+ # OpenAL
+-if (NOT ANDROID)
++if (NOT ANDROID AND NOT PS4)
+ 	add_subdirectory(OpenAL EXCLUDE_FROM_ALL)
+ else()
+ 	add_library(3rdparty_openal INTERFACE)
+@@ -323,7 +334,7 @@ endif()
+ 
+ # GLEW
+ add_library(3rdparty_glew INTERFACE)
+-if(NOT MSVC AND NOT ANDROID AND NOT APPLE)
++if(NOT MSVC AND NOT ANDROID AND NOT APPLE AND NOT PS4)
+ 	find_package(GLEW REQUIRED)
+ 	target_link_libraries(3rdparty_glew INTERFACE GLEW::GLEW)
+ endif()
+diff --git a/3rdparty/hidapi/CMakeLists.txt b/3rdparty/hidapi/CMakeLists.txt
+index cdaac856b..6c7ce2dda 100644
+--- a/3rdparty/hidapi/CMakeLists.txt
++++ b/3rdparty/hidapi/CMakeLists.txt
+@@ -1,5 +1,8 @@
+ # hidapi
+-if(USE_SYSTEM_HIDAPI)
++if(PS4)
++	# PS4: the DualShock 4 comes through ScePad (rpcs3/ps4), no HID devices
++	add_library(3rdparty_hidapi INTERFACE)
++elseif(USE_SYSTEM_HIDAPI)
+ 	message(STATUS "RPCS3: using shared hidapi")
+ 	pkg_check_modules(hidapi-hidraw REQUIRED IMPORTED_TARGET hidapi-hidraw)
+ 	add_library(3rdparty_hidapi INTERFACE)
+diff --git a/3rdparty/libusb/os.cmake b/3rdparty/libusb/os.cmake
+index dc8718027..4557ac459 100644
+--- a/3rdparty/libusb/os.cmake
++++ b/3rdparty/libusb/os.cmake
+@@ -74,6 +74,14 @@ int main()
+ 			endif()
+ 		endif()
+ 	endif()
++elseif (PS4)
++	# PS4: no USB access for homebrew; libusb's null backend (no devices), POSIX threads/events
++	add_compile_definitions(PLATFORM_POSIX=1 HAVE_CLOCK_GETTIME)
++	set(PLATFORM_SRC
++		null_usb.c
++		threads_posix.c
++		events_posix.c
++	)
+ elseif (UNIX)
+ 	# Unix is for all *NIX systems including OSX
+ 	add_compile_definitions(PLATFORM_POSIX=1 HAVE_CLOCK_GETTIME)
+diff --git a/3rdparty/zstd/CMakeLists.txt b/3rdparty/zstd/CMakeLists.txt
+index bff61148c..2cfe48c71 100644
+--- a/3rdparty/zstd/CMakeLists.txt
++++ b/3rdparty/zstd/CMakeLists.txt
+@@ -9,6 +9,10 @@ else()
+   option(ZSTD_BUILD_SHARED "BUILD SHARED LIBRARIES" OFF)
+   option(ZSTD_BUILD_STATIC "BUILD STATIC LIBRARIES" ON)
+   option(ZSTD_BUILD_TESTS "BUILD TESTS" OFF)
++  if(PS4)
++    # PS4: the dictionary builder needs qsort_r, which the PS4's C library lacks (RPCS3 doesn't use it)
++    set(ZSTD_BUILD_DICTBUILDER OFF CACHE BOOL "" FORCE)
++  endif()
+ 
+   add_subdirectory(zstd/build/cmake EXCLUDE_FROM_ALL)
+   add_library(3rdparty_zstd INTERFACE)
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a30eef496..4be38c9bd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -65,6 +65,21 @@ option(BUILD_RPCS3_TESTS "Build RPCS3 unit tests." OFF)
+ option(RUN_RPCS3_TESTS "Run RPCS3 unit tests. Requires BUILD_RPCS3_TESTS" OFF)
+ option(USE_GAMEMODE "Choose whether to enable GameMode features or not." ON)
+ 
++# PS4 homebrew (rcps3): the emulator core with a native PS4 frontend in rpcs3/ps4 (VideoOut, ScePad,
++# AudioOut), Vulkan on Mesa's RADV linked in (GNM winsys), LLVM and the libraries from the port's
++# sysroot. No Qt, no desktop libraries; like the Android build, but for the PS4's FreeBSD kernel.
++if(PS4)
++    foreach(_opt USE_NATIVE_INSTRUCTIONS USE_FAUDIO USE_LIBEVDEV USE_DISCORD_RPC USE_SDL USE_LTO
++            USE_PRECOMPILED_HEADERS BUILD_LLVM USE_GAMEMODE USE_SYSTEM_OPENAL USE_SYSTEM_OPENCV
++            USE_SYSTEM_LIBUSB USE_SYSTEM_HIDAPI BUILD_RPCS3_TESTS)
++        set(${_opt} OFF CACHE BOOL "" FORCE)
++    endforeach()
++    foreach(_opt WITH_LLVM STATIC_LINK_LLVM USE_VULKAN USE_SYSTEM_ZLIB USE_SYSTEM_CURL USE_SYSTEM_FFMPEG)
++        set(${_opt} ON CACHE BOOL "" FORCE)
++    endforeach()
++    enable_language(ASM)
++endif()
++
+ set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/buildfiles/cmake")
+ 
+ include(CheckCXXCompilerFlag)
+diff --git a/Utilities/File.cpp b/Utilities/File.cpp
+index e8c7ab6e9..b9228c3b7 100644
+--- a/Utilities/File.cpp
++++ b/Utilities/File.cpp
+@@ -168,6 +168,10 @@ static fs::error to_error(DWORD e)
+ #include <sys/syscall.h>
+ #include <sys/sysmacros.h>
+ #include <linux/fs.h>
++#elif defined(__ORBIS__)
++// PS4: FreeBSD kernel, no FreeBSD disk ioctls
++#include <fstream>
++#include <sys/param.h>
+ #else
+ #include <fstream>
+ #include <sys/disk.h>
+@@ -264,7 +268,7 @@ static u64 get_raw_device_size(int fd)
+ 
+ 		return block_count * block_size;
+ 	}
+-#elif defined(__FreeBSD__) || defined(__DragonFly__)
++#elif (defined(__FreeBSD__) && !defined(__ORBIS__)) || defined(__DragonFly__)
+ 	if (off_t media_size = 0; ::ioctl(fd, DIOCGMEDIASIZE, &media_size) == 0)
+ 	{
+ 		return static_cast<u64>(media_size);
+@@ -1351,7 +1355,7 @@ bool fs::get_optical_raw_device(const std::string& path, std::string* raw_device
+ 	}
+ 
+ 	return true;
+-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
++#elif defined(__APPLE__) || (defined(__FreeBSD__) && !defined(__ORBIS__)) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+ 	// Here the path points to a mounted optical disc or to a mounted disc image (e.g. attached with "hdiutil"/"mdconfig"),
+ 	// so retrieve the device backing the filesystem it belongs to
+ 	struct ::stat file_info;
+@@ -2445,6 +2449,9 @@ std::string fs::get_executable_path()
+ {
+ #ifdef ANDROID
+ 	return g_android_executable_dir + "/dummy-rpcs3.apk";
++#elif defined(__ORBIS__)
++	// PS4: the installed package's files are mounted at /app0 (read-only)
++	return "/app0/eboot.bin";
+ #else
+ 	// Use magic static
+ 	static const std::string s_exe_path = []
+@@ -2519,6 +2526,15 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
+ {
+ #ifdef ANDROID
+ 	return g_android_config_dir;
++#elif defined(__ORBIS__)
++	// PS4 (rcps3): everything writable lives in the app's folder on the console's storage
++	static const std::string s_dir = []
++	{
++		std::string dir = "/data/rcps3/";
++		create_path(dir);
++		return dir;
++	}();
++	return s_dir;
+ #else
+ 	// Use magic static
+ 	static const std::string s_dir = []
+@@ -2617,6 +2633,14 @@ const std::string& fs::get_cache_dir()
+ {
+ #ifdef ANDROID
+ 	return g_android_cache_dir;
++#elif defined(__ORBIS__)
++	static const std::string s_dir = []
++	{
++		std::string dir = "/data/rcps3/cache/";
++		create_path(dir);
++		return dir;
++	}();
++	return s_dir;
+ #else
+ 	static const std::string s_dir = []
+ 	{
+diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
+index 322333c11..9d4ae0a23 100644
+--- a/Utilities/Thread.cpp
++++ b/Utilities/Thread.cpp
+@@ -43,8 +43,18 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
+ #endif
+ #if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+ #include <pthread_np.h>
++#ifndef __ORBIS__
+ #define cpu_set_t cpuset_t
+ #endif
++#endif
++#ifdef __ORBIS__
++// PS4: thread affinity and priority through the kernel library (libkernel declares these without
++// parameters in the OpenOrbis headers)
++#include <orbis/libkernel.h>
++using ps4_set_affinity_fn = s32 (*)(OrbisPthread, u64);
++using ps4_get_affinity_fn = s32 (*)(OrbisPthread, u64*);
++using ps4_set_prio_fn = s32 (*)(OrbisPthread, int);
++#endif
+ #include <errno.h>
+ #include <signal.h>
+ #ifndef __OpenBSD__
+@@ -64,7 +74,7 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
+ #if defined(__APPLE__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+ # include <sys/sysctl.h>
+ # include <unistd.h>
+-# if defined(__DragonFly__) || defined(__FreeBSD__)
++# if defined(__DragonFly__) || (defined(__FreeBSD__) && !defined(__ORBIS__))
+ #  include <sys/user.h>
+ # endif
+ # if defined(__OpenBSD__)
+@@ -138,7 +148,9 @@ std::string dump_useful_thread_info()
+ #ifndef _WIN32
+ bool IsDebuggerPresent()
+ {
+-#if defined(__APPLE__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
++#if defined(__ORBIS__)
++	return false;
++#elif defined(__APPLE__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+ 	int mib[] = {
+ 		CTL_KERN,
+ 		KERN_PROC,
+@@ -2522,7 +2534,13 @@ const bool s_exception_handler_set = []() -> bool
+ 
+ #else
+ 
+-static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
++#ifdef __ORBIS__
++// PS4 (rcps3): port/ps4_crashlog.cpp's handlers, installed before RPCS3's (constructor priority 101).
++// A fault RPCS3 can't handle goes on to them: crash.log gets the registers and every thread's stack.
++static struct ::sigaction s_ps4_previous_segv{}, s_ps4_previous_bus{};
++#endif
++
++static void signal_handler([[maybe_unused]] int sig, siginfo_t* info, void* uct) noexcept
+ {
+ 	ucontext_t* context = static_cast<ucontext_t*>(uct);
+ 
+@@ -2651,6 +2669,13 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+ 	sys_log.notice("\n%s", dump_useful_thread_info());
+ 	logs::listener::sync_all();
+ 
++#ifdef __ORBIS__
++	if (const auto& previous = sig == SIGBUS ? s_ps4_previous_bus : s_ps4_previous_segv; (previous.sa_flags & SA_SIGINFO) && previous.sa_sigaction)
++	{
++		previous.sa_sigaction(sig, info, uct);
++	}
++#endif
++
+ 	if (IsDebuggerPresent())
+ 	{
+ 		// Convert to SIGTRAP
+@@ -2692,13 +2717,21 @@ const bool s_exception_handler_set = []() -> bool
+ 	sigemptyset(&sa.sa_mask);
+ 	sa.sa_sigaction = signal_handler;
+ 
++#ifdef __ORBIS__
++	// PS4: on the signal stack every thread gets (port/ps4_runtime.cpp), so a thread out of stack
++	// still reports; writes to read-only direct memory may raise SIGBUS (DeCast-S4)
++	sa.sa_flags |= SA_ONSTACK;
++	::sigaction(SIGSEGV, nullptr, &s_ps4_previous_segv);
++	::sigaction(SIGBUS, nullptr, &s_ps4_previous_bus);
++#endif
++
+ 	if (::sigaction(SIGSEGV, &sa, NULL) == -1)
+ 	{
+ 		std::fprintf(stderr, "sigaction(SIGSEGV) failed (%d).\n", errno);
+ 		std::abort();
+ 	}
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__ORBIS__)
+ 	if (::sigaction(SIGBUS, &sa, NULL) == -1)
+ 	{
+ 		std::fprintf(stderr, "sigaction(SIGBUS) failed (%d).\n", errno);
+@@ -3843,6 +3876,11 @@ void thread_ctrl::set_native_priority(int priority)
+ 	{
+ 		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
+ 	}
++#elif defined(__ORBIS__)
++	// PS4: 256 (highest) .. 767 (lowest), applications run at 700 (Crema: busy emulation threads
++	// at 650, background compilers at 767)
++	const int native_priority = priority > 0 ? 650 : priority < 0 ? 767 : 700;
++	reinterpret_cast<ps4_set_prio_fn>(&scePthreadSetprio)(scePthreadSelf(), native_priority);
+ #else
+ 	int policy;
+ 	struct sched_param param;
+@@ -3874,6 +3912,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+ 		}
+ 
+ 		return res;
++#elif defined(__ORBIS__)
++		// PS4: the cores an application may use (the 7th is shared with the system)
++		return u64{0x7f};
+ #else
+ 		// Assume it's called from the main thread (this is a bit shaky)
+ 		return thread_ctrl::get_thread_affinity_mask();
+@@ -3900,6 +3941,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+ 	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
+ 	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
+ 	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
++#elif defined(__ORBIS__)
++	if (!mask)
++	{
++		// Reset affinity mask
++		mask = process_affinity_mask;
++	}
++
++	if (const s32 err = reinterpret_cast<ps4_set_affinity_fn>(&scePthreadSetaffinity)(scePthreadSelf(), mask & process_affinity_mask))
++	{
++		sig_log.error("Failed to set thread affinity 0x%x: error 0x%x.", mask, err);
++	}
+ #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
+ 	if (!mask)
+ 	{
+@@ -3952,6 +4004,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+ 
+ 	sig_log.error("Failed to get thread affinity mask.");
+ 	return 0;
++#elif defined(__ORBIS__)
++	u64 mask = 0;
++	if (const s32 err = reinterpret_cast<ps4_get_affinity_fn>(&scePthreadGetaffinity)(scePthreadSelf(), &mask))
++	{
++		sig_log.error("Failed to get thread affinity mask: error 0x%x.", err);
++		return 0;
++	}
++
++	return mask;
+ #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
+ 	cpu_set_t cs;
+ 	CPU_ZERO(&cs);
+@@ -4005,6 +4066,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+ #elif defined(__APPLE__)
+ 	saddr = pthread_get_stackaddr_np(pthread_self());
+ 	ssize = pthread_get_stacksize_np(pthread_self());
++#elif defined(__ORBIS__)
++	pthread_attr_t attr;
++	pthread_attr_init(&attr);
++	pthread_attr_get_np(pthread_self(), &attr);
++	pthread_attr_getstack(&attr, &saddr, &ssize);
++	pthread_attr_destroy(&attr);
+ #else
+ 	pthread_attr_t attr;
+ 	pthread_attr_get_np(pthread_self(), &attr);
+diff --git a/Utilities/stack_trace.cpp b/Utilities/stack_trace.cpp
+index 5a5381193..ee895b713 100644
+--- a/Utilities/stack_trace.cpp
++++ b/Utilities/stack_trace.cpp
+@@ -7,7 +7,7 @@
+ #define DBGHELP_TRANSLATE_TCHAR
+ #include <DbgHelp.h>
+ #include <codecvt>
+-#else
++#elif !defined(__ORBIS__)	// PS4: no backtrace(); crash reports come from port/ps4_crashlog.cpp
+ #include <execinfo.h>
+ #endif
+ 
+@@ -173,7 +173,7 @@ namespace utils
+ 	std::vector<void*> get_backtrace(int max_depth)
+ 	{
+ 		std::vector<void*> result(max_depth);
+-#ifndef ANDROID
++#if !defined(ANDROID) && !defined(__ORBIS__)
+ 		int depth = backtrace(result.data(), max_depth);
+ 		result.resize(depth);
+ #endif
+@@ -183,7 +183,7 @@ namespace utils
+ 	std::vector<std::string> get_backtrace_symbols(const std::vector<void*>& stack)
+ 	{
+ 		std::vector<std::string> result;
+-#ifndef ANDROID
++#if !defined(ANDROID) && !defined(__ORBIS__)
+ 		result.reserve(stack.size());
+ 
+ 		const auto symbols = backtrace_symbols(stack.data(), static_cast<int>(stack.size()));
+diff --git a/buildfiles/cmake/ConfigureCompiler.cmake b/buildfiles/cmake/ConfigureCompiler.cmake
+index 2e200e25c..9ca7d13c9 100644
+--- a/buildfiles/cmake/ConfigureCompiler.cmake
++++ b/buildfiles/cmake/ConfigureCompiler.cmake
+@@ -31,7 +31,9 @@ else()
+ 
+ 	add_compile_options(-Wall)
+ 	add_compile_options(-fno-exceptions)
+-	add_compile_options(-fstack-protector)
++	if(NOT PS4)	# PS4: no __stack_chk_guard in the OpenOrbis runtime
++		add_compile_options(-fstack-protector)
++	endif()
+ 
+ 	if(USE_NATIVE_INSTRUCTIONS AND COMPILER_SUPPORTS_MARCH_NATIVE)
+ 		add_compile_options(-march=native)
+@@ -94,9 +96,13 @@ else()
+ 	endif()
+ 
+ 	# Note that this refers to binary size optimization during linking, it differs from optimization compiler level
+-	add_link_options(-Wl,-O2)
++	if(NOT PS4)	# PS4: the toolchain calls ld.lld directly (no compiler driver), no -Wl, options
++		add_link_options(-Wl,-O2)
++	endif()
+ 
+-	if(NOT APPLE AND NOT WIN32)
++	if(PS4)
++		# Linked statically with Mesa, which has no LLVM in it: nothing to hide
++	elseif(NOT APPLE AND NOT WIN32)
+ 		# This hides our LLVM from mesa's LLVM, otherwise we get some unresolvable conflicts.
+ 		add_link_options(-Wl,--exclude-libs,ALL)
+ 	elseif(WIN32)
+diff --git a/rpcs3/CMakeLists.txt b/rpcs3/CMakeLists.txt
+index f53c6844b..be0d39278 100644
+--- a/rpcs3/CMakeLists.txt
++++ b/rpcs3/CMakeLists.txt
+@@ -23,7 +23,7 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
+     endif()
+ endif()
+ 
+-if (NOT ANDROID)
++if (NOT ANDROID AND NOT PS4)
+     # Qt
+     # finds Qt libraries and setups custom commands for MOC and UIC
+     # Must be done here because generated MOC and UIC targets cant
+@@ -34,13 +34,16 @@ endif()
+ # subdirectories
+ add_subdirectory(Emu)
+ 
+-if (NOT ANDROID)
++if (NOT ANDROID AND NOT PS4)
+     add_subdirectory(rpcs3qt)
+ endif()
+ 
+ gen_git_version(${CMAKE_CURRENT_SOURCE_DIR})
+ 
+-if (NOT ANDROID)
++if (PS4)
++    # rcps3: the PS4 frontend and eboot.bin
++    add_subdirectory(ps4)
++elseif (NOT ANDROID)
+     # Build rpcs3_lib
+     add_library(rpcs3_lib STATIC)
+ 
+diff --git a/rpcs3/Emu/CMakeLists.txt b/rpcs3/Emu/CMakeLists.txt
+index 018e9d11b..e0bc1b9c2 100644
+--- a/rpcs3/Emu/CMakeLists.txt
++++ b/rpcs3/Emu/CMakeLists.txt
+@@ -70,6 +70,7 @@ target_sources(rpcs3_emu PRIVATE
+     ../util/logs.cpp
+     ../util/yaml.cpp
+     ../util/vm_native.cpp
++    ../util/vm_native_ps4.cpp
+     ../util/dyn_lib.cpp
+     ../util/sysinfo.cpp
+     ../util/cpu_stats.cpp
+@@ -152,10 +153,15 @@ target_sources(rpcs3_emu PRIVATE
+     Audio/audio_utils.cpp
+     Audio/AudioDumper.cpp
+     Audio/AudioBackend.cpp
+-    Audio/Cubeb/CubebBackend.cpp
+-    Audio/Cubeb/cubeb_enumerator.cpp
+ )
+ 
++if(NOT PS4)	# PS4: sceAudioOut backend in rpcs3/ps4
++    target_sources(rpcs3_emu PRIVATE
++        Audio/Cubeb/CubebBackend.cpp
++        Audio/Cubeb/cubeb_enumerator.cpp
++    )
++endif()
++
+ if(USE_FAUDIO)
+     find_package(SDL3)
+     if(SDL3_FOUND AND SDL3_VERSION VERSION_GREATER_EQUAL 3.2.0)
+@@ -587,7 +593,7 @@ target_sources(rpcs3_emu PRIVATE
+     RSX/Utils/rsx_utils.cpp
+ )
+ 
+-if(NOT ANDROID AND NOT APPLE)
++if(NOT ANDROID AND NOT APPLE AND NOT PS4)
+     target_sources(rpcs3_emu PRIVATE
+         RSX/GL/GLCommonDecompiler.cpp
+         RSX/GL/GLCompute.cpp
+@@ -680,7 +686,7 @@ if(TARGET 3rdparty_vulkan)
+     endif()
+ endif()
+ 
+-if(NOT WIN32)
++if(NOT WIN32 AND NOT PS4)	# PS4: ld.lld is called directly and rejects -pthread (libkernel has pthreads)
+     set(THREADS_PREFER_PTHREAD_FLAG ON)
+ endif()
+ find_package(Threads REQUIRED)
+diff --git a/rpcs3/Emu/Cell/Modules/cellMic.h b/rpcs3/Emu/Cell/Modules/cellMic.h
+index 5f9eb7954..f6e3a4048 100644
+--- a/rpcs3/Emu/Cell/Modules/cellMic.h
++++ b/rpcs3/Emu/Cell/Modules/cellMic.h
+@@ -4,7 +4,14 @@
+ #include "Utilities/mutex.h"
+ #include "Emu/system_config_types.h"
+ 
++#ifndef WITHOUT_OPENAL
+ #include "alc.h"
++#else
++// Without OpenAL (PS4: no microphone input): the types the declarations below use
++struct ALCdevice;
++using ALCenum = int;
++inline const char* alcGetString(ALCdevice*, ALCenum) { return "no OpenAL"; }
++#endif
+ 
+ // Error Codes
+ enum CellMicInError : u32
+diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
+index 10ac8aa83..dd24f1e06 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
+@@ -2027,6 +2027,12 @@ void rsxaudio_periodic_tmr::sched_timer()
+ 		handle[TIMER_ID].flags = (handle[TIMER_ID].flags & ~EV_ENABLE) | EV_DISABLE;
+ 	}
+ 	ensure(kevent(kq, &handle[TIMER_ID], 1, nullptr, 0, nullptr) >= 0);
++#elif defined(__ORBIS__)
++	{
++		std::lock_guard lock(ps4_mutex);
++		ps4_deadline_us = interval ? static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) + interval : 0;
++	}
++	ps4_cv.notify_all();
+ #else
+ #error "Implement"
+ #endif
+@@ -2062,6 +2068,13 @@ void rsxaudio_periodic_tmr::cancel_timer_unlocked()
+ 	{
+ 		ensure(kevent(kq, &handle[TIMER_ID], 1, nullptr, 0, nullptr) >= 0);
+ 	}
++#elif defined(__ORBIS__)
++	{
++		std::lock_guard lock(ps4_mutex);
++		ps4_deadline_us = 0;
++		ps4_cancel = ps4_cancel || in_wait;
++	}
++	ps4_cv.notify_all();
+ #else
+ #error "Implement"
+ #endif
+@@ -2076,6 +2089,9 @@ void rsxaudio_periodic_tmr::reset_cancel_flag()
+ 	[[maybe_unused]] const auto nread = read(cancel_event, &tmp_buf, sizeof(tmp_buf));
+ #elif defined(BSD) || defined(__APPLE__)
+ 	// Cancel event is reset automatically
++#elif defined(__ORBIS__)
++	std::lock_guard lock(ps4_mutex);
++	ps4_cancel = false;
+ #else
+ #error "Implement"
+ #endif
+@@ -2108,6 +2124,7 @@ rsxaudio_periodic_tmr::rsxaudio_periodic_tmr()
+ 	EV_SET(&handle[CANCEL_ID], CANCEL_ID, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_FFNOP, 0, nullptr);
+ 	ensure(kevent(kq, &handle[CANCEL_ID], 1, nullptr, 0, nullptr) >= 0);
+ 	handle[CANCEL_ID].fflags |= NOTE_TRIGGER;
++#elif defined(__ORBIS__)
+ #else
+ #error "Implement"
+ #endif
+@@ -2124,6 +2141,7 @@ rsxaudio_periodic_tmr::~rsxaudio_periodic_tmr()
+ 	close(cancel_event);
+ #elif defined(BSD) || defined(__APPLE__)
+ 	close(kq);
++#elif defined(__ORBIS__)
+ #else
+ #error "Implement"
+ #endif
+@@ -2221,6 +2239,30 @@ rsxaudio_periodic_tmr::wait_result rsxaudio_periodic_tmr::wait(const std::functi
+ 				}
+ 			}
+ 		}
++#elif defined(__ORBIS__)
++		{
++			std::unique_lock ps4_lock(ps4_mutex);
++
++			for (;;)
++			{
++				if (ps4_cancel)
++				{
++					ps4_cancel = false; // as the BSD cancel event, reset once seen
++					wait_canceled = true;
++					break;
++				}
++
++				const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++				if (ps4_deadline_us && now >= ps4_deadline_us)
++				{
++					ps4_deadline_us = 0; // one-shot
++					break;
++				}
++
++				// timed even when not armed: a signal can make a PS4 condition variable lose its wakeup
++				ps4_cv.wait_for(ps4_lock, std::chrono::microseconds(ps4_deadline_us ? std::min<u64>(ps4_deadline_us - now, 100'000) : 100'000));
++			}
++		}
+ #else
+ #error "Implement"
+ #endif
+diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h
+index 58015352f..bb52ff6e0 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h
++++ b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h
+@@ -1,5 +1,9 @@
+ #pragma once
+ 
++#ifdef __ORBIS__
++#include <condition_variable>
++#include <mutex>
++#endif
+ #include "sys_sync.h"
+ #include "sys_event.h"
+ #include "Utilities/simple_ringbuf.h"
+@@ -267,6 +271,12 @@ private:
+ 
+ 	int kq{};
+ 	struct kevent handle[2]{};
++#elif defined(__ORBIS__)
++	// PS4 (rcps3): a one-shot deadline and a cancel flag, waited on with a condition variable
++	std::mutex ps4_mutex;
++	std::condition_variable ps4_cv;
++	u64 ps4_deadline_us = 0; // steady clock, 0: not armed
++	bool ps4_cancel = false;
+ #else
+ #error "Implement"
+ #endif
+diff --git a/rpcs3/Emu/Io/pad_config.h b/rpcs3/Emu/Io/pad_config.h
+index 86779c085..8b7f467a4 100644
+--- a/rpcs3/Emu/Io/pad_config.h
++++ b/rpcs3/Emu/Io/pad_config.h
+@@ -174,10 +174,18 @@ struct cfg_player final : cfg::node
+ 
+ struct cfg_input final : cfg::node
+ {
++#ifdef __ORBIS__
++	// PS4 (rcps3): the signed-in users' DualShock 4s (rpcs3/ps4/ps4_pad_handler.cpp)
++	cfg_player player1{ this, "Player 1 Input", pad_handler::ds4 };
++	cfg_player player2{ this, "Player 2 Input", pad_handler::ds4 };
++	cfg_player player3{ this, "Player 3 Input", pad_handler::ds4 };
++	cfg_player player4{ this, "Player 4 Input", pad_handler::ds4 };
++#else
+ 	cfg_player player1{ this, "Player 1 Input", pad_handler::null };
+ 	cfg_player player2{ this, "Player 2 Input", pad_handler::null };
+ 	cfg_player player3{ this, "Player 3 Input", pad_handler::null };
+ 	cfg_player player4{ this, "Player 4 Input", pad_handler::null };
++#endif
+ 	cfg_player player5{ this, "Player 5 Input", pad_handler::null };
+ 	cfg_player player6{ this, "Player 6 Input", pad_handler::null };
+ 	cfg_player player7{ this, "Player 7 Input", pad_handler::null };
+diff --git a/rpcs3/Emu/Memory/vm.cpp b/rpcs3/Emu/Memory/vm.cpp
+index 92d3b45d8..694a53f60 100644
+--- a/rpcs3/Emu/Memory/vm.cpp
++++ b/rpcs3/Emu/Memory/vm.cpp
+@@ -40,7 +40,13 @@ namespace vm
+ 	}
+ 
+ 	// Emulated virtual memory
++#ifdef __ORBIS__
++	// PS4: libkernel puts its own objects around 0x200000000 without checking the address space;
++	// keep the emulated memory far above it
++	u8* const g_base_addr = memory_reserve_4GiB(reinterpret_cast<void*>(0x10'0000'0000), 0x2'0000'0000, true);
++#else
+ 	u8* const g_base_addr = memory_reserve_4GiB(reinterpret_cast<void*>(0x2'0000'0000), 0x2'0000'0000, true);
++#endif
+ 
+ 	// Unprotected virtual memory mirror
+ 	u8* const g_sudo_addr = g_base_addr + 0x1'0000'0000;
+@@ -49,7 +55,12 @@ namespace vm
+ 	u8* const g_exec_addr = memory_reserve_4GiB(g_sudo_addr, 0x300000000);
+ 
+ 	// Hooks for memory R/W interception (default: zero offset to some function with only ret instructions)
++#ifdef __ORBIS__
++	// PS4: no 32 GiB copy-on-write mapping (no sparse files, no overcommit); nothing reads it
++	u8* const g_hook_addr = g_exec_addr;
++#else
+ 	u8* const g_hook_addr = memory_reserve_4GiB(g_exec_addr, 0x800000000);
++#endif
+ 
+ 	// Stats for debugging
+ 	u8* const g_stat_addr = memory_reserve_4GiB(g_hook_addr);
+@@ -2306,7 +2317,9 @@ namespace vm
+ 
+ 	inline namespace ps3_
+ 	{
++#ifndef __ORBIS__
+ 		static utils::shm s_hook{0x800000000, ""};
++#endif
+ 
+ 		void init()
+ 		{
+@@ -2345,7 +2358,9 @@ namespace vm
+ #ifdef _WIN32
+ 			utils::memory_release(g_hook_addr, 0x800000000);
+ #endif
++#ifndef __ORBIS__
+ 			ensure(s_hook.map(g_hook_addr, utils::protection::rw, true));
++#endif
+ 		}
+ 	}
+ 
+@@ -2372,7 +2387,7 @@ namespace vm
+ #ifdef _WIN32
+ 		s_hook.unmap(g_hook_addr);
+ 		ensure(utils::memory_reserve(0x800000000, g_hook_addr));
+-#else
++#elif !defined(__ORBIS__)
+ 		utils::memory_decommit(g_hook_addr, 0x800000000);
+ #endif
+ 
+diff --git a/rpcs3/Emu/NP/np_handler.cpp b/rpcs3/Emu/NP/np_handler.cpp
+index c7346061a..77eb095d0 100644
+--- a/rpcs3/Emu/NP/np_handler.cpp
++++ b/rpcs3/Emu/NP/np_handler.cpp
+@@ -38,7 +38,7 @@
+ #endif
+ #endif
+ 
+-#if defined(__FreeBSD__) || defined(__APPLE__)
++#if (defined(__FreeBSD__) && !defined(__ORBIS__)) || defined(__APPLE__)
+ #include <ifaddrs.h>
+ #include <net/if_dl.h>
+ #endif
+@@ -621,7 +621,10 @@ namespace np
+ 			return true;
+ 		}
+ 
+-#if defined(__FreeBSD__) || defined(__APPLE__)
++#if defined(__ORBIS__)
++		// PS4: no interface list for homebrew; RPCS3 then derives the address from the PSID
++		return false;
++#elif defined(__FreeBSD__) || defined(__APPLE__)
+ 		ifaddrs* ifap;
+ 
+ 		if (getifaddrs(&ifap) == 0)
+diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
+index c1db90ad0..9432215a8 100644
+--- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
++++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
+@@ -155,7 +155,13 @@ void VKGSRender::present(vk::frame_context_t *ctx)
+ 
+ 	if (!swapchain_unavailable)
+ 	{
++#ifdef __ORBIS__
++		// PS4 (rcps3/ps4_vulkan.cpp): one in-order queue and the flip is queued behind the frame's
++		// commands; no semaphores (a submit that only signals one fails there - Crema)
++		switch (VkResult error = m_swapchain->present(VK_NULL_HANDLE, ctx->present_image))
++#else
+ 		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
++#endif
+ 		{
+ 		case VK_SUCCESS:
+ 			break;
+@@ -221,6 +227,13 @@ void VKGSRender::queue_swap_request()
+ 		m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
+ 		close_and_submit_command_buffer();
+ 	}
++#ifdef __ORBIS__
++	else if (true)
++	{
++		// PS4: acquire waited on the CPU for the image to leave the screen; no semaphores
++		close_and_submit_command_buffer();
++	}
++#endif
+ 	else
+ 	{
+ 		close_and_submit_command_buffer(nullptr,
+@@ -592,7 +605,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+ 	ensure(m_current_frame->swap_command_buffer == nullptr);
+ 
+ 	u64 timeout = m_swapchain->get_swap_image_count() <= 2? 0ull: 100000000ull;
++#ifdef __ORBIS__
++	while (VkResult status = m_swapchain->acquire_next_swapchain_image(VK_NULL_HANDLE, timeout, &m_current_frame->present_image))
++#else
+ 	while (VkResult status = m_swapchain->acquire_next_swapchain_image(m_current_frame->acquire_signal_semaphore, timeout, &m_current_frame->present_image))
++#endif
+ 	{
+ 		switch (status)
+ 		{
+diff --git a/rpcs3/Emu/RSX/VK/vkutils/instance.cpp b/rpcs3/Emu/RSX/VK/vkutils/instance.cpp
+index e59c24948..5c43bce80 100644
+--- a/rpcs3/Emu/RSX/VK/vkutils/instance.cpp
++++ b/rpcs3/Emu/RSX/VK/vkutils/instance.cpp
+@@ -158,6 +158,9 @@ namespace vk
+ 			extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+ #elif defined(__APPLE__)
+ 			extensions.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
++#elif defined(__ORBIS__)
++			// PS4: VideoOut behind VK_EXT_headless_surface (rpcs3/ps4/ps4_vulkan.cpp)
++			extensions.push_back(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME);
+ #else
+ 			bool found_surface_ext = false;
+ #ifdef HAVE_X11
+diff --git a/rpcs3/Emu/RSX/VK/vkutils/swapchain.h b/rpcs3/Emu/RSX/VK/vkutils/swapchain.h
+index f5128fc48..410850cbc 100644
+--- a/rpcs3/Emu/RSX/VK/vkutils/swapchain.h
++++ b/rpcs3/Emu/RSX/VK/vkutils/swapchain.h
+@@ -4,6 +4,8 @@
+ #include "swapchain_win32.hpp"
+ #elif defined (ANDROID)
+ #include "swapchain_android.hpp"
++#elif defined (__ORBIS__)
++#include "swapchain_ps4.hpp"
+ #elif defined (__APPLE__)
+ #include "swapchain_macos.hpp"
+ #else // Both linux and BSD families
+diff --git a/rpcs3/Emu/RSX/VK/vkutils/swapchain_ps4.hpp b/rpcs3/Emu/RSX/VK/vkutils/swapchain_ps4.hpp
+new file mode 100644
+index 000000000..5f6cd928a
+--- /dev/null
++++ b/rpcs3/Emu/RSX/VK/vkutils/swapchain_ps4.hpp
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include "swapchain_core.h"
++
++namespace vk
++{
++#if defined(__ORBIS__)
++	// PS4 (rcps3): the WSI swapchain on a headless surface; rpcs3/ps4/ps4_vulkan.cpp implements
++	// VK_EXT_headless_surface and VK_KHR_swapchain on VideoOut over the linked-in RADV.
++	using swapchain_PS4 = native_swapchain_base;
++	using swapchain_NATIVE = swapchain_PS4;
++
++	[[maybe_unused]] static
++	VkSurfaceKHR make_WSI_surface(VkInstance vk_instance, display_handle_t /*window_handle*/, WSI_config* /*config*/)
++	{
++		VkSurfaceKHR result = VK_NULL_HANDLE;
++
++		VkHeadlessSurfaceCreateInfoEXT createInfo = {};
++		createInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
++
++		const auto create_surface = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(vkGetInstanceProcAddr(vk_instance, "vkCreateHeadlessSurfaceEXT"));
++		CHECK_RESULT(create_surface(vk_instance, &createInfo, nullptr, &result));
++		return result;
++	}
++#endif
++}
+diff --git a/rpcs3/Emu/RSX/display.h b/rpcs3/Emu/RSX/display.h
+index 191a111e7..fdc5e7135 100644
+--- a/rpcs3/Emu/RSX/display.h
++++ b/rpcs3/Emu/RSX/display.h
+@@ -19,6 +19,8 @@ using Window  = unsigned long;
+ using display_handle_t = HWND;
+ #elif defined(__APPLE__)
+ using display_handle_t = void*; // NSView
++#elif defined(__ORBIS__)
++using display_handle_t = void*; // PS4: VideoOut, opened by the swapchain (rpcs3/ps4/ps4_vulkan.cpp)
+ #else
+ #include <variant>
+ using display_handle_t = std::variant<
+diff --git a/rpcs3/Emu/title.cpp b/rpcs3/Emu/title.cpp
+index 62306f072..916939f3a 100644
+--- a/rpcs3/Emu/title.cpp
++++ b/rpcs3/Emu/title.cpp
+@@ -5,7 +5,7 @@
+ #include "util/sysinfo.hpp"
+ #include "Emu/system_config.h"
+ 
+-#if !(defined(__ANDROID__) || defined(__APPLE__))
++#if !(defined(__ANDROID__) || defined(__APPLE__) || defined(__ORBIS__))
+ #include "Emu/RSX/GL/glutils/capabilities.h"
+ #endif
+ 
+@@ -84,7 +84,7 @@ namespace rpcs3
+ 						title_string += "null";
+ 						break;
+ 					case video_renderer::opengl:
+-#if !(defined(__ANDROID__) || defined(__APPLE__))
++#if !(defined(__ANDROID__) || defined(__APPLE__) || defined(__ORBIS__))
+ 						title_string += gl::get_device_name();
+ #else
+ 						title_string += "OpenGL GPU";
+diff --git a/rpcs3/Input/pad_thread.cpp b/rpcs3/Input/pad_thread.cpp
+index 6d9e4e939..6857f003e 100644
+--- a/rpcs3/Input/pad_thread.cpp
++++ b/rpcs3/Input/pad_thread.cpp
+@@ -1,11 +1,16 @@
+ #include "stdafx.h"
+ #include "pad_thread.h"
+ #include "product_info.h"
++#ifdef __ORBIS__
++// PS4 (rcps3): the DualShock 4s through ScePad; no HID devices
++#include "ps4/ps4_pad_handler.h"
++#else
+ #include "ds3_pad_handler.h"
+ #include "ds4_pad_handler.h"
+ #include "dualsense_pad_handler.h"
+ #include "skateboard_pad_handler.h"
+ #include "ps_move_handler.h"
++#endif
+ #ifdef _WIN32
+ #include "xinput_pad_handler.h"
+ #include "mm_joystick_handler.h"
+@@ -15,7 +20,7 @@
+ #ifdef HAVE_SDL3
+ #include "sdl_pad_handler.h"
+ #endif
+-#ifndef ANDROID
++#if !defined(ANDROID) && !defined(__ORBIS__)
+ #include "keyboard_pad_handler.h"
+ #endif
+ #include "Emu/Io/Null/NullPadHandler.h"
+@@ -154,7 +159,7 @@ void pad_thread::Init()
+ 
+ 	input_log.trace("Using pad config:\n%s", g_cfg_input);
+ 
+-#ifndef ANDROID
++#if !defined(ANDROID) && !defined(__ORBIS__)
+ 	std::shared_ptr<keyboard_pad_handler> keyptr;
+ #endif
+ 
+@@ -177,7 +182,7 @@ void pad_thread::Init()
+ 		{
+ 			if (handler_type == pad_handler::keyboard)
+ 			{
+-#ifndef ANDROID
++#if !defined(ANDROID) && !defined(__ORBIS__)
+ 				keyptr = std::make_shared<keyboard_pad_handler>();
+ 				keyptr->moveToThread(static_cast<QThread*>(m_curthread));
+ 				keyptr->SetTargetWindow(static_cast<QWindow*>(m_curwindow));
+@@ -857,11 +862,20 @@ std::shared_ptr<PadHandlerBase> pad_thread::GetHandler(pad_handler type)
+ 	case pad_handler::null:
+ 		return std::make_shared<NullPadHandler>();
+ 	case pad_handler::keyboard:
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(__ORBIS__)
+ 		return std::make_shared<NullPadHandler>();
+ #else
+ 		return std::make_shared<keyboard_pad_handler>();
+ #endif
++#ifdef __ORBIS__
++	case pad_handler::ds4:
++		return std::make_shared<ps4_pad_handler>();
++	case pad_handler::ds3:
++	case pad_handler::dualsense:
++	case pad_handler::skateboard:
++	case pad_handler::move:
++		return std::make_shared<NullPadHandler>();
++#else
+ 	case pad_handler::ds3:
+ 		return std::make_shared<ds3_pad_handler>();
+ 	case pad_handler::ds4:
+@@ -872,6 +886,7 @@ std::shared_ptr<PadHandlerBase> pad_thread::GetHandler(pad_handler type)
+ 		return std::make_shared<skateboard_pad_handler>();
+ 	case pad_handler::move:
+ 		return std::make_shared<ps_move_handler>();
++#endif
+ #ifdef _WIN32
+ 	case pad_handler::xinput:
+ 		return std::make_shared<xinput_pad_handler>();
+diff --git a/rpcs3/ps4/CMakeLists.txt b/rpcs3/ps4/CMakeLists.txt
+new file mode 100644
+index 000000000..27e13d812
+--- /dev/null
++++ b/rpcs3/ps4/CMakeLists.txt
+@@ -0,0 +1,50 @@
++# rcps3: RPCS3 on PS4 homebrew. Built with the rcps3 toolchain (toolchain/ps4-rcps3.cmake,
++# ps4-love-style.cmake: PS4_RUNTIME_SOURCES, ps4_link_mesa, ps4_add_eboot).
++
++# The Vulkan loader's entry points over the linked-in RADV, from Mesa's headers
++set(PS4_VK_ENTRYPOINTS ${CMAKE_CURRENT_BINARY_DIR}/ps4_vk_entrypoints.inc)
++add_custom_command(
++    OUTPUT ${PS4_VK_ENTRYPOINTS}
++    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/gen_vk_entrypoints.py
++            ${PS4_MESA_SOURCE}/include/vulkan/vulkan_core.h ${PS4_VK_ENTRYPOINTS}
++    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gen_vk_entrypoints.py ${PS4_MESA_SOURCE}/include/vulkan/vulkan_core.h
++    VERBATIM)
++
++add_executable(rcps3
++    ps4_main.cpp
++    ps4_audio_backend.cpp
++    ps4_firmware.cpp
++    ps4_gs_frame.cpp
++    ps4_pad_handler.cpp
++    ps4_stubs.cpp
++    ps4_tls_init.c
++    ps4_vulkan.cpp
++    ${PS4_VK_ENTRYPOINTS}
++    ../rpcs3_version.cpp
++    ../Input/pad_thread.cpp
++    ../Input/product_info.cpp
++    ../Input/ps_move_config.cpp
++    ../Input/ps_move_tracker.cpp
++    ${PS4_RUNTIME_SOURCES})
++
++# The PS4 runtime (port/, shared with Crema and DeCast-S4) isn't written to RPCS3's warning rules
++# (and uses exceptions, which RPCS3 turns off)
++set_source_files_properties(${PS4_RUNTIME_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-Wno-error;-fexceptions")
++
++target_include_directories(rcps3 PRIVATE
++    ${CMAKE_CURRENT_SOURCE_DIR}
++    ${CMAKE_CURRENT_BINARY_DIR}
++    # QObject/QString stand-ins for rpcs3qt/localized_emu.h (the overlays' English texts)
++    ${CMAKE_CURRENT_SOURCE_DIR}/qt_shim)
++
++target_link_libraries(rcps3 PRIVATE
++    rpcs3_emu
++    3rdparty::fusion
++    3rdparty::libpng
++    3rdparty::zlib)
++
++# RADV on GNM, the system libraries, and eboot.bin
++ps4_link_mesa(rcps3)
++target_link_libraries(rcps3 PRIVATE
++    SceSysmodule SceSystemService SceUserService SceVideoOut SceAudioOut ScePad SceNet)
++ps4_add_eboot(rcps3)
+diff --git a/rpcs3/ps4/gen_vk_entrypoints.py b/rpcs3/ps4/gen_vk_entrypoints.py
+new file mode 100644
+index 000000000..ab0a09bf0
+--- /dev/null
++++ b/rpcs3/ps4/gen_vk_entrypoints.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""rcps3: the Vulkan loader's exported entry points for a PS4 build with RADV linked in.
++
++RPCS3 calls Vulkan functions directly (vkCreateImage, vkCmdDraw, ...), as an application linked
++against the Vulkan loader does. On the PS4 there is no loader: Mesa's RADV is linked statically and
++only exports its ICD interface. This writes one definition per prototype in vulkan_core.h that
++forwards to the function ps4_vk_resolve() returns (rpcs3/ps4/ps4_vulkan.cpp: RADV's own, or the
++PS4 surface/swapchain implementation), resolved once on first use.
++
++    gen_vk_entrypoints.py <vulkan_core.h> <output .inc>
++"""
++import re
++import sys
++
++header, output = sys.argv[1], sys.argv[2]
++text = open(header).read()
++
++# Functions ps4_vulkan.cpp defines itself
++SKIP = {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}
++
++proto = re.compile(r"VKAPI_ATTR\s+([\w\s\*]+?)\s+VKAPI_CALL\s+(vk\w+)\s*\(([^;]*?)\)\s*;", re.S)
++out = ["// Generated by rpcs3/ps4/gen_vk_entrypoints.py from " + header.split("/")[-1] + ". Do not edit.\n"]
++seen = set()
++for ret, name, params in proto.findall(text):
++    if name in SKIP or name in seen:
++        continue
++    seen.add(name)
++    ret = " ".join(ret.split())
++    params = " ".join(params.split())
++    args = []
++    if params and params != "void":
++        for p in params.split(","):
++            p = p.strip()
++            # the parameter's name: the last identifier, before any array bounds
++            m = re.search(r"(\w+)\s*(\[[^\]]*\])*$", p)
++            args.append(m.group(1))
++    call = ", ".join(args)
++    body = f"return fn({call});" if ret != "void" else f"fn({call});"
++    out.append(
++        f'extern "C" VKAPI_ATTR {ret} VKAPI_CALL {name}({params})\n'
++        f"{{\n"
++        f"\tstatic const auto fn = reinterpret_cast<PFN_{name}>(ps4_vk_resolve(\"{name}\"));\n"
++        f"\t{body}\n"
++        f"}}\n"
++    )
++
++open(output, "w").write("\n".join(out))
++print(f"{output}: {len(seen)} entry points")
+diff --git a/rpcs3/ps4/ps4_audio_backend.cpp b/rpcs3/ps4/ps4_audio_backend.cpp
+new file mode 100644
+index 000000000..fbe7d4330
+--- /dev/null
++++ b/rpcs3/ps4/ps4_audio_backend.cpp
+@@ -0,0 +1,153 @@
++#include "stdafx.h"
++#include "ps4_audio_backend.h"
++#include "ps4_platform.h"
++
++#include "Utilities/Thread.h"
++
++#include <orbis/AudioOut.h>
++#include <orbis/libkernel.h>
++
++#include <cstring>
++#include <mutex>
++
++LOG_CHANNEL(ps4_audio_log, "PS4Audio");
++
++namespace
++{
++	constexpr s32 c_system_user = 0xFF;       // the main port, whoever is signed in
++	constexpr u32 c_grain_frames = 256;
++	constexpr u32 c_output_rate = 48000;
++	constexpr s32 c_volume_max = 32768;       // SCE_AUDIO_VOLUME_0DB
++	constexpr s32 c_already_initialized = static_cast<s32>(0x8026000E);
++
++	// libkernel declares these without parameters
++	using set_affinity_fn = s32 (*)(OrbisPthread, u64);
++	using set_prio_fn = s32 (*)(OrbisPthread, int);
++}
++
++ps4_audio_backend::ps4_audio_backend()
++{
++	const s32 result = sceAudioOutInit();
++	m_initialized = result == 0 || result == c_already_initialized;
++
++	if (!m_initialized)
++	{
++		ps4_audio_log.error("sceAudioOutInit failed: 0x%x", result);
++	}
++}
++
++ps4_audio_backend::~ps4_audio_backend()
++{
++	Close();
++}
++
++bool ps4_audio_backend::Open(std::string_view /*dev_id*/, AudioFreq freq, AudioSampleSize sample_size, AudioChannelCnt ch_cnt, audio_channel_layout layout)
++{
++	if (!m_initialized)
++	{
++		return false;
++	}
++
++	Close();
++
++	std::lock_guard lock(m_cb_mutex);
++
++	if (static_cast<u32>(freq) != c_output_rate)
++	{
++		ps4_audio_log.warning("Audio at %u Hz requested; the PS4 plays 48000 Hz (pitch will be off)", static_cast<u32>(freq));
++	}
++
++	m_sampling_rate = freq;
++	m_sample_size = sample_size;
++
++	// The TV gets stereo: RPCS3 downmixes anything wider for us
++	setup_channel_layout(static_cast<u32>(ch_cnt), 2, layout, ps4_audio_log);
++
++	const u32 format = sample_size == AudioSampleSize::FLOAT ? ORBIS_AUDIO_OUT_PARAM_FORMAT_FLOAT_STEREO : ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
++	m_port = sceAudioOutOpen(c_system_user, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, c_grain_frames, c_output_rate, format);
++
++	if (m_port < 0)
++	{
++		ps4_audio_log.error("sceAudioOutOpen failed: 0x%x", m_port);
++		return false;
++	}
++
++	s32 volume[2] = {c_volume_max, c_volume_max};
++	sceAudioOutSetVolume(m_port, 0x3, volume); // front left + right
++
++	m_buffer.assign(static_cast<usz>(c_grain_frames) * 2 * static_cast<u32>(sample_size), 0);
++	m_running = true;
++	m_thread = std::thread(&ps4_audio_backend::output_loop, this);
++
++	ps4_audio_log.notice("Audio port 0x%x: %u Hz, %s, %u channels downmixed to stereo", m_port, static_cast<u32>(freq),
++		sample_size == AudioSampleSize::FLOAT ? "float" : "s16", static_cast<u32>(ch_cnt));
++	return true;
++}
++
++void ps4_audio_backend::Close()
++{
++	m_running = false;
++
++	if (m_thread.joinable())
++	{
++		m_thread.join();
++	}
++
++	std::lock_guard lock(m_cb_mutex);
++	m_playing = false;
++
++	if (m_port >= 0)
++	{
++		sceAudioOutClose(m_port);
++		m_port = -1;
++	}
++}
++
++f64 ps4_audio_backend::GetCallbackFrameLen()
++{
++	return static_cast<f64>(c_grain_frames) / c_output_rate;
++}
++
++void ps4_audio_backend::Play()
++{
++	std::lock_guard lock(m_cb_mutex);
++	m_playing = true;
++}
++
++void ps4_audio_backend::Pause()
++{
++	std::lock_guard lock(m_cb_mutex);
++	m_playing = false;
++}
++
++void ps4_audio_backend::output_loop()
++{
++	thread_ctrl::set_name("PS4AudioOut");
++	ps4_watch_thread("PS4AudioOut");
++
++	// a thread inherits its creator's cores; take all of the app's, and a priority above the
++	// emulation's so a slow frame doesn't make the sound crackle (DeCast-S4)
++	const OrbisPthread self = scePthreadSelf();
++	reinterpret_cast<set_affinity_fn>(&scePthreadSetaffinity)(self, 0x3F);
++	reinterpret_cast<set_prio_fn>(&scePthreadSetprio)(self, 400);
++
++	const u32 bytes = static_cast<u32>(m_buffer.size());
++
++	while (m_running)
++	{
++		u32 written = 0;
++		{
++			std::unique_lock lock(m_cb_mutex, std::defer_lock);
++			if (m_playing && lock.try_lock_for(std::chrono::milliseconds(1)) && m_write_callback)
++			{
++				written = std::min(m_write_callback(bytes, m_buffer.data()), bytes);
++			}
++		}
++
++		// the emulator is behind (or paused): silence for the rest
++		std::memset(m_buffer.data() + written, 0, bytes - written);
++		sceAudioOutOutput(m_port, m_buffer.data());
++	}
++
++	sceAudioOutOutput(m_port, nullptr); // wait for the last grain
++}
+diff --git a/rpcs3/ps4/ps4_audio_backend.h b/rpcs3/ps4/ps4_audio_backend.h
+new file mode 100644
+index 000000000..ee9377fe2
+--- /dev/null
++++ b/rpcs3/ps4/ps4_audio_backend.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include "Emu/Audio/AudioBackend.h"
++
++#include <atomic>
++#include <thread>
++#include <vector>
++
++// rcps3: sound through sceAudioOut. The PS4's audio out plays 48 kHz stereo; an output thread asks
++// RPCS3 for one 256-frame grain at a time (the write callback, as cubeb's data callback does) and
++// hands it over (sceAudioOutOutput blocks until the previous grain plays, which paces the thread).
++class ps4_audio_backend final : public AudioBackend
++{
++public:
++	ps4_audio_backend();
++	~ps4_audio_backend() override;
++
++	std::string_view GetName() const override { return "PS4 AudioOut"; }
++
++	bool Initialized() override { return m_initialized; }
++	bool Operational() override { return m_port >= 0; }
++
++	bool Open(std::string_view dev_id, AudioFreq freq, AudioSampleSize sample_size, AudioChannelCnt ch_cnt, audio_channel_layout layout) override;
++	void Close() override;
++
++	f64 GetCallbackFrameLen() override;
++
++	void Play() override;
++	void Pause() override;
++
++private:
++	void output_loop();
++
++	bool m_initialized = false;
++	s32 m_port = -1;
++	std::thread m_thread;
++	std::atomic<bool> m_running{false};
++	std::vector<u8> m_buffer;
++};
+diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
+new file mode 100644
+index 000000000..5a72ff21f
+--- /dev/null
++++ b/rpcs3/ps4/ps4_firmware.cpp
+@@ -0,0 +1,168 @@
++// rcps3: installing the PS3 firmware and packages from files put on the console (there is no file
++// picker): /data/rcps3/PS3UPDAT.PUP and /data/rcps3/packages/*.pkg, at start.
++// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
++// the dialogs.
++#include "stdafx.h"
++#include "ps4_platform.h"
++
++#include "Crypto/unself.h"
++#include "Emu/VFS.h"
++#include "Emu/vfs_config.h"
++#include "Emu/system_utils.hpp"
++#include "Loader/PUP.h"
++#include "Loader/TAR.h"
++#include "Utilities/File.h"
++#include "Utilities/Thread.h"
++#include "util/sysinfo.hpp"
++
++#include <algorithm>
++
++LOG_CHANNEL(ps4_fw_log, "PS4FW");
++
++namespace
++{
++	bool install_pup(const std::string& path)
++	{
++		fs::file pup_f(path);
++		if (!pup_f)
++		{
++			ps4_trace("firmware: can't open %s (%s)", path.c_str(), fmt::format("%s", fs::g_tls_error).c_str());
++			return false;
++		}
++
++		pup_object pup(std::move(pup_f));
++		if (pup.operator pup_error() != pup_error::ok)
++		{
++			ps4_trace("firmware: %s is not a valid PUP (%s)", path.c_str(), pup.get_formatted_error().c_str());
++			return false;
++		}
++
++		fs::file update_files_f = pup.get_file(0x300);
++		if (!update_files_f || !update_files_f.size())
++		{
++			ps4_trace("firmware: no installation packages in the PUP");
++			return false;
++		}
++
++		tar_object update_files(update_files_f);
++		auto update_filenames = update_files.get_filenames();
++		std::erase_if(update_filenames, [](const std::string& s) { return s.find("dev_flash_") == umax; });
++
++		if (update_filenames.empty())
++		{
++			ps4_trace("firmware: no dev_flash_* packages in the PUP");
++			return false;
++		}
++
++		std::string version_string;
++		if (fs::file version = pup.get_file(0x100))
++		{
++			version_string = version.to_string();
++		}
++
++		if (const usz pos = version_string.find('\n'); pos != umax)
++		{
++			version_string.erase(pos);
++		}
++
++		ps4_trace("firmware: installing version %s (%zu packages) into %s", version_string.c_str(), update_filenames.size(),
++			g_cfg_vfs.get_dev_flash().c_str());
++
++		// Used by tar_object::extract() as destination directory
++		vfs::mount("/dev_flash", g_cfg_vfs.get_dev_flash());
++
++		usz done = 0;
++		for (const auto& update_filename : update_filenames)
++		{
++			auto update_file_stream = update_files.get_file(update_filename);
++
++			if (update_file_stream->m_file_handler)
++			{
++				// Forcefully read all the data
++				update_file_stream->m_file_handler->handle_file_op(*update_file_stream, 0, update_file_stream->get_size(umax), nullptr);
++			}
++
++			fs::file update_file = fs::make_stream(std::move(update_file_stream->data));
++
++			SCEDecrypter self_dec(update_file);
++			self_dec.LoadHeaders();
++			self_dec.LoadMetadata(SCEPKG_ERK, SCEPKG_RIV);
++			self_dec.DecryptData();
++
++			auto dev_flash_tar_f = self_dec.MakeFile();
++			if (dev_flash_tar_f.size() < 3)
++			{
++				ps4_trace("firmware: package %s could not be decrypted", update_filename.c_str());
++				return false;
++			}
++
++			tar_object dev_flash_tar(dev_flash_tar_f[2]);
++			if (!dev_flash_tar.extract())
++			{
++				ps4_trace("firmware: package %s could not be extracted", update_filename.c_str());
++				return false;
++			}
++
++			if (++done % 8 == 0 || done == update_filenames.size())
++			{
++				ps4_trace("firmware: %zu of %zu packages", done, update_filenames.size());
++			}
++		}
++
++		ps4_trace("firmware: installed, version now '%s'", utils::get_firmware_version().c_str());
++		return true;
++	}
++}
++
++void ps4::install_pending_firmware()
++{
++	const std::string pup = c_data_root + "/PS3UPDAT.PUP";
++	if (!fs::is_file(pup))
++	{
++		if (utils::get_firmware_version().empty())
++		{
++			ps4_trace("firmware: none installed - put PS3UPDAT.PUP in %s (commercial games need it)", c_data_root.c_str());
++		}
++
++		return;
++	}
++
++	// The installation runs on its own thread, as RPCS3's does
++	bool ok = false;
++	named_thread worker("Firmware Installer", [&]
++	{
++		ok = install_pup(pup);
++	});
++	worker();
++
++	// Done (or broken): out of the way for the next start
++	fs::rename(pup, pup + (ok ? ".installed" : ".failed"), true);
++}
++
++void ps4::install_pending_packages()
++{
++	const std::string dir = c_data_root + "/packages/";
++	fs::create_path(dir);
++
++	std::vector<std::string> pkgs;
++	for (const auto& entry : fs::dir(dir))
++	{
++		if (!entry.is_directory && (entry.name.ends_with(".pkg") || entry.name.ends_with(".PKG")))
++		{
++			pkgs.push_back(entry.name);
++		}
++	}
++
++	std::sort(pkgs.begin(), pkgs.end());
++
++	for (const auto& name : pkgs)
++	{
++		ps4_trace("packages: installing %s", name.c_str());
++		const bool ok = rpcs3::utils::install_pkg(dir + name, false);
++		ps4_trace("packages: %s %s", name.c_str(), ok ? "installed" : "FAILED");
++
++		const std::string done_dir = dir + (ok ? "installed/" : "failed/");
++		fs::create_path(done_dir);
++		fs::rename(dir + name, done_dir + name, true);
++	}
++}
+diff --git a/rpcs3/ps4/ps4_gs_frame.cpp b/rpcs3/ps4/ps4_gs_frame.cpp
+new file mode 100644
+index 000000000..ecc1281e7
+--- /dev/null
++++ b/rpcs3/ps4/ps4_gs_frame.cpp
+@@ -0,0 +1,93 @@
++#include "stdafx.h"
++#include "ps4_gs_frame.h"
++#include "ps4_platform.h"
++
++#include "Emu/system_utils.hpp"
++#include "Utilities/File.h"
++
++#include <png.h>
++
++#include <chrono>
++#include <ctime>
++
++LOG_CHANNEL(ps4_gs_log, "PS4GS");
++
++namespace
++{
++	atomic_t<u64> s_frames = 0;
++}
++
++u64 ps4::frames_presented()
++{
++	return s_frames;
++}
++
++void ps4_gs_frame::flip(draw_context_t /*ctx*/, bool skip_frame)
++{
++	if (!skip_frame)
++	{
++		s_frames++;
++	}
++}
++
++int ps4_gs_frame::client_width()
++{
++	return ps4::c_width;
++}
++
++int ps4_gs_frame::client_height()
++{
++	return ps4::c_height;
++}
++
++void ps4_gs_frame::update_title(double /*fps*/)
++{
++	// No title bar: the frame rate goes to the performance monitor (ps4_main.cpp)
++}
++
++void ps4_gs_frame::take_screenshot(std::vector<u8>&& sshot_data, u32 sshot_width, u32 sshot_height, bool is_bgra)
++{
++	// RGBA rows as a PNG in /data/rcps3/screenshots
++	const std::string dir = rpcs3::utils::get_screenshots_dir();
++	fs::create_path(dir);
++	const std::time_t now = std::time(nullptr);
++	char name[64];
++	std::strftime(name, sizeof(name), "screenshot-%Y%m%d-%H%M%S.png", std::localtime(&now));
++	const std::string path = dir + name;
++
++	if (is_bgra)
++	{
++		for (usz i = 0; i + 3 < sshot_data.size(); i += 4)
++		{
++			std::swap(sshot_data[i], sshot_data[i + 2]);
++		}
++	}
++
++	FILE* f = std::fopen(path.c_str(), "wb");
++	if (!f)
++	{
++		ps4_gs_log.error("Could not create %s", path);
++		return;
++	}
++
++	png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
++	png_infop info = png ? png_create_info_struct(png) : nullptr;
++
++	if (png && info)
++	{
++		png_init_io(png, f);
++		png_set_IHDR(png, info, sshot_width, sshot_height, 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
++		png_write_info(png, info);
++
++		for (u32 y = 0; y < sshot_height; y++)
++		{
++			png_write_row(png, sshot_data.data() + static_cast<usz>(y) * sshot_width * 4);
++		}
++
++		png_write_end(png, nullptr);
++	}
++
++	png_destroy_write_struct(&png, &info);
++	std::fclose(f);
++	ps4_gs_log.success("Screenshot saved: %s", path);
++}
+diff --git a/rpcs3/ps4/ps4_gs_frame.h b/rpcs3/ps4/ps4_gs_frame.h
+new file mode 100644
+index 000000000..0f10f807c
+--- /dev/null
++++ b/rpcs3/ps4/ps4_gs_frame.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include "Emu/RSX/GSFrameBase.h"
++#include "util/atomic.hpp"
++
++// rcps3: the "window" the RSX renders into on the PS4 - the whole TV through VideoOut. The Vulkan
++// swapchain (rpcs3/ps4/ps4_vulkan.cpp) opens VideoOut itself, so this only reports the size and
++// counts frames.
++class ps4_gs_frame final : public GSFrameBase
++{
++public:
++	ps4_gs_frame() = default;
++	~ps4_gs_frame() override = default;
++
++	void close() override {}
++	void reset() override {}
++	bool shown() override { return true; }
++	void hide() override {}
++	void show() override {}
++	void toggle_fullscreen() override {}
++
++	void delete_context(draw_context_t /*ctx*/) override {}
++	draw_context_t make_context() override { return nullptr; }
++	void set_current(draw_context_t /*ctx*/) override {}
++	void flip(draw_context_t ctx, bool skip_frame = false) override;
++	int client_width() override;
++	int client_height() override;
++	f64 client_display_rate() override { return 60.; }
++	bool has_alpha() override { return false; }
++
++	display_handle_t handle() const override { return nullptr; }
++
++	bool can_consume_frame() const override { return false; }
++	void present_frame(std::vector<u8>&& /*data*/, u32 /*pitch*/, u32 /*width*/, u32 /*height*/, bool /*is_bgra*/) const override {}
++	void take_screenshot(std::vector<u8>&& sshot_data, u32 sshot_width, u32 sshot_height, bool is_bgra) override;
++
++	void update_title(double fps = 0.0) override;
++};
+diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
+new file mode 100644
+index 000000000..bcc1f8bc8
+--- /dev/null
++++ b/rpcs3/ps4/ps4_main.cpp
+@@ -0,0 +1,566 @@
++// rcps3: RPCS3's PS4 frontend.
++//
++// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
++// main_application.cpp do on the desktop, with the PS4's video, audio and controllers), and the
++// "main thread" is a queue this file runs. The user interface is RPCS3's own native one, drawn by
++// the RSX renderer: Big Picture mode lists the games, the home menu (PS button = L3 + R3) stops
++// them. /data/rcps3/launch.txt (first line: a game's path) boots that game directly instead.
++#include "stdafx.h"
++#include "ps4_platform.h"
++#include "ps4_gs_frame.h"
++#include "ps4_audio_backend.h"
++
++#include "rpcs3qt/localized_emu.h"
++
++#include "Emu/System.h"
++#include "Emu/system_config.h"
++#include "Emu/system_utils.hpp"
++#include "Emu/emu_callbacks.h"
++#include "Emu/IdManager.h"
++#include "Emu/RSX/RSXThread.h"
++#include "Emu/RSX/Null/NullGSRender.h"
++#include "Emu/RSX/VK/VKGSRender.h"
++#include "Emu/Io/KeyboardHandler.h"
++#include "Emu/Io/MouseHandler.h"
++#include "Emu/Io/Null/NullKeyboardHandler.h"
++#include "Emu/Io/Null/NullMouseHandler.h"
++#include "Emu/Io/Null/null_camera_handler.h"
++#include "Emu/Io/Null/null_music_handler.h"
++#include "Emu/Audio/Null/NullAudioBackend.h"
++#include "Emu/Audio/Null/null_enumerator.h"
++#include "Emu/Cell/Modules/cellMsgDialog.h"
++#include "Emu/Cell/Modules/cellOskDialog.h"
++#include "Emu/Cell/Modules/cellSaveData.h"
++#include "Emu/Cell/Modules/sceNpTrophy.h"
++#include "Input/pad_thread.h"
++#include "Utilities/File.h"
++#include "Utilities/Thread.h"
++#include "util/logs.hpp"
++#include "util/sysinfo.hpp"
++#include "util/video_source.h"
++#include "rpcs3_version.h"
++
++#include <orbis/Sysmodule.h>
++#include <orbis/UserService.h>
++#include <orbis/libkernel.h>
++
++#include <unistd.h>
++
++#include <chrono>
++#include <condition_variable>
++#include <cstdarg>
++#include <cstdio>
++#include <deque>
++#include <mutex>
++#include <thread>
++
++LOG_CHANNEL(sys_log, "SYS");
++
++// Defined by the desktop frontend (rpcs3/rpcs3.cpp), used by the core
++std::string g_input_config_override;
++atomic_t<bool> g_headless = false;
++
++namespace
++{
++	// --- the main thread's queue (Emu.CallFromMainThread) ---
++
++	struct main_call
++	{
++		std::function<void()> func;
++		atomic_t<u32>* wake_up;
++	};
++
++	std::mutex s_main_mutex;
++	std::condition_variable s_main_cv;
++	std::deque<main_call> s_main_queue;
++	atomic_t<bool> s_quit = false;
++
++	void queue_main_call(std::function<void()> func, atomic_t<u32>* wake_up)
++	{
++		{
++			std::lock_guard lock(s_main_mutex);
++			s_main_queue.push_back({std::move(func), wake_up});
++		}
++
++		s_main_cv.notify_one();
++	}
++
++	// Runs one queued call (or waits up to `wait_ms` for one); false if there was none
++	bool run_main_call(int wait_ms)
++	{
++		main_call call;
++		{
++			std::unique_lock lock(s_main_mutex);
++			// timed: a signal can make a PS4 condition variable lose its wakeup (DolphinPS4)
++			s_main_cv.wait_for(lock, std::chrono::milliseconds(wait_ms), [] { return !s_main_queue.empty() || s_quit; });
++
++			if (s_main_queue.empty())
++			{
++				return false;
++			}
++
++			call = std::move(s_main_queue.front());
++			s_main_queue.pop_front();
++		}
++
++		call.func();
++
++		if (call.wake_up)
++		{
++			*call.wake_up = true;
++			call.wake_up->notify_one();
++		}
++
++		return true;
++	}
++
++	// --- logs ---
++
++	// RPCS3's fatal and "always" messages also go to boot-trace.log (RPCS3.log has everything)
++	struct trace_listener final : logs::listener
++	{
++		void log(u64 /*stamp*/, const logs::message& msg, std::string_view prefix, std::string_view text) override
++		{
++			if (msg == logs::level::fatal || msg == logs::level::always || msg == logs::level::error)
++			{
++				const char* level = msg == logs::level::fatal ? "FATAL" : msg == logs::level::error ? "E" : "A";
++				// error lines can be many: the trace keeps the first 200
++				static atomic_t<u32> s_errors = 0;
++				if (msg == logs::level::error && s_errors++ >= 200)
++				{
++					return;
++				}
++
++				ps4_trace("%s %s: %.*s%.*s", level, msg->name, static_cast<int>(prefix.size()), prefix.data(),
++					static_cast<int>(std::min<usz>(text.size(), 400)), text.data());
++			}
++		}
++	};
++
++	void load_system_modules()
++	{
++		// calling into a system library whose module isn't loaded kills the app silently
++		const std::pair<const char*, u32> modules[] = {
++			{"SystemService", 0x80000010}, {"UserService", 0x80000011}, {"VideoOut", 0x80000022},
++			{"AudioOut", 0x80000001}, {"Pad", 0x80000024}, {"Net", 0x8000001C},
++		};
++
++		for (const auto& [name, id] : modules)
++		{
++			if (const s32 result = sceSysmoduleLoadModuleInternal(static_cast<OrbisSysModuleInternal>(id)); result != 0)
++			{
++				ps4_trace("loading system module %s failed (0x%x)", name, static_cast<u32>(result));
++			}
++		}
++	}
++
++	// --- emulator callbacks ---
++
++	void create_callbacks()
++	{
++		g_emu_callbacks.call_from_main_thread = [](std::function<void()> func, atomic_t<u32>* wake_up)
++		{
++			queue_main_call(std::move(func), wake_up);
++		};
++
++		g_emu_callbacks.try_to_quit = [](bool force_quit, std::function<void()> on_exit) -> bool
++		{
++			if (force_quit)
++			{
++				if (on_exit)
++				{
++					on_exit();
++				}
++
++				sys_log.notice("Quitting (force_quit=%d)", force_quit);
++				s_quit = true;
++				s_main_cv.notify_one();
++				return true;
++			}
++
++			return false;
++		};
++
++		g_emu_callbacks.update_emu_settings = []() {};
++		g_emu_callbacks.save_emu_settings = []()
++		{
++			Emu.BlockingCallFromMainThread([]()
++			{
++				Emulator::SaveSettings(g_cfg.to_string(), Emu.GetTitleID());
++			});
++		};
++
++		g_emu_callbacks.init_kb_handler = []()
++		{
++			ensure(g_fxo->init<KeyboardHandlerBase, NullKeyboardHandler>(Emu.DeserialManager()));
++		};
++
++		g_emu_callbacks.init_mouse_handler = []()
++		{
++			ensure(g_fxo->init<MouseHandlerBase, NullMouseHandler>(Emu.DeserialManager()));
++		};
++
++		g_emu_callbacks.init_pad_handler = [](std::string_view title_id)
++		{
++			ensure(g_fxo->init<named_thread<pad_thread>>(nullptr, nullptr, title_id));
++
++			// as main_application: wait for the pad thread to start
++			while (!pad::g_started)
++			{
++				std::this_thread::sleep_for(std::chrono::milliseconds(1));
++			}
++		};
++
++		g_emu_callbacks.init_gs_render = [](utils::serial* ar)
++		{
++			switch (const video_renderer type = g_cfg.video.renderer)
++			{
++			case video_renderer::null:
++				g_fxo->init<rsx::thread, named_thread<NullGSRender>>(ar);
++				break;
++			case video_renderer::vulkan:
++				g_fxo->init<rsx::thread, named_thread<VKGSRender>>(ar);
++				break;
++			default:
++				fmt::throw_exception("The PS4 renders with Vulkan (renderer: %s)", type);
++			}
++		};
++
++		g_emu_callbacks.close_gs_frame = []() {};
++		g_emu_callbacks.get_gs_frame = []() -> std::unique_ptr<GSFrameBase>
++		{
++			return std::make_unique<ps4_gs_frame>();
++		};
++
++		g_emu_callbacks.get_camera_handler = []() -> std::shared_ptr<camera_handler_base>
++		{
++			return std::make_shared<null_camera_handler>();
++		};
++
++		g_emu_callbacks.get_music_handler = []() -> std::shared_ptr<music_handler_base>
++		{
++			return std::make_shared<null_music_handler>();
++		};
++
++		g_emu_callbacks.get_audio = []() -> std::shared_ptr<AudioBackend>
++		{
++			std::shared_ptr<AudioBackend> result;
++
++			if (g_cfg.audio.renderer.get() != audio_renderer::null)
++			{
++				result = std::make_shared<ps4_audio_backend>();
++			}
++
++			if (!result || !result->Initialized())
++			{
++				result = std::make_shared<NullAudioBackend>();
++			}
++
++			return result;
++		};
++
++		g_emu_callbacks.get_audio_enumerator = [](u64) -> std::shared_ptr<audio_device_enumerator>
++		{
++			return std::make_shared<null_enumerator>();
++		};
++
++		// Native (RSX overlay) dialogs: RPCS3 draws them itself when these return nothing
++		g_emu_callbacks.get_msg_dialog                 = []() -> std::shared_ptr<MsgDialogBase> { return {}; };
++		g_emu_callbacks.get_osk_dialog                 = []() -> std::shared_ptr<OskDialogBase> { return {}; };
++		g_emu_callbacks.get_save_dialog                = []() -> std::unique_ptr<SaveDialogBase> { return {}; };
++		g_emu_callbacks.get_sendmessage_dialog         = []() -> std::shared_ptr<SendMessageDialogBase> { return {}; };
++		g_emu_callbacks.get_recvmessage_dialog         = []() -> std::shared_ptr<RecvMessageDialogBase> { return {}; };
++		g_emu_callbacks.get_trophy_notification_dialog = []() -> std::unique_ptr<TrophyNotificationBase> { return {}; };
++
++		g_emu_callbacks.on_run = [](bool) { ps4_trace("emulation running: %s (%s)", Emu.GetTitle().c_str(), Emu.GetTitleID().c_str()); };
++		g_emu_callbacks.on_pause = []() {};
++		g_emu_callbacks.on_resume = []() {};
++		g_emu_callbacks.on_stop = []() { ps4_trace("emulation stopped"); };
++		g_emu_callbacks.on_ready = []() {};
++		g_emu_callbacks.on_missing_fw = []()
++		{
++			ps4_trace("this game needs the PS3 firmware: put PS3UPDAT.PUP in %s and restart", ps4::c_data_root.c_str());
++		};
++
++		g_emu_callbacks.on_emulation_stop_no_response = [](std::shared_ptr<atomic_t<bool>> closed_successfully, int seconds)
++		{
++			if (!closed_successfully || !*closed_successfully)
++			{
++				ps4_trace("stopping the emulation takes long (%d s): a thread may be stuck", seconds);
++			}
++		};
++
++		g_emu_callbacks.on_save_state_progress = [](std::shared_ptr<atomic_t<bool>>, stx::shared_ptr<utils::serial>, stx::atomic_ptr<std::string>*, std::shared_ptr<void>) {};
++		g_emu_callbacks.enable_disc_eject  = [](bool) {};
++		g_emu_callbacks.enable_disc_insert = [](bool) {};
++		g_emu_callbacks.handle_taskbar_progress = [](s32, s32) {};
++
++		g_emu_callbacks.get_localized_string = [](localized_string_id id, const char* args) -> std::string
++		{
++			return localized_emu::get_string(id, args);
++		};
++
++		g_emu_callbacks.get_localized_u32string = [](localized_string_id id, const char* args) -> std::u32string
++		{
++			return localized_emu::get_u32string(id, args);
++		};
++
++		g_emu_callbacks.get_localized_setting = [](const cfg::_base* node, u32 enum_index) -> std::string
++		{
++			if (!node)
++			{
++				return {};
++			}
++
++			const auto list = node->to_list();
++			return enum_index < list.size() ? list[enum_index] : node->get_name();
++		};
++
++		g_emu_callbacks.get_photo_path = [](std::string_view title)
++		{
++			return rpcs3::utils::get_screenshots_dir() + std::string(title);
++		};
++
++		g_emu_callbacks.play_sound = [](const std::string&, std::optional<f32>) {};
++		g_emu_callbacks.add_breakpoint = [](u32) {};
++		g_emu_callbacks.display_sleep_control_supported = []() { return false; };
++		g_emu_callbacks.enable_display_sleep = [](bool) {};
++		g_emu_callbacks.check_microphone_permissions = []() {};
++		g_emu_callbacks.make_video_source = []() { return nullptr; };
++		g_emu_callbacks.enable_gamemode = [](bool) {};
++		g_emu_callbacks.get_database_config = [](const std::string&) { return std::string(); };
++
++		g_emu_callbacks.get_image_info = [](const std::string&, std::string& sub_type, s32& width, s32& height, s32& orientation) -> bool
++		{
++			sub_type.clear();
++			width = height = orientation = 0;
++			return false;
++		};
++
++		g_emu_callbacks.get_scaled_image = [](const std::string&, s32, s32, s32& width, s32& height, u8*, bool) -> bool
++		{
++			width = height = 0;
++			return false;
++		};
++
++		g_emu_callbacks.get_font_dirs = []()
++		{
++			return std::vector<std::string>{"/app0/fonts/", "/system_ex/app/NPXS20113/bdjstack/lib/fonts/"};
++		};
++
++		g_emu_callbacks.on_install_pkgs = [](const std::vector<std::string>& pkgs, bool from_optical_drive)
++		{
++			for (const std::string& pkg : pkgs)
++			{
++				if (!rpcs3::utils::install_pkg(pkg, from_optical_drive))
++				{
++					sys_log.error("Failed to install %s", pkg);
++					return false;
++				}
++			}
++
++			return true;
++		};
++	}
++
++	// First start on the PS4: the defaults that fit it (the user can change everything in config.yml)
++	void apply_first_start_defaults()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v1";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.video.renderer.set(video_renderer::vulkan);
++		g_cfg.misc.autoexit.set(false);
++		g_cfg.misc.show_shader_compilation_hint.set(true);
++		g_cfg.misc.show_ppu_compilation_hint.set(true);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rcps3 defaults written\n"));
++		ps4_trace("first start: Vulkan renderer, settings saved to %sconfig.yml", fs::get_config_dir(true).c_str());
++	}
++
++	// launch.txt: a game to boot directly (first line), consumed once
++	std::string take_launch_target()
++	{
++		const std::string path = ps4::c_data_root + "/launch.txt";
++		fs::file f(path);
++		if (!f)
++		{
++			return {};
++		}
++
++		std::string target = f.to_string();
++		f.close();
++		fs::remove_file(path);
++
++		if (const usz end = target.find_first_of("\r\n"); end != umax)
++		{
++			target.resize(end);
++		}
++
++		return target;
++	}
++
++	// Every 5 s a line in boot-trace.log: frames presented, and each named thread at 10% or more
++	void start_perf_monitor()
++	{
++		std::thread([]
++		{
++			ps4_watch_thread("PerfMonitor");
++			u64 last_frames = ps4::frames_presented();
++			auto last = std::chrono::steady_clock::now();
++
++			for (;;)
++			{
++				std::this_thread::sleep_for(std::chrono::seconds(5));
++				const auto now = std::chrono::steady_clock::now();
++				const double secs = std::chrono::duration<double>(now - last).count();
++				last = now;
++				const u64 frames = ps4::frames_presented();
++				char threads[640];
++				ps4_thread_busy_report(threads, sizeof(threads), 10);
++				ps4_trace("perf: %.1f frames/s | %s", (frames - last_frames) / secs, threads);
++				last_frames = frames;
++			}
++		}).detach();
++	}
++}
++
++std::string ps4::app_version()
++{
++	fs::file f("/app0/version.txt");
++	std::string v = f ? f.to_string() : "?";
++	while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' '))
++	{
++		v.pop_back();
++	}
++
++	return v;
++}
++
++void ps4_trace(const char* fmt, ...)
++{
++	char line[1024];
++	va_list args;
++	va_start(args, fmt);
++	std::vsnprintf(line, sizeof(line), fmt, args);
++	va_end(args);
++	ps4_boot_trace(line);
++}
++
++// Emulator::GracefulShutdown & co. wait like this on the desktop's Qt main thread: keep running the
++// main thread's queue meanwhile (the emulator may wait on a call queued there)
++void qt_events_aware_op(int repeat_duration_ms, std::function<bool()> wrapped_op)
++{
++	while (!wrapped_op())
++	{
++		if (thread_ctrl::is_main())
++		{
++			run_main_call(std::max(repeat_duration_ms, 1));
++		}
++		else
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(std::max(repeat_duration_ms, 1)));
++		}
++	}
++}
++
++[[noreturn]] void report_fatal_error(std::string_view text, bool /*is_html*/, bool /*include_help_text*/)
++{
++	ps4_trace("FATAL ERROR: %.*s", static_cast<int>(text.size()), text.data());
++	logs::listener::sync_all();
++
++	// Out to the home screen. Not abort(): a crash report can hang the PS4 in its core dump
++	// (DolphinPS4, firmware 13.52)
++	_exit(1);
++}
++
++int main(int /*argc*/, char** /*argv*/)
++{
++	load_system_modules();
++	sceUserServiceInitialize(nullptr);
++	ps4_trace("rcps3 %s starting (RPCS3 %s)", ps4::app_version().c_str(), rpcs3::get_verbose_version().c_str());
++
++	fs::create_path(ps4::c_data_root + "/games");
++
++	if (fs::is_file(ps4::c_data_root + "/profile.txt"))
++	{
++		ps4_sampler_start();
++	}
++
++	ensure(thread_ctrl::is_main(), "Not main thread");
++
++	// Initialize thread pool finalizer (on first use)
++	static_cast<void>(named_thread("", [](int) {}));
++
++	// Logs: RPCS3.log (everything), and the important lines in boot-trace.log
++	std::unique_ptr<logs::listener> log_file = logs::make_file_listener(fs::get_log_dir() + "RPCS3.log", 256 * 1024 * 1024);
++	trace_listener tracer;
++	logs::listener::add(&tracer);
++
++	{
++		logs::stored_message ver{sys_log.always()};
++		ver.text = fmt::format("RPCS3 v%s (rcps3 %s, PS4)", rpcs3::get_verbose_version(), ps4::app_version());
++
++		logs::stored_message sys{sys_log.always()};
++		sys.text = utils::get_system_info();
++
++		logs::set_init({std::move(ver), std::move(sys)});
++	}
++
++	create_callbacks();
++
++	Emu.SetHasGui(true);
++	Emu.SetHeadless(false);
++	Emu.SetUsr("00000001");
++	Emu.SetDefaultRenderer(video_renderer::vulkan);
++	Emu.SetSupportedRenderers({video_renderer::null, video_renderer::vulkan});
++	Emu.Init();
++	apply_first_start_defaults();
++
++	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
++
++	ps4::install_pending_firmware();
++	ps4::install_pending_packages();
++
++	start_perf_monitor();
++
++	// What to run: a game from launch.txt, else Big Picture mode (the game list)
++	if (const std::string target = take_launch_target(); !target.empty())
++	{
++		queue_main_call([target]()
++		{
++			ps4_trace("booting %s", target.c_str());
++			Emu.SetForceBoot(true);
++
++			if (const game_boot_result error = Emu.BootGame(target, "", false, cfg_mode::custom, ""); error != game_boot_result::no_errors)
++			{
++				ps4_trace("booting %s failed: %s", target.c_str(), fmt::format("%s", error).c_str());
++				Emu.BootBigPictureMode();
++			}
++		}, nullptr);
++	}
++	else
++	{
++		queue_main_call([]()
++		{
++			ps4_trace("starting Big Picture mode (games in %s)", rpcs3::utils::get_games_dir().c_str());
++			if (!Emu.BootBigPictureMode())
++			{
++				ps4_trace("Big Picture mode could not start");
++			}
++		}, nullptr);
++	}
++
++	// The main thread: run what the emulator asks to run on it
++	while (!s_quit)
++	{
++		run_main_call(50);
++	}
++
++	ps4_trace("exiting");
++	logs::listener::sync_all();
++	_exit(0);
++}
+diff --git a/rpcs3/ps4/ps4_pad_handler.cpp b/rpcs3/ps4/ps4_pad_handler.cpp
+new file mode 100644
+index 000000000..5bcf15196
+--- /dev/null
++++ b/rpcs3/ps4/ps4_pad_handler.cpp
+@@ -0,0 +1,443 @@
++#include "stdafx.h"
++#include "ps4_pad_handler.h"
++#include "ps4_platform.h"
++
++#include "Emu/Io/pad_config.h"
++
++#include <orbis/UserService.h>
++
++LOG_CHANNEL(ps4_pad_log, "PS4Pad");
++
++namespace
++{
++	constexpr int c_max_slots = 4;
++
++	// The signed-in users in the order they get pads: the user who started the app first.
++	std::vector<s32> signed_in_users()
++	{
++		std::vector<s32> users;
++		s32 initial = -1;
++
++		if (sceUserServiceGetInitialUser(&initial) == 0 && initial >= 0)
++		{
++			users.push_back(initial);
++		}
++
++		OrbisUserServiceLoginUserIdList list{};
++		if (sceUserServiceGetLoginUserIdList(&list) == 0)
++		{
++			for (s32 user : list.userId)
++			{
++				if (user >= 0 && user != 0xFF && std::find(users.begin(), users.end(), user) == users.end())
++				{
++					users.push_back(user);
++				}
++			}
++		}
++
++		return users;
++	}
++
++	u16 stick_value(u8 v, bool positive)
++	{
++		const f32 offset = positive ? (v - 127.5f) : (127.5f - v);
++		return static_cast<u16>(std::clamp(offset * 2.0f, 0.0f, 255.0f));
++	}
++}
++
++ps4_pad_handler::ps4_pad_handler()
++	: PadHandlerBase(pad_handler::ds4)
++{
++	button_list =
++	{
++		{ none,      "" },
++		{ triangle,  "Triangle" },
++		{ circle,    "Circle" },
++		{ cross,     "Cross" },
++		{ square,    "Square" },
++		{ left,      "Left" },
++		{ right,     "Right" },
++		{ up,        "Up" },
++		{ down,      "Down" },
++		{ r1,        "R1" },
++		{ r2,        "R2" },
++		{ r3,        "R3" },
++		{ options,   "Options" },
++		{ touch_pad, "Touch Pad" },
++		{ l1,        "L1" },
++		{ l2,        "L2" },
++		{ l3,        "L3" },
++		{ ls_x_neg,  "LS X-" },
++		{ ls_x_pos,  "LS X+" },
++		{ ls_y_pos,  "LS Y+" },
++		{ ls_y_neg,  "LS Y-" },
++		{ rs_x_neg,  "RS X-" },
++		{ rs_x_pos,  "RS X+" },
++		{ rs_y_pos,  "RS Y+" },
++		{ rs_y_neg,  "RS Y-" },
++	};
++
++	init_configs();
++
++	thumb_max = 255;
++	trigger_min = 0;
++	trigger_max = 255;
++
++	b_has_config = true;
++	b_has_rumble = true;
++	b_has_motion = true;
++	b_has_deadzones = true;
++	b_has_led = true;
++	b_has_rgb = true;
++	b_has_orientation = true;
++
++	m_name_string = "DualShock 4 ";
++	m_max_devices = c_max_slots;
++
++	m_trigger_threshold = trigger_max / 2;
++	m_thumb_threshold = thumb_max / 2;
++}
++
++ps4_pad_handler::~ps4_pad_handler()
++{
++	for (auto& dev : m_devices)
++	{
++		if (dev && dev->handle >= 0)
++		{
++			OrbisPadVibeParam vibration{};
++			scePadSetVibration(dev->handle, &vibration);
++			scePadResetLightBar(dev->handle);
++			scePadClose(dev->handle);
++		}
++	}
++}
++
++bool ps4_pad_handler::Init()
++{
++	static const bool s_initialized = []
++	{
++		const s32 r = scePadInit();
++		ps4_trace("pad: scePadInit 0x%x", r);
++		return r == 0;
++	}();
++
++	return s_initialized;
++}
++
++void ps4_pad_handler::init_config(cfg_pad* cfg)
++{
++	if (!cfg) return;
++
++	// The DualShock 4 as the DualShock 3: same buttons, Share is Select, the touchpad click is the
++	// PS button (the real PS button belongs to the system)
++	cfg->ls_left.def  = ::at32(button_list, ls_x_neg);
++	cfg->ls_down.def  = ::at32(button_list, ls_y_neg);
++	cfg->ls_right.def = ::at32(button_list, ls_x_pos);
++	cfg->ls_up.def    = ::at32(button_list, ls_y_pos);
++	cfg->rs_left.def  = ::at32(button_list, rs_x_neg);
++	cfg->rs_down.def  = ::at32(button_list, rs_y_neg);
++	cfg->rs_right.def = ::at32(button_list, rs_x_pos);
++	cfg->rs_up.def    = ::at32(button_list, rs_y_pos);
++	cfg->start.def    = ::at32(button_list, options);
++	cfg->select.def   = ::at32(button_list, touch_pad);
++	cfg->ps.def       = cfg_pad::make_button_string(button_list, {{l3, r3}});
++	cfg->square.def   = ::at32(button_list, square);
++	cfg->cross.def    = ::at32(button_list, cross);
++	cfg->circle.def   = ::at32(button_list, circle);
++	cfg->triangle.def = ::at32(button_list, triangle);
++	cfg->left.def     = ::at32(button_list, left);
++	cfg->down.def     = ::at32(button_list, down);
++	cfg->right.def    = ::at32(button_list, right);
++	cfg->up.def       = ::at32(button_list, up);
++	cfg->r1.def       = ::at32(button_list, r1);
++	cfg->r2.def       = ::at32(button_list, r2);
++	cfg->r3.def       = ::at32(button_list, r3);
++	cfg->l1.def       = ::at32(button_list, l1);
++	cfg->l2.def       = ::at32(button_list, l2);
++	cfg->l3.def       = ::at32(button_list, l3);
++
++	cfg->pressure_intensity_button.def = ::at32(button_list, none);
++	cfg->analog_limiter_button.def = ::at32(button_list, none);
++	cfg->orientation_reset_button.def = ::at32(button_list, none);
++
++	cfg->lstick_anti_deadzone.def = static_cast<u32>(0.13 * thumb_max); // 13%
++	cfg->rstick_anti_deadzone.def = static_cast<u32>(0.13 * thumb_max); // 13%
++	cfg->lstickdeadzone.def    = 40; // between 0 and 255
++	cfg->rstickdeadzone.def    = 40; // between 0 and 255
++	cfg->ltriggerthreshold.def = 0;  // between 0 and 255
++	cfg->rtriggerthreshold.def = 0;  // between 0 and 255
++
++	cfg->colorR.def = 0;
++	cfg->colorG.def = 0;
++	cfg->colorB.def = 20;
++
++	cfg->from_default();
++}
++
++std::vector<pad_list_entry> ps4_pad_handler::list_devices()
++{
++	std::vector<pad_list_entry> list;
++	for (int i = 0; i < c_max_slots; i++)
++	{
++		list.emplace_back(m_name_string + std::to_string(i + 1), false);
++	}
++
++	return list;
++}
++
++std::shared_ptr<PadDevice> ps4_pad_handler::get_device(const std::string& device)
++{
++	std::lock_guard lock(m_mutex);
++	int slot = -1;
++
++	if (device.starts_with(m_name_string) && device.size() > m_name_string.size())
++	{
++		slot = std::atoi(device.c_str() + m_name_string.size()) - 1;
++	}
++	else if (device == "DualShock 4" || device.empty())
++	{
++		// default config: the players in order
++		slot = m_next_default_slot < c_max_slots ? m_next_default_slot++ : -1;
++	}
++
++	if (slot < 0 || slot >= c_max_slots)
++	{
++		return nullptr;
++	}
++
++	if (!m_devices[slot])
++	{
++		m_devices[slot] = std::make_shared<ps4_pad_device>();
++		m_devices[slot]->slot = slot;
++	}
++
++	return m_devices[slot];
++}
++
++bool ps4_pad_handler::open_pad(ps4_pad_device& dev)
++{
++	const auto users = signed_in_users();
++	if (dev.slot >= static_cast<int>(users.size()))
++	{
++		return false;
++	}
++
++	const s32 user = users[dev.slot];
++	s32 handle = scePadOpen(user, ORBIS_PAD_PORT_TYPE_STANDARD, 0, nullptr);
++
++	if (handle < 0)
++	{
++		// one handle per user and pad: an earlier open in this process may still own it
++		handle = scePadGetHandle(user, ORBIS_PAD_PORT_TYPE_STANDARD, 0);
++	}
++
++	if (handle < 0)
++	{
++		return false;
++	}
++
++	char name[32]{};
++	sceUserServiceGetUserName(user, name, sizeof(name));
++	ps4_trace("pad: player slot %d is user %s (0x%x), handle %d", dev.slot + 1, name, user, handle);
++
++	dev.user_id = user;
++	dev.handle = handle;
++	dev.last_large = dev.last_small = 0xff;
++	dev.last_color = 0xffffffff;
++	return true;
++}
++
++PadHandlerBase::connection ps4_pad_handler::update_connection(const std::shared_ptr<PadDevice>& device)
++{
++	auto dev = static_cast<ps4_pad_device*>(device.get());
++	if (!dev)
++	{
++		return connection::disconnected;
++	}
++
++	if (dev->handle < 0)
++	{
++		// a user may sign in later: look again every 2 s
++		const auto now = steady_clock::now();
++		if (now - dev->last_reconnect_attempt < 2s)
++		{
++			return connection::disconnected;
++		}
++
++		dev->last_reconnect_attempt = now;
++		if (!open_pad(*dev))
++		{
++			return connection::disconnected;
++		}
++	}
++
++	OrbisPadData data{};
++	if (scePadReadState(dev->handle, &data) != 0)
++	{
++		return dev->has_data ? connection::no_data : connection::disconnected;
++	}
++
++	if (!data.connected)
++	{
++		dev->has_data = false;
++		return connection::disconnected;
++	}
++
++	dev->data = data;
++	dev->has_data = true;
++	return connection::connected;
++}
++
++std::unordered_map<u32, u16> ps4_pad_handler::get_button_values(const std::shared_ptr<PadDevice>& device)
++{
++	std::unordered_map<u32, u16> keys;
++	auto dev = static_cast<ps4_pad_device*>(device.get());
++	if (!dev || !dev->has_data)
++	{
++		return keys;
++	}
++
++	const OrbisPadData& d = dev->data;
++	const u32 b = d.buttons;
++	const auto pressed = [&](u32 mask) -> u16 { return (b & mask) ? 255 : 0; };
++
++	keys[ls_x_neg] = stick_value(d.leftStick.x, false);
++	keys[ls_x_pos] = stick_value(d.leftStick.x, true);
++	// Up is the negative on the pad
++	keys[ls_y_neg] = stick_value(d.leftStick.y, true);
++	keys[ls_y_pos] = stick_value(d.leftStick.y, false);
++	keys[rs_x_neg] = stick_value(d.rightStick.x, false);
++	keys[rs_x_pos] = stick_value(d.rightStick.x, true);
++	keys[rs_y_neg] = stick_value(d.rightStick.y, true);
++	keys[rs_y_pos] = stick_value(d.rightStick.y, false);
++
++	keys[up]        = pressed(ORBIS_PAD_BUTTON_UP);
++	keys[down]      = pressed(ORBIS_PAD_BUTTON_DOWN);
++	keys[left]      = pressed(ORBIS_PAD_BUTTON_LEFT);
++	keys[right]     = pressed(ORBIS_PAD_BUTTON_RIGHT);
++	keys[cross]     = pressed(ORBIS_PAD_BUTTON_CROSS);
++	keys[circle]    = pressed(ORBIS_PAD_BUTTON_CIRCLE);
++	keys[square]    = pressed(ORBIS_PAD_BUTTON_SQUARE);
++	keys[triangle]  = pressed(ORBIS_PAD_BUTTON_TRIANGLE);
++	keys[l1]        = pressed(ORBIS_PAD_BUTTON_L1);
++	keys[r1]        = pressed(ORBIS_PAD_BUTTON_R1);
++	keys[l3]        = pressed(ORBIS_PAD_BUTTON_L3);
++	keys[r3]        = pressed(ORBIS_PAD_BUTTON_R3);
++	keys[options]   = pressed(ORBIS_PAD_BUTTON_OPTIONS);
++	keys[touch_pad] = pressed(ORBIS_PAD_BUTTON_TOUCH_PAD);
++
++	// analog triggers
++	keys[l2] = d.analogButtons.l2;
++	keys[r2] = d.analogButtons.r2;
++
++	return keys;
++}
++
++pad_preview_values ps4_pad_handler::get_preview_values(const std::unordered_map<u32, u16>& data, const std::vector<std::string>& buttons)
++{
++	if (buttons.size() < 6)
++		return {};
++
++	return {
++		::at32(data, l2),
++		::at32(data, r2),
++		buttons[3].empty() ? 0 : (::at32(data, ls_x_pos) - ::at32(data, ls_x_neg)),
++		buttons[2].empty() ? 0 : (::at32(data, ls_y_pos) - ::at32(data, ls_y_neg)),
++		buttons[5].empty() ? 0 : (::at32(data, rs_x_pos) - ::at32(data, rs_x_neg)),
++		buttons[4].empty() ? 0 : (::at32(data, rs_y_pos) - ::at32(data, rs_y_neg)),
++	};
++}
++
++bool ps4_pad_handler::get_is_left_trigger(const std::shared_ptr<PadDevice>& /*device*/, u32 keyCode)
++{
++	return keyCode == l2;
++}
++
++bool ps4_pad_handler::get_is_right_trigger(const std::shared_ptr<PadDevice>& /*device*/, u32 keyCode)
++{
++	return keyCode == r2;
++}
++
++bool ps4_pad_handler::get_is_left_stick(const std::shared_ptr<PadDevice>& /*device*/, u32 keyCode)
++{
++	return keyCode >= ls_x_neg && keyCode <= ls_y_pos;
++}
++
++bool ps4_pad_handler::get_is_right_stick(const std::shared_ptr<PadDevice>& /*device*/, u32 keyCode)
++{
++	return keyCode >= rs_x_neg && keyCode <= rs_y_pos;
++}
++
++void ps4_pad_handler::get_extended_info(const pad_ensemble& binding)
++{
++	const auto& pad = binding.pad;
++	auto dev = static_cast<ps4_pad_device*>(binding.device.get());
++	if (!dev || !pad || !dev->has_data)
++		return;
++
++	pad->m_battery_level = 100;
++	pad->m_cable_state = 1;
++
++	// OpenOrbis' OrbisPadData names the sensor fields backwards: "vel" holds the acceleration (G),
++	// "acell" the angular velocity (rad/s) (DolphinPS4, verified on an official pad)
++	const f32 accel_x = dev->data.vel.x;
++	const f32 accel_y = dev->data.vel.y;
++	const f32 accel_z = dev->data.vel.z;
++	constexpr f32 rad_to_deg = 57.29578f;
++	const f32 gyro_x = dev->data.acell.x * rad_to_deg;
++	const f32 gyro_y = dev->data.acell.y * rad_to_deg;
++	const f32 gyro_z = dev->data.acell.z * rad_to_deg;
++
++	// as the DS4 HID handler: DS3 sensor range
++	pad->m_sensors[0].m_value = Clamp0To1023(-accel_x * MOTION_ONE_G + 512);
++	pad->m_sensors[1].m_value = Clamp0To1023(-accel_y * MOTION_ONE_G + 512);
++	pad->m_sensors[2].m_value = Clamp0To1023(-accel_z * MOTION_ONE_G + 512);
++	pad->m_sensors[3].m_value = Clamp0To1023(-gyro_y * (123.f / 90.f) + 512);
++
++	set_raw_orientation(pad->move_data, -accel_x, -accel_y, -accel_z, -gyro_x, -gyro_y, -gyro_z);
++}
++
++void ps4_pad_handler::apply_pad_data(const pad_ensemble& binding)
++{
++	const auto& pad = binding.pad;
++	auto dev = static_cast<ps4_pad_device*>(binding.device.get());
++	if (!dev || dev->handle < 0 || !dev->config || !pad)
++		return;
++
++	cfg_pad* config = dev->config;
++	const u8 speed_large = config->get_large_motor_speed(pad->m_vibrate_motors);
++	const u8 speed_small = config->get_small_motor_speed(pad->m_vibrate_motors);
++
++	if (speed_large != dev->last_large || speed_small != dev->last_small)
++	{
++		OrbisPadVibeParam vibration{speed_large, speed_small};
++		scePadSetVibration(dev->handle, &vibration);
++		dev->last_large = speed_large;
++		dev->last_small = speed_small;
++	}
++
++	const u32 color = (config->colorR << 16) | (config->colorG << 8) | config->colorB;
++	if (color != dev->last_color)
++	{
++		OrbisPadColor light{static_cast<u8>(config->colorR), static_cast<u8>(config->colorG), static_cast<u8>(config->colorB), 0};
++		scePadSetLightBar(dev->handle, &light);
++		dev->last_color = color;
++	}
++}
++
++void ps4_pad_handler::SetPadData(const std::string& padId, u8 player_id, u8 large_motor, u8 small_motor, s32 r, s32 g, s32 b, bool /*player_led*/, bool /*battery_led*/, u32 /*battery_led_brightness*/)
++{
++	auto dev = std::static_pointer_cast<ps4_pad_device>(get_device(padId));
++	if (!dev || dev->handle < 0)
++		return;
++
++	dev->player_id = player_id;
++	OrbisPadVibeParam vibration{large_motor, small_motor};
++	scePadSetVibration(dev->handle, &vibration);
++
++	if (r >= 0 && g >= 0 && b >= 0 && r <= 255 && g <= 255 && b <= 255)
++	{
++		OrbisPadColor light{static_cast<u8>(r), static_cast<u8>(g), static_cast<u8>(b), 0};
++		scePadSetLightBar(dev->handle, &light);
++	}
++}
+diff --git a/rpcs3/ps4/ps4_pad_handler.h b/rpcs3/ps4/ps4_pad_handler.h
+new file mode 100644
+index 000000000..184d718a3
+--- /dev/null
++++ b/rpcs3/ps4/ps4_pad_handler.h
+@@ -0,0 +1,85 @@
++#pragma once
++
++#include "Emu/Io/PadHandler.h"
++
++#include <orbis/Pad.h>
++
++#include <array>
++#include <mutex>
++
++// rcps3: the PS4's DualShock 4 controllers through ScePad, as RPCS3's "DualShock 4" handler (the
++// HID one can't open devices on the PS4). Device "DualShock 4 N" is the Nth signed-in user's pad
++// (the user who started the app first); the plain "DualShock 4" of a default config takes the
++// next one in player order.
++class ps4_pad_device final : public PadDevice
++{
++public:
++	int slot = 0;            // 0..3: which signed-in user
++	s32 user_id = -1;
++	s32 handle = -1;
++	OrbisPadData data{};
++	bool has_data = false;
++	u8 last_large = 0xff;
++	u8 last_small = 0xff;
++	u32 last_color = 0xffffffff;
++};
++
++class ps4_pad_handler final : public PadHandlerBase
++{
++	enum ps4_key_codes
++	{
++		none = 0,
++		triangle,
++		circle,
++		cross,
++		square,
++		left,
++		right,
++		up,
++		down,
++		r1,
++		r2,
++		r3,
++		options,
++		touch_pad,
++		l1,
++		l2,
++		l3,
++
++		ls_x_neg,
++		ls_x_pos,
++		ls_y_neg,
++		ls_y_pos,
++		rs_x_neg,
++		rs_x_pos,
++		rs_y_neg,
++		rs_y_pos,
++	};
++
++public:
++	ps4_pad_handler();
++	~ps4_pad_handler() override;
++
++	bool Init() override;
++	void init_config(cfg_pad* cfg) override;
++	std::vector<pad_list_entry> list_devices() override;
++	void SetPadData(const std::string& padId, u8 player_id, u8 large_motor, u8 small_motor, s32 r, s32 g, s32 b, bool player_led, bool battery_led, u32 battery_led_brightness) override;
++
++private:
++	std::shared_ptr<PadDevice> get_device(const std::string& device) override;
++	bool get_is_left_trigger(const std::shared_ptr<PadDevice>& device, u32 keyCode) override;
++	bool get_is_right_trigger(const std::shared_ptr<PadDevice>& device, u32 keyCode) override;
++	bool get_is_left_stick(const std::shared_ptr<PadDevice>& device, u32 keyCode) override;
++	bool get_is_right_stick(const std::shared_ptr<PadDevice>& device, u32 keyCode) override;
++	PadHandlerBase::connection update_connection(const std::shared_ptr<PadDevice>& device) override;
++	void get_extended_info(const pad_ensemble& binding) override;
++	void apply_pad_data(const pad_ensemble& binding) override;
++	std::unordered_map<u32, u16> get_button_values(const std::shared_ptr<PadDevice>& device) override;
++	pad_preview_values get_preview_values(const std::unordered_map<u32, u16>& data, const std::vector<std::string>& buttons) override;
++
++	bool open_pad(ps4_pad_device& dev);
++
++	std::array<std::shared_ptr<ps4_pad_device>, 4> m_devices{};
++	int m_next_default_slot = 0;
++	std::mutex m_mutex;
++};
+diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
+new file mode 100644
+index 000000000..797efc12d
+--- /dev/null
++++ b/rpcs3/ps4/ps4_platform.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++// rcps3: RPCS3's PS4 frontend - shared definitions.
++//
++//   /app0                       packaged files (eboot.bin, version.txt)
++//   /data/rcps3                 RPCS3's config folder: config.yml, vfs.yml, input_configs, logs
++//                               (boot-trace.log, crash.log, hang.log, RPCS3.log in cache/)
++//   /data/rcps3/dev_hdd0        the PS3's hard disk (installed PSN games, saves)
++//   /data/rcps3/dev_flash       the PS3's firmware (installed from PS3UPDAT.PUP)
++//   /data/rcps3/games           disc games (folders with PS3_GAME, or .iso)
++//   /data/rcps3/PS3UPDAT.PUP    the firmware to install at the next start
++//   /data/rcps3/packages        .pkg files (PSN games, updates, DLC) to install at the next start
++
++#include "util/types.hpp"
++
++#include <string>
++
++namespace ps4
++{
++	// VideoOut's 1080p output (the system scales it for a 720p TV)
++	constexpr u32 c_width = 1920;
++	constexpr u32 c_height = 1080;
++
++	inline const std::string c_data_root = "/data/rcps3";
++
++	// The app's version (/app0/version.txt, written by scripts/package-rcps3.sh)
++	std::string app_version();
++
++	// rpcs3/ps4/ps4_firmware.cpp: installs /data/rcps3/PS3UPDAT.PUP if present (once)
++	void install_pending_firmware();
++
++	// rpcs3/ps4/ps4_firmware.cpp: installs the .pkg files in /data/rcps3/packages
++	void install_pending_packages();
++
++	// rpcs3/ps4/ps4_gs_frame.cpp: frames presented (for the performance monitor)
++	u64 frames_presented();
++}
++
++// One line in /data/rcps3/boot-trace.log (port/ps4_crashlog.cpp), printf style.
++void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++
++// port/ps4_crashlog.cpp, port/ps4_sampler.cpp
++extern "C" void ps4_boot_trace(const char* line);
++extern "C" void ps4_watch_thread(const char* name);
++extern "C" void ps4_sampler_register_thread(const char* name);
++extern "C" void ps4_sampler_start();
++extern "C" void ps4_thread_busy_report(char* out, size_t size, int min_percent);
+diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
+new file mode 100644
+index 000000000..2f05bd838
+--- /dev/null
++++ b/rpcs3/ps4/ps4_stubs.cpp
+@@ -0,0 +1,79 @@
++// rcps3: definitions the core expects from parts of the desktop frontend that don't exist on the
++// PS4 (Qt-based input helpers, the pad settings dialog), the emulator's side of the crash reports
++// (port/ps4_crashlog.cpp), and definitions for weak references: create-fself refuses an executable
++// with undefined weak symbols ("missing module for symbol").
++#include "stdafx.h"
++
++#include "Emu/Io/pad_config.h"
++#include "Emu/Cell/PPUThread.h"
++#include "Emu/Cell/SPUThread.h"
++#include "Input/mouse_gyro_handler.h"
++
++#include <unistd.h>
++
++#include <cstdio>
++
++// rpcs3qt/pad_settings_dialog.cpp defines it on the desktop
++cfg_input_configurations g_cfg_input_configs;
++
++// Input/mouse_gyro_handler.cpp needs Qt mouse events; there is no mouse on the PS4
++void mouse_gyro_handler::clear() {}
++bool mouse_gyro_handler::toggle_enabled() { return false; }
++void mouse_gyro_handler::set_enabled(bool /*enabled*/) {}
++void mouse_gyro_handler::handle_event(QEvent* /*ev*/, const QWindow& /*win*/) {}
++void mouse_gyro_handler::apply_gyro(const std::shared_ptr<Pad>& /*pad*/) {}
++
++extern "C"
++{
++	// FFmpeg 7.1 builds h2645_sei.o for H.264 but aom_film_grain.o only with HEVC: H.264 never
++	// allocates AOM film grain parameters, so there is nothing to free.
++	void ff_aom_uninit_film_grain_params(void* /*s*/) {}
++
++	// zstd's tracing hooks (zstd_trace.h): a context of 0 means "don't trace"
++	unsigned long long ZSTD_trace_compress_begin(const void* /*cctx*/) { return 0; }
++	void ZSTD_trace_compress_end(unsigned long long /*ctx*/, const void* /*trace*/) {}
++	unsigned long long ZSTD_trace_decompress_begin(const void* /*dctx*/) { return 0; }
++	void ZSTD_trace_decompress_end(unsigned long long /*ctx*/, const void* /*trace*/) {}
++
++	// coverage hooks some libraries test for
++	void __gcov_dump() {}
++	void __gcov_flush() {}
++
++	// (the empty TLS init functions are in ps4_tls_init.c: not next to the headers that refer to them)
++
++	// --- the emulator's part of crash.log and hang.log (port/ps4_crashlog.cpp, ps4_sampler.cpp) ---
++
++	// The crashing thread's guest CPU, if it is one: written without locks or allocations
++	void ps4_crash_guest_regs(int fd)
++	{
++		char line[256];
++		int n = 0;
++
++		if (const auto ppu = get_current_cpu_thread<ppu_thread>())
++		{
++			n = std::snprintf(line, sizeof(line), "\n== PPU at the crash: cia %08x lr %08llx ctr %08llx\n", ppu->cia,
++				static_cast<unsigned long long>(ppu->lr), static_cast<unsigned long long>(ppu->ctr));
++			write(fd, line, n);
++
++			for (int i = 0; i < 32; i += 4)
++			{
++				n = std::snprintf(line, sizeof(line), "r%-2d %016llx  r%-2d %016llx  r%-2d %016llx  r%-2d %016llx\n",
++					i, static_cast<unsigned long long>(ppu->gpr[i]), i + 1, static_cast<unsigned long long>(ppu->gpr[i + 1]),
++					i + 2, static_cast<unsigned long long>(ppu->gpr[i + 2]), i + 3, static_cast<unsigned long long>(ppu->gpr[i + 3]));
++				write(fd, line, n);
++			}
++		}
++		else if (const auto spu = get_current_cpu_thread<spu_thread>())
++		{
++			n = std::snprintf(line, sizeof(line), "\n== SPU at the crash: pc %05x\n", spu->pc);
++			write(fd, line, n);
++		}
++	}
++
++	void ps4_crash_guest_info() {}
++	void ps4_crash_jit_info(int /*fd*/, uint64_t /*rip*/, int /*brief*/) {}
++	void ps4_crash_note() {}
++	void ps4_crash_restart() {}
++	void ps4_hang_guest_threads(int /*fd*/) {}
++	void ps4_recompiler_status(int /*fd*/) {}
++}
+diff --git a/rpcs3/ps4/ps4_tls_init.c b/rpcs3/ps4/ps4_tls_init.c
+new file mode 100644
+index 000000000..1f442d0b9
+--- /dev/null
++++ b/rpcs3/ps4/ps4_tls_init.c
+@@ -0,0 +1,22 @@
++// rcps3: empty TLS init functions for thread_local variables that headers declare extern.
++//
++// Every use of such a variable calls its TLS init function if one is linked in (a weak reference
++// named _ZTH<variable>). These variables are all constant-initialized, so their definitions emit
++// none, and the references stay undefined - which create-fself refuses ("missing module for
++// symbol"). An empty one is exactly what an unresolved reference means. In a C file of its own:
++// in a C++ file that includes the declaring headers, clang renames the clashing references.
++// A new variable of this kind shows up as a create-fself error naming its _ZTH symbol: add it here.
++
++void ps4_empty_tls_init(void) {}
++
++#define PS4_EMPTY_TLS_INIT(name) void name(void) __attribute__((alias("ps4_empty_tls_init")));
++PS4_EMPTY_TLS_INIT(_ZTH16g_tls_log_prefix)
++PS4_EMPTY_TLS_INIT(_ZTH17g_tls_log_control)
++PS4_EMPTY_TLS_INIT(_ZTH20g_tls_serialize_name)
++PS4_EMPTY_TLS_INIT(_ZTHN10cpu_thread17g_tls_this_threadE)
++PS4_EMPTY_TLS_INIT(_ZTHN10id_manager4g_idE)
++PS4_EMPTY_TLS_INIT(_ZTHN11thread_ctrl17g_tls_this_threadE)
++PS4_EMPTY_TLS_INIT(_ZTHN2fs11g_tls_errorE)
++PS4_EMPTY_TLS_INIT(_ZTHN2vm12g_tls_lockedE)
++PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj11g_to_notifyE)
++PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
+diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
+new file mode 100644
+index 000000000..23399715c
+--- /dev/null
++++ b/rpcs3/ps4/ps4_vulkan.cpp
+@@ -0,0 +1,678 @@
++// rcps3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
++// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
++//
++// RADV (DolphinPS4's GNM port) is linked into the executable, exports only its ICD interface and
++// has no WSI. This file:
++// - exports every vk* function (generated ps4_vk_entrypoints.inc) the way the Vulkan loader does,
++//   forwarding to RADV through vk_icdGetInstanceProcAddr,
++// - adds VK_EXT_headless_surface and VK_KHR_swapchain: the swapchain images are linear R8G8B8A8
++//   images in host-visible memory (GPU address = CPU address on the PS4), registered as VideoOut
++//   buffers, and presenting queues a VideoOut flip behind the GPU work submitted so far
++//   (ac_ps4_submit_flip in the Mesa winsys).
++#include "stdafx.h"
++#include "ps4_platform.h"
++
++#include "Emu/RSX/VK/VulkanAPI.h"
++
++#include <orbis/VideoOut.h>
++#include <orbis/libkernel.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++LOG_CHANNEL(ps4_vk_log, "PS4VK");
++
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_common_GetDeviceProcAddr(VkDevice device, const char* name);
++// port/mesa/ac_ps4_drm.c: queues a VideoOut flip behind the submitted GPU work (GPU-side flip)
++extern "C" int ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg);
++
++namespace
++{
++	constexpr u32 c_max_images = 4;
++	constexpr VkDeviceSize c_framebuffer_align = 2 << 20; // VideoOut buffer alignment
++
++	struct ps4_surface
++	{
++		u32 magic = 0x50533453;
++	};
++
++	struct ps4_swapchain
++	{
++		VkDevice device;
++		u32 image_count;
++		VkImage images[c_max_images]{};
++		VkDeviceMemory memory[c_max_images]{};
++		int buffer_set = -1;
++		int first_buffer = 0;
++		u32 next_image = 0;
++		u32 flip_mode = ORBIS_VIDEO_OUT_FLIP_VSYNC;
++	};
++
++	VkInstance s_instance = VK_NULL_HANDLE;
++	VkPhysicalDevice s_physical_device = VK_NULL_HANDLE;
++	int s_video = -1;
++	OrbisKernelEqueue s_flip_queue;
++	u64 s_flips_submitted = 0;
++	int s_next_first_buffer = 0;
++	std::mutex s_mutex;
++
++	template <typename T>
++	T device_fn(VkDevice device, const char* name)
++	{
++		return reinterpret_cast<T>(vk_common_GetDeviceProcAddr(device, name));
++	}
++
++	template <typename T>
++	T instance_fn(const char* name)
++	{
++		return reinterpret_cast<T>(vk_icdGetInstanceProcAddr(s_instance, name));
++	}
++
++	bool open_video_out()
++	{
++		if (s_video >= 0)
++		{
++			return true;
++		}
++
++		s_video = sceVideoOutOpen(0xFF, 0, 0, nullptr);
++		if (s_video < 0)
++		{
++			ps4_vk_log.error("sceVideoOutOpen failed: 0x%x", s_video);
++			return false;
++		}
++
++		sceKernelCreateEqueue(&s_flip_queue, "rcps3 flip");
++		sceVideoOutAddFlipEvent(s_flip_queue, s_video, nullptr);
++		return true;
++	}
++
++	// Enumeration result with extra extensions appended (count/properties two-call idiom).
++	// Surface extensions RADV might list itself are dropped: there is no WSI in it.
++	VkResult with_extensions(std::vector<VkExtensionProperties>& list, std::initializer_list<std::pair<const char*, u32>> extra, u32* count, VkExtensionProperties* props)
++	{
++		std::erase_if(list, [](const VkExtensionProperties& p)
++		{
++			return std::strcmp(p.extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0 ||
++				std::strcmp(p.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0 ||
++				std::strcmp(p.extensionName, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME) == 0 ||
++				std::strcmp(p.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0 ||
++				std::strcmp(p.extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0 ||
++				std::strcmp(p.extensionName, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME) == 0 ||
++				std::strcmp(p.extensionName, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) == 0;
++		});
++
++		for (const auto& [name, spec_version] : extra)
++		{
++			VkExtensionProperties p{};
++			std::strncpy(p.extensionName, name, VK_MAX_EXTENSION_NAME_SIZE - 1);
++			p.specVersion = spec_version;
++			list.push_back(p);
++		}
++
++		if (props == nullptr)
++		{
++			*count = static_cast<u32>(list.size());
++			return VK_SUCCESS;
++		}
++
++		const u32 n = std::min<u32>(*count, static_cast<u32>(list.size()));
++		std::memcpy(props, list.data(), n * sizeof(VkExtensionProperties));
++		*count = n;
++		return n < list.size() ? VK_INCOMPLETE : VK_SUCCESS;
++	}
++
++	std::vector<const char*> without_extensions(u32 count, const char* const* names, std::initializer_list<const char*> drop)
++	{
++		std::vector<const char*> result;
++		for (u32 i = 0; i < count; i++)
++		{
++			if (std::none_of(drop.begin(), drop.end(), [&](const char* d) { return std::strcmp(names[i], d) == 0; }))
++			{
++				result.push_back(names[i]);
++			}
++		}
++
++		return result;
++	}
++
++	// --- instance level ---
++
++	VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceExtensionProperties(const char* layer, u32* count, VkExtensionProperties* props)
++	{
++		const auto real = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
++		u32 n = 0;
++		real(layer, &n, nullptr);
++		std::vector<VkExtensionProperties> list(n);
++		real(layer, &n, list.data());
++		list.resize(n);
++		return with_extensions(list, {{VK_KHR_SURFACE_EXTENSION_NAME, 25}, {VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, 1}}, count, props);
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceLayerProperties(u32* count, VkLayerProperties* /*props*/)
++	{
++		*count = 0;
++		return VK_SUCCESS;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks* alloc, VkInstance* instance)
++	{
++		const auto real = reinterpret_cast<PFN_vkCreateInstance>(vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
++		VkInstanceCreateInfo copy = *info;
++		auto names = without_extensions(info->enabledExtensionCount, info->ppEnabledExtensionNames,
++			{VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME});
++		copy.enabledExtensionCount = static_cast<u32>(names.size());
++		copy.ppEnabledExtensionNames = names.data();
++		// No layers on the PS4 (validation can't be loaded)
++		copy.enabledLayerCount = 0;
++		copy.ppEnabledLayerNames = nullptr;
++		const VkResult r = real(&copy, alloc, instance);
++		if (r == VK_SUCCESS)
++		{
++			s_instance = *instance;
++		}
++
++		ps4_trace("vulkan: instance created (%d)", static_cast<int>(r));
++		return r;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice physical_device, const char* layer, u32* count, VkExtensionProperties* props)
++	{
++		const auto real = instance_fn<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
++		u32 n = 0;
++		real(physical_device, layer, &n, nullptr);
++		std::vector<VkExtensionProperties> list(n);
++		real(physical_device, layer, &n, list.data());
++		list.resize(n);
++		return with_extensions(list, {{VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70}}, count, props);
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* alloc, VkDevice* device)
++	{
++		const auto real = instance_fn<PFN_vkCreateDevice>("vkCreateDevice");
++		VkDeviceCreateInfo copy = *info;
++		auto names = without_extensions(info->enabledExtensionCount, info->ppEnabledExtensionNames, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
++		copy.enabledExtensionCount = static_cast<u32>(names.size());
++		copy.ppEnabledExtensionNames = names.data();
++		s_physical_device = physical_device;
++		const VkResult r = real(physical_device, &copy, alloc, device);
++		ps4_trace("vulkan: device created (%d), %u extensions", static_cast<int>(r), copy.enabledExtensionCount);
++		return r;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL CreateHeadlessSurfaceEXT(VkInstance, const VkHeadlessSurfaceCreateInfoEXT*, const VkAllocationCallbacks*, VkSurfaceKHR* surface)
++	{
++		*surface = reinterpret_cast<VkSurfaceKHR>(new ps4_surface());
++		return VK_SUCCESS;
++	}
++
++	VKAPI_ATTR void VKAPI_CALL DestroySurfaceKHR(VkInstance, VkSurfaceKHR surface, const VkAllocationCallbacks*)
++	{
++		delete reinterpret_cast<ps4_surface*>(surface);
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice, u32 queue_family, VkSurfaceKHR, VkBool32* supported)
++	{
++		*supported = queue_family == 0 ? VK_TRUE : VK_FALSE; // the graphics queue family
++		return VK_SUCCESS;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR* caps)
++	{
++		*caps = {};
++		caps->minImageCount = 2;
++		caps->maxImageCount = 3; // render into one while one is shown and one is queued (DolphinPS4)
++		caps->currentExtent = {ps4::c_width, ps4::c_height};
++		caps->minImageExtent = caps->currentExtent;
++		caps->maxImageExtent = caps->currentExtent;
++		caps->maxImageArrayLayers = 1;
++		caps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++		caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++		caps->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++		caps->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++		return VK_SUCCESS;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice, VkSurfaceKHR, u32* count, VkSurfaceFormatKHR* formats)
++	{
++		// VideoOut A8B8G8R8 = R8G8B8A8 in memory (verified by DolphinPS4)
++		if (formats == nullptr)
++		{
++			*count = 1;
++			return VK_SUCCESS;
++		}
++
++		if (*count < 1)
++		{
++			return VK_INCOMPLETE;
++		}
++
++		formats[0] = {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
++		*count = 1;
++		return VK_SUCCESS;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice, VkSurfaceKHR, u32* count, VkPresentModeKHR* modes)
++	{
++		const VkPresentModeKHR supported[] = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR};
++		if (modes == nullptr)
++		{
++			*count = static_cast<u32>(std::size(supported));
++			return VK_SUCCESS;
++		}
++
++		const u32 n = std::min<u32>(*count, static_cast<u32>(std::size(supported)));
++		std::memcpy(modes, supported, n * sizeof(VkPresentModeKHR));
++		*count = n;
++		return n < std::size(supported) ? VK_INCOMPLETE : VK_SUCCESS;
++	}
++
++	// --- device level ---
++
++	u32 host_visible_memory_type(u32 type_bits)
++	{
++		VkPhysicalDeviceMemoryProperties props;
++		instance_fn<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(s_physical_device, &props);
++		const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++		for (u32 i = 0; i < props.memoryTypeCount; i++)
++		{
++			if ((type_bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want)
++			{
++				return i;
++			}
++		}
++
++		return umax;
++	}
++
++	void free_swapchain(ps4_swapchain* sc)
++	{
++		if (sc->buffer_set >= 0)
++		{
++			sceVideoOutUnregisterBuffers(s_video, sc->buffer_set);
++		}
++
++		const auto destroy_image = device_fn<PFN_vkDestroyImage>(sc->device, "vkDestroyImage");
++		const auto free_memory = device_fn<PFN_vkFreeMemory>(sc->device, "vkFreeMemory");
++		for (u32 i = 0; i < sc->image_count; i++)
++		{
++			if (sc->images[i])
++			{
++				destroy_image(sc->device, sc->images[i], nullptr);
++			}
++
++			if (sc->memory[i])
++			{
++				free_memory(sc->device, sc->memory[i], nullptr);
++			}
++		}
++
++		delete sc;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks*, VkSwapchainKHR* swapchain)
++	{
++		std::lock_guard lock(s_mutex);
++		if (!open_video_out())
++		{
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++
++		auto sc = new ps4_swapchain();
++		sc->device = device;
++		sc->image_count = std::clamp<u32>(info->minImageCount, 2, c_max_images);
++		sc->flip_mode = info->presentMode == VK_PRESENT_MODE_FIFO_KHR ? ORBIS_VIDEO_OUT_FLIP_VSYNC : ORBIS_VIDEO_OUT_FLIP_HSYNC;
++		const auto create_image = device_fn<PFN_vkCreateImage>(device, "vkCreateImage");
++		const auto get_requirements = device_fn<PFN_vkGetImageMemoryRequirements>(device, "vkGetImageMemoryRequirements");
++		const auto allocate_memory = device_fn<PFN_vkAllocateMemory>(device, "vkAllocateMemory");
++		const auto map_memory = device_fn<PFN_vkMapMemory>(device, "vkMapMemory");
++		const auto bind_memory = device_fn<PFN_vkBindImageMemory>(device, "vkBindImageMemory");
++		const auto get_layout = device_fn<PFN_vkGetImageSubresourceLayout>(device, "vkGetImageSubresourceLayout");
++		void* addresses[c_max_images]{};
++		u32 pitch = ps4::c_width;
++
++		for (u32 i = 0; i < sc->image_count; i++)
++		{
++			VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++			ici.imageType = VK_IMAGE_TYPE_2D;
++			ici.format = VK_FORMAT_R8G8B8A8_UNORM;
++			ici.extent = {ps4::c_width, ps4::c_height, 1};
++			ici.mipLevels = 1;
++			ici.arrayLayers = 1;
++			ici.samples = VK_SAMPLE_COUNT_1_BIT;
++			ici.tiling = VK_IMAGE_TILING_LINEAR;
++			ici.usage = info->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++			ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++			VkResult r = create_image(device, &ici, nullptr, &sc->images[i]);
++			if (r != VK_SUCCESS)
++			{
++				ps4_vk_log.error("vkCreateImage failed: %d", static_cast<int>(r));
++				free_swapchain(sc);
++				return r;
++			}
++
++			VkMemoryRequirements req;
++			get_requirements(device, sc->images[i], &req);
++
++			// VideoOut wants 2 MiB aligned buffers: over-allocate, bind at an aligned offset
++			VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++			mai.allocationSize = req.size + c_framebuffer_align;
++			mai.memoryTypeIndex = host_visible_memory_type(req.memoryTypeBits);
++			u8* base = nullptr;
++			r = allocate_memory(device, &mai, nullptr, &sc->memory[i]);
++			if (r == VK_SUCCESS)
++			{
++				r = map_memory(device, sc->memory[i], 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&base));
++			}
++
++			if (r != VK_SUCCESS)
++			{
++				ps4_vk_log.error("swapchain memory failed: %d", static_cast<int>(r));
++				free_swapchain(sc);
++				return r;
++			}
++
++			const uptr base_address = reinterpret_cast<uptr>(base);
++			VkDeviceSize offset = ((base_address + c_framebuffer_align - 1) & ~(c_framebuffer_align - 1)) - base_address;
++			offset = (offset + req.alignment - 1) & ~(req.alignment - 1);
++			bind_memory(device, sc->images[i], sc->memory[i], offset);
++			VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++			VkSubresourceLayout layout;
++			get_layout(device, sc->images[i], &sub, &layout);
++			addresses[i] = base + offset + layout.offset;
++			pitch = static_cast<u32>(layout.rowPitch / 4);
++		}
++
++		OrbisVideoOutBufferAttribute attribute;
++		sceVideoOutSetBufferAttribute(&attribute, ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB, ORBIS_VIDEO_OUT_TILING_MODE_LINEAR, 0,
++			ps4::c_width, ps4::c_height, pitch);
++
++		// alternate between two buffer index ranges so a new swapchain can register while the old one is still on screen
++		sc->first_buffer = s_next_first_buffer;
++		s_next_first_buffer = s_next_first_buffer == 0 ? 8 : 0;
++		sc->buffer_set = sceVideoOutRegisterBuffers(s_video, sc->first_buffer, addresses, static_cast<int>(sc->image_count), &attribute);
++		if (sc->buffer_set < 0)
++		{
++			ps4_vk_log.error("sceVideoOutRegisterBuffers failed: 0x%x", sc->buffer_set);
++			free_swapchain(sc);
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++
++		ps4_trace("vulkan: swapchain of %u images %ux%u pitch %u, buffers %d+", sc->image_count, ps4::c_width, ps4::c_height, pitch, sc->first_buffer);
++		*swapchain = reinterpret_cast<VkSwapchainKHR>(sc);
++		return VK_SUCCESS;
++	}
++
++	VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks*)
++	{
++		if (!swapchain)
++		{
++			return;
++		}
++
++		std::lock_guard lock(s_mutex);
++		device_fn<PFN_vkDeviceWaitIdle>(device, "vkDeviceWaitIdle")(device);
++		free_swapchain(reinterpret_cast<ps4_swapchain*>(swapchain));
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL GetSwapchainImagesKHR(VkDevice, VkSwapchainKHR swapchain, u32* count, VkImage* images)
++	{
++		const auto sc = reinterpret_cast<ps4_swapchain*>(swapchain);
++		if (images == nullptr)
++		{
++			*count = sc->image_count;
++			return VK_SUCCESS;
++		}
++
++		const u32 n = std::min(*count, sc->image_count);
++		std::memcpy(images, sc->images, n * sizeof(VkImage));
++		*count = n;
++		return n < sc->image_count ? VK_INCOMPLETE : VK_SUCCESS;
++	}
++
++	// present statistics, logged every 10 s
++	struct
++	{
++		std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++		u64 flips = 0;
++		u64 wait_ns = 0;
++		u32 timeouts = 0;
++		s64 last_flip_arg = 0;
++	} s_stats;
++
++	// The image about to be rendered into must be off screen: with N images in rotation it was
++	// shown by flip n-N+1 and replaced on screen by flip n-N+2 (n = flips submitted).
++	void wait_image_off_screen(u32 image_count)
++	{
++		if (s_flips_submitted < image_count - 1)
++		{
++			return;
++		}
++
++		const s64 needed = static_cast<s64>(s_flips_submitted - (image_count - 2));
++		const auto t0 = std::chrono::steady_clock::now();
++		bool done = false;
++		for (int tries = 0; tries < 40 && !done; tries++)
++		{
++			OrbisVideoOutFlipStatus status{};
++			if (sceVideoOutGetFlipStatus(s_video, &status) < 0)
++			{
++				break;
++			}
++
++			s_stats.last_flip_arg = status.flipArg;
++			if (status.flipArg >= needed)
++			{
++				done = true;
++				break;
++			}
++
++			OrbisKernelEvent ev;
++			int got = 0;
++			OrbisKernelUseconds timeout = 5000;
++			sceKernelWaitEqueue(s_flip_queue, &ev, 1, &got, &timeout);
++		}
++
++		if (!done)
++		{
++			s_stats.timeouts++;
++		}
++
++		s_stats.wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++	}
++
++	void count_present()
++	{
++		s_stats.flips++;
++		const auto now = std::chrono::steady_clock::now();
++		const double secs = std::chrono::duration<double>(now - s_stats.start).count();
++		if (secs < 10.0)
++		{
++			return;
++		}
++
++		ps4_vk_log.notice("%.1f flips/s, acquire waits %.0f ms/s, %u timeouts, flipArg %lld of %llu submitted",
++			s_stats.flips / secs, s_stats.wait_ns / 1e6 / secs, s_stats.timeouts, static_cast<long long>(s_stats.last_flip_arg),
++			static_cast<unsigned long long>(s_flips_submitted));
++		s_stats.start = now;
++		s_stats.flips = 0;
++		s_stats.wait_ns = 0;
++		s_stats.timeouts = 0;
++	}
++
++	VkQueue graphics_queue(VkDevice device)
++	{
++		VkQueue queue = VK_NULL_HANDLE;
++		device_fn<PFN_vkGetDeviceQueue>(device, "vkGetDeviceQueue")(device, 0, 0, &queue);
++		return queue;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, u64, VkSemaphore semaphore, VkFence fence, u32* index)
++	{
++		const auto sc = reinterpret_cast<ps4_swapchain*>(swapchain);
++		wait_image_off_screen(sc->image_count);
++		*index = sc->next_image;
++		sc->next_image = (sc->next_image + 1) % sc->image_count;
++
++		if (semaphore || fence)
++		{
++			// signal the acquire semaphore/fence right away: the image is free
++			VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++			si.signalSemaphoreCount = semaphore ? 1 : 0;
++			si.pSignalSemaphores = &semaphore;
++			const VkResult r = device_fn<PFN_vkQueueSubmit>(device, "vkQueueSubmit")(graphics_queue(device), 1, &si, fence);
++			if (r != VK_SUCCESS)
++			{
++				ps4_vk_log.error("acquire signal submit failed: %d", static_cast<int>(r));
++			}
++
++			return r;
++		}
++
++		return VK_SUCCESS;
++	}
++
++	VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info)
++	{
++		VkResult result = VK_SUCCESS;
++		for (u32 i = 0; i < info->swapchainCount; i++)
++		{
++			const auto sc = reinterpret_cast<ps4_swapchain*>(info->pSwapchains[i]);
++			const auto queue_submit = device_fn<PFN_vkQueueSubmit>(sc->device, "vkQueueSubmit");
++
++			// consume the wait semaphores (one queue, in order: the rendering was submitted before)
++			std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++			VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++			si.waitSemaphoreCount = i == 0 ? info->waitSemaphoreCount : 0;
++			si.pWaitSemaphores = info->pWaitSemaphores;
++			si.pWaitDstStageMask = stages.data();
++			const u32 buffer = static_cast<u32>(sc->first_buffer) + info->pImageIndices[i];
++			const s64 arg = static_cast<s64>(s_flips_submitted + 1);
++			if (si.waitSemaphoreCount)
++			{
++				if (const VkResult sr = queue_submit(queue, 1, &si, VK_NULL_HANDLE); sr != VK_SUCCESS)
++				{
++					ps4_vk_log.error("present semaphore submit failed: %d", static_cast<int>(sr));
++				}
++			}
++
++			// the flip goes to the GPU behind the frame's commands: no CPU wait for the GPU or vblank
++			int r = ac_ps4_submit_flip(s_video, buffer, sc->flip_mode, arg);
++			const bool gpu_flip = r == 0;
++			if (!gpu_flip)
++			{
++				// fallback: wait for the GPU on the CPU, then flip
++				device_fn<PFN_vkQueueWaitIdle>(sc->device, "vkQueueWaitIdle")(queue);
++				r = sceVideoOutSubmitFlip(s_video, static_cast<int>(buffer), sc->flip_mode, arg);
++			}
++
++			if (r < 0)
++			{
++				ps4_vk_log.error("flip failed: 0x%x", r);
++				result = VK_ERROR_SURFACE_LOST_KHR;
++			}
++			else
++			{
++				s_flips_submitted++;
++				count_present();
++				if (s_flips_submitted <= 3)
++				{
++					ps4_trace("vulkan: flip %llu of buffer %u (%s)", static_cast<unsigned long long>(s_flips_submitted), buffer,
++						gpu_flip ? "GPU-side" : "CPU wait");
++				}
++			}
++
++			if (info->pResults)
++			{
++				info->pResults[i] = r < 0 ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++			}
++		}
++
++		return result;
++	}
++
++	PFN_vkVoidFunction intercept(const char* name)
++	{
++#define PS4_VK_ENTRY(fn) if (std::strcmp(name, "vk" #fn) == 0) return reinterpret_cast<PFN_vkVoidFunction>(&fn)
++		PS4_VK_ENTRY(EnumerateInstanceExtensionProperties);
++		PS4_VK_ENTRY(EnumerateInstanceLayerProperties);
++		PS4_VK_ENTRY(CreateInstance);
++		PS4_VK_ENTRY(EnumerateDeviceExtensionProperties);
++		PS4_VK_ENTRY(CreateDevice);
++		PS4_VK_ENTRY(CreateHeadlessSurfaceEXT);
++		PS4_VK_ENTRY(DestroySurfaceKHR);
++		PS4_VK_ENTRY(GetPhysicalDeviceSurfaceSupportKHR);
++		PS4_VK_ENTRY(GetPhysicalDeviceSurfaceCapabilitiesKHR);
++		PS4_VK_ENTRY(GetPhysicalDeviceSurfaceFormatsKHR);
++		PS4_VK_ENTRY(GetPhysicalDeviceSurfacePresentModesKHR);
++		PS4_VK_ENTRY(CreateSwapchainKHR);
++		PS4_VK_ENTRY(DestroySwapchainKHR);
++		PS4_VK_ENTRY(GetSwapchainImagesKHR);
++		PS4_VK_ENTRY(AcquireNextImageKHR);
++		PS4_VK_ENTRY(QueuePresentKHR);
++#undef PS4_VK_ENTRY
++		return nullptr;
++	}
++
++	// A Vulkan function this build can't provide: logged, fails like a missing extension
++	s32 missing_function()
++	{
++		ps4_vk_log.error("call to a Vulkan function the PS4 driver doesn't provide");
++		return VK_ERROR_EXTENSION_NOT_PRESENT;
++	}
++}
++
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name)
++{
++	// vulkan.hpp-style dispatch loaders look vkGetDeviceProcAddr up again through itself: RADV's
++	// would then resolve the swapchain functions, and it has none (all null)
++	if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
++	{
++		return reinterpret_cast<PFN_vkVoidFunction>(&vkGetDeviceProcAddr);
++	}
++
++	if (auto fn = intercept(name))
++	{
++		return fn;
++	}
++
++	return vk_common_GetDeviceProcAddr(device, name);
++}
++
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name)
++{
++	if (std::strcmp(name, "vkGetInstanceProcAddr") == 0)
++	{
++		return reinterpret_cast<PFN_vkVoidFunction>(&vkGetInstanceProcAddr);
++	}
++
++	if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
++	{
++		return reinterpret_cast<PFN_vkVoidFunction>(&vkGetDeviceProcAddr);
++	}
++
++	if (auto fn = intercept(name))
++	{
++		return fn;
++	}
++
++	return vk_icdGetInstanceProcAddr(instance, name);
++}
++
++// The exported entry points (ps4_vk_entrypoints.inc) resolve through this, once each
++static void* ps4_vk_resolve(const char* name)
++{
++	if (auto fn = vkGetInstanceProcAddr(s_instance, name))
++	{
++		return reinterpret_cast<void*>(fn);
++	}
++
++	ps4_trace("vulkan: %s is not available (instance %p)", name, static_cast<void*>(s_instance));
++	return reinterpret_cast<void*>(&missing_function);
++}
++
++#include "ps4_vk_entrypoints.inc"
+diff --git a/rpcs3/ps4/qt_shim/QObject b/rpcs3/ps4/qt_shim/QObject
+new file mode 100644
+index 000000000..71b219a11
+--- /dev/null
++++ b/rpcs3/ps4/qt_shim/QObject
+@@ -0,0 +1,96 @@
++#pragma once
++
++// rcps3: just enough of QObject/QString for rpcs3qt/localized_emu.h, the English texts of RPCS3's
++// native overlays (Big Picture mode, home menu, dialogs), without Qt on the PS4.
++
++#include <string>
++#include <string_view>
++#include <type_traits>
++#include <utility>
++
++#ifndef Q_OBJECT
++#define Q_OBJECT
++#endif
++
++class QString
++{
++	std::string m_text;
++
++	static std::string to_text(const QString& v) { return v.m_text; }
++	static std::string to_text(const std::string& v) { return v; }
++	static std::string to_text(std::string_view v) { return std::string(v); }
++	static std::string to_text(const char* v) { return v ? v : ""; }
++	static std::string to_text(char* v) { return v ? v : ""; }
++
++	template <typename T> requires std::is_arithmetic_v<T>
++	static std::string to_text(T v) { return std::to_string(v); }
++
++	// Qt's arg(): replaces the lowest-numbered %N marker (all of its occurrences)
++	QString& replace_lowest(const std::string& value)
++	{
++		int lowest = 100;
++		for (std::size_t i = 0; i + 1 < m_text.size(); i++)
++		{
++			if (m_text[i] == '%' && m_text[i + 1] >= '0' && m_text[i + 1] <= '9')
++			{
++				lowest = std::min(lowest, m_text[i + 1] - '0');
++			}
++		}
++
++		if (lowest == 100)
++		{
++			return *this;
++		}
++
++		const std::string marker = {'%', static_cast<char>('0' + lowest)};
++		for (std::size_t pos = m_text.find(marker); pos != std::string::npos; pos = m_text.find(marker, pos + value.size()))
++		{
++			m_text.replace(pos, marker.size(), value);
++		}
++
++		return *this;
++	}
++
++public:
++	QString() = default;
++	QString(const char* text) : m_text(text ? text : "") {}
++	QString(std::string text) : m_text(std::move(text)) {}
++
++	template <typename... Args>
++	QString arg(Args&&... args) const
++	{
++		QString result = *this;
++		(result.replace_lowest(to_text(std::forward<Args>(args))), ...);
++		return result;
++	}
++
++	std::string toStdString() const { return m_text; }
++
++	std::u32string toStdU32String() const
++	{
++		// UTF-8 to UTF-32
++		std::u32string out;
++		for (std::size_t i = 0; i < m_text.size();)
++		{
++			const unsigned char c = static_cast<unsigned char>(m_text[i]);
++			char32_t cp = c;
++			std::size_t n = 1;
++			if (c >= 0xF0 && i + 3 < m_text.size()) { cp = ((c & 0x07) << 18) | ((m_text[i + 1] & 0x3F) << 12) | ((m_text[i + 2] & 0x3F) << 6) | (m_text[i + 3] & 0x3F); n = 4; }
++			else if (c >= 0xE0 && i + 2 < m_text.size()) { cp = ((c & 0x0F) << 12) | ((m_text[i + 1] & 0x3F) << 6) | (m_text[i + 2] & 0x3F); n = 3; }
++			else if (c >= 0xC0 && i + 1 < m_text.size()) { cp = ((c & 0x1F) << 6) | (m_text[i + 1] & 0x3F); n = 2; }
++			out.push_back(cp);
++			i += n;
++		}
++
++		return out;
++	}
++};
++
++class QObject
++{
++public:
++	static QString tr(const char* text, const char* /*disambiguation*/ = nullptr, int /*n*/ = -1)
++	{
++		return QString(text);
++	}
++};
+diff --git a/rpcs3/util/cpu_stats.cpp b/rpcs3/util/cpu_stats.cpp
+index 0f4149e90..948e6d797 100644
+--- a/rpcs3/util/cpu_stats.cpp
++++ b/rpcs3/util/cpu_stats.cpp
+@@ -30,7 +30,7 @@
+ # include <dirent.h>
+ #endif
+ 
+-#if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
++#if defined(__DragonFly__) || (defined(__FreeBSD__) && !defined(__ORBIS__)) || defined(__NetBSD__) || defined(__OpenBSD__)
+ # include <sys/sysctl.h>
+ # include <unistd.h>
+ # if defined(__DragonFly__) || defined(__FreeBSD__)
+@@ -385,7 +385,7 @@ namespace utils
+ 		vm_deallocate(task, reinterpret_cast<vm_address_t>(thread_list),
+ 			      sizeof(thread_t) * thread_count);
+ 		return static_cast<u32>(thread_count);
+-#elif defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__)
++#elif defined(__DragonFly__) || (defined(__FreeBSD__) && !defined(__ORBIS__)) || defined(__NetBSD__)
+ 		int mib[] = {
+ 			CTL_KERN,
+ 			KERN_PROC,
+diff --git a/rpcs3/util/sysinfo.cpp b/rpcs3/util/sysinfo.cpp
+index f17e274d3..5e83d3ae3 100755
+--- a/rpcs3/util/sysinfo.cpp
++++ b/rpcs3/util/sysinfo.cpp
+@@ -930,10 +930,18 @@ namespace utils
+ 	u64 s_tsc_freq = 0;
+ }
+ 
++#ifdef __ORBIS__
++// PS4: the kernel knows the invariant TSC's frequency (Crema: musl's clock_getres was garbage)
++extern "C" u64 ps4_tsc_frequency() __asm__("sceKernelGetTscFrequency");
++#endif
++
+ static const bool s_tsc_freq_evaluated = []() -> bool
+ {
+ 	static const ullong cal_tsc = []() -> ullong
+ 	{
++#ifdef __ORBIS__
++		return ps4_tsc_frequency();
++#endif
+ #ifdef ARCH_ARM64
+ 		u64 r = 0;
+ 		__asm__ volatile("mrs %0, cntfrq_el0" : "=r" (r));
+diff --git a/rpcs3/util/vm.hpp b/rpcs3/util/vm.hpp
+index 560823cb3..263da3c53 100644
+--- a/rpcs3/util/vm.hpp
++++ b/rpcs3/util/vm.hpp
+@@ -73,6 +73,9 @@ namespace utils
+ 		void* m_handle{};
+ #else
+ 		int m_file{};
++#endif
++#ifdef __ORBIS__
++		s64 m_phys = -1; // rcps3: the block of direct memory (util/vm_native_ps4.cpp)
+ #endif
+ 		u32 m_flags{};
+ 		u64 m_size{};
+diff --git a/rpcs3/util/vm_native.cpp b/rpcs3/util/vm_native.cpp
+index 2bd422b59..2f712082c 100644
+--- a/rpcs3/util/vm_native.cpp
++++ b/rpcs3/util/vm_native.cpp
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#ifndef __ORBIS__	// PS4: util/vm_native_ps4.cpp
+ #include "util/vm.hpp"
+ #include "util/asm.hpp"
+ #ifdef _WIN32
+@@ -1101,3 +1102,5 @@ namespace utils
+ 		}
+ 	}
+ } // namespace utils
++
++#endif // !__ORBIS__
+diff --git a/rpcs3/util/vm_native_ps4.cpp b/rpcs3/util/vm_native_ps4.cpp
+new file mode 100644
+index 000000000..496ce8290
+--- /dev/null
++++ b/rpcs3/util/vm_native_ps4.cpp
+@@ -0,0 +1,661 @@
++// rcps3: utils:: virtual memory (util/vm.hpp) on the PS4.
++//
++// The PS4 kernel can't reserve gigabytes with mmap(PROT_NONE), has no memfd/shm_open to share
++// memory between two addresses, and doesn't overcommit. So, as DolphinPS4's MemArena and
++// DeCast-S4's fast memory do:
++// - reservations are sceKernelReserveVirtualRange ranges, never at 0x200000000 (where libkernel
++//   puts its own objects without looking at the address space),
++// - a shm object is one block of direct (physical) memory; every map() maps that block at another
++//   address (direct memory aliasing, enabled for the process on first use),
++// - committed memory is direct memory allocated and mapped page run by page run (16 KiB pages),
++//   zeroed like fresh anonymous memory; executable commits (JIT code) come from the system
++//   flexible pool, which runs generated code on the consoles tested (Crema), with direct memory as
++//   the fallback,
++// - decommitting unmaps a run, re-reserves the range and gives the physical memory back.
++#include "stdafx.h"
++
++#ifdef __ORBIS__
++
++#include "util/vm.hpp"
++#include "util/asm.hpp"
++
++#include <sys/types.h>
++#include <cerrno>
++#include <cstdarg>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <mutex>
++
++// Declared by hand: several OpenOrbis prototypes are wrong.
++extern "C"
++{
++	s32 sceKernelReserveVirtualRange(void** address, usz length, s32 flags, usz alignment);
++	s32 sceKernelMunmap(void* address, usz length);
++	s32 sceKernelMprotect(const void* address, usz length, s32 protection);
++	usz sceKernelGetDirectMemorySize();
++	s32 sceKernelAllocateDirectMemory(off_t search_start, off_t search_end, usz length, usz alignment, s32 memory_type, off_t* physical_out);
++	s32 sceKernelMapDirectMemory(void** address, usz length, s32 protection, s32 flags, off_t direct_memory_start, usz alignment);
++	s32 sceKernelReleaseDirectMemory(off_t start, usz length);
++	s32 sceKernelMapNamedSystemFlexibleMemory(void** address, usz length, s32 protection, s32 flags, const char* name);
++	s32 sceKernelAvailableDirectMemorySize(off_t search_start, off_t search_end, usz alignment, off_t* start_out, usz* size_out);
++	s32 sceKernelEnableDmemAliasing();
++	s32 sceKernelEnableDmemAliasing2();
++	void ps4_boot_trace(const char* line); // port/ps4_crashlog.cpp
++}
++
++namespace
++{
++	constexpr usz c_page = 0x4000;          // the PS4 maps and protects memory in 16 KiB pages
++	constexpr usz c_large = 0x200000;       // large pages: address, physical address and size 2 MiB aligned
++	constexpr s32 c_map_fixed = 0x10;       // SCE_KERNEL_MAP_FIXED
++	constexpr s32 c_wb_onion = 0;           // SCE_KERNEL_WB_ONION
++	constexpr off_t c_flexible = -1;        // a committed page from the system flexible pool
++
++	// Reservations made here (memory_reserve, shm::map(nullptr)): base -> size. A range unmapped
++	// inside one of them is reserved again so nothing else lands there.
++	// Function-local: vm.cpp reserves the emulated memory during static initialization, which may
++	// run before this file's (a namespace-scope std::map would be used before its constructor).
++	std::map<uptr, usz>& reserved_map()
++	{
++		static std::map<uptr, usz> s_map;
++		return s_map;
++	}
++
++	// Committed pages (16 KiB): address -> physical address (c_flexible: system flexible memory)
++	std::map<uptr, off_t>& committed_map()
++	{
++		static std::map<uptr, off_t> s_map;
++		return s_map;
++	}
++
++	// One lock for both maps; the kernel calls under it are short.
++	std::mutex g_mutex;
++
++	u64 g_direct_in_use = 0;
++
++	void trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++	void trace(const char* fmt, ...)
++	{
++		char line[320];
++		va_list args;
++		va_start(args, fmt);
++		std::vsnprintf(line, sizeof(line), fmt, args);
++		va_end(args);
++		ps4_boot_trace(line);
++	}
++
++	uptr align_down(uptr v, usz a) { return v & ~(a - 1); }
++	uptr align_up(uptr v, usz a) { return (v + a - 1) & ~(a - 1); }
++
++	s32 to_prot(utils::protection prot)
++	{
++		switch (prot)
++		{
++		case utils::protection::rw: return 0x3;
++		case utils::protection::ro: return 0x1;
++		case utils::protection::no: return 0x0;
++		case utils::protection::wx: return 0x7;
++		case utils::protection::rx: return 0x5;
++		}
++		return 0x3;
++	}
++
++	void enable_aliasing()
++	{
++		// Mapping the same direct memory twice (vm's base and sudo views, SPU local storage
++		// mirrors) fails with EBUSY until aliasing is enabled for the process.
++		static const bool s_done = []
++		{
++			const s32 r1 = sceKernelEnableDmemAliasing();
++			const s32 r2 = r1 == 0 ? 0 : sceKernelEnableDmemAliasing2();
++			off_t start = 0;
++			usz size = 0;
++			sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), c_page, &start, &size);
++			trace("vm: direct memory aliasing %x, aliasing2 %x; direct memory %zu MiB, largest free block %zu MiB",
++				r1, r2, sceKernelGetDirectMemorySize() >> 20, size >> 20);
++			return true;
++		}();
++		static_cast<void>(s_done);
++	}
++
++	// A reservation at `hint`, or nullptr if that range isn't free (the kernel doesn't search on).
++	void* reserve_at(void* hint, usz size, usz alignment = c_page)
++	{
++		void* address = hint;
++		if (sceKernelReserveVirtualRange(&address, size, 0, alignment) != 0)
++		{
++			return nullptr;
++		}
++
++		if (hint && address != hint)
++		{
++			sceKernelMunmap(address, size);
++			return nullptr;
++		}
++
++		return address;
++	}
++
++	// A reservation anywhere above the kernel library's own area (0x200000000).
++	void* reserve_anywhere(usz size, usz alignment = c_page)
++	{
++		static uptr s_next = 0x40'0000'0000;
++
++		for (int i = 0; i < 64; i++)
++		{
++			const uptr hint = align_up(s_next, std::max<usz>(alignment, 0x10000));
++			if (void* p = reserve_at(reinterpret_cast<void*>(hint), size, alignment))
++			{
++				s_next = hint + align_up(size, 0x10000);
++				return p;
++			}
++
++			s_next = hint + std::max<usz>(align_up(size, 0x10000), 0x1000'0000);
++		}
++
++		trace("vm: no address space for %zu MiB", size >> 20);
++		return nullptr;
++	}
++
++	// The reservation containing [address, address + size), if one does.
++	bool in_reservation(uptr address, usz size)
++	{
++		auto it = reserved_map().upper_bound(address);
++		if (it == reserved_map().begin())
++		{
++			return false;
++		}
++
++		--it;
++		return address >= it->first && address + size <= it->first + it->second;
++	}
++
++	// Unmaps a range and, inside a reservation, reserves it again.
++	void unmap_to_reserved(uptr address, usz size)
++	{
++		sceKernelMunmap(reinterpret_cast<void*>(address), size);
++
++		if (in_reservation(address, size))
++		{
++			void* again = reinterpret_cast<void*>(address);
++			const s32 r = sceKernelReserveVirtualRange(&again, size, c_map_fixed, c_page);
++			if (r != 0 || again != reinterpret_cast<void*>(address))
++			{
++				trace("vm: re-reserving %p (+%zu KiB) failed: %x", reinterpret_cast<void*>(address), size >> 10, r);
++			}
++		}
++	}
++
++	bool map_direct(uptr address, usz size, off_t phys, s32 prot)
++	{
++		void* addr = reinterpret_cast<void*>(address);
++		const bool large = ((address | static_cast<uptr>(phys) | size) & (c_large - 1)) == 0;
++		s32 r = sceKernelMapDirectMemory(&addr, size, prot, c_map_fixed, phys, large ? c_large : c_page);
++
++		if (r != 0 && prot == 0)
++		{
++			// No-access mapping: map it, then take the access away
++			addr = reinterpret_cast<void*>(address);
++			r = sceKernelMapDirectMemory(&addr, size, 0x3, c_map_fixed, phys, large ? c_large : c_page);
++			if (r == 0)
++			{
++				r = sceKernelMprotect(addr, size, 0);
++			}
++		}
++
++		if (r != 0 || addr != reinterpret_cast<void*>(address))
++		{
++			trace("vm: mapping %zu KiB of direct memory %llx at %p (prot %d) failed: %x", size >> 10,
++				static_cast<unsigned long long>(phys), reinterpret_cast<void*>(address), prot, r);
++			return false;
++		}
++
++		return true;
++	}
++
++	// Commits [start, end) (page aligned, all pages uncommitted). Called with g_mutex held.
++	void commit_run(uptr start, uptr end, s32 prot)
++	{
++		const usz size = end - start;
++
++		if (prot & 0x4)
++		{
++			// Generated code: the system flexible pool runs it (Crema's probe on 12.00/13.52)
++			void* addr = reinterpret_cast<void*>(start);
++			if (sceKernelMapNamedSystemFlexibleMemory(&addr, size, 0x7, c_map_fixed, "rcps3 jit") == 0 && addr == reinterpret_cast<void*>(start))
++			{
++				if (prot != 0x7)
++				{
++					sceKernelMprotect(addr, size, prot);
++				}
++
++				for (uptr p = start; p < end; p += c_page)
++				{
++					committed_map().emplace(p, c_flexible);
++				}
++
++				return;
++			}
++
++			static bool s_warned = false;
++			if (!s_warned)
++			{
++				s_warned = true;
++				trace("vm: executable system flexible memory not available, JIT code goes to direct memory");
++			}
++		}
++
++		const usz alignment = (start % c_large == 0 && size % c_large == 0) ? c_large : c_page;
++		off_t phys = 0;
++		s32 r = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, alignment, c_wb_onion, &phys);
++		if (r != 0 && alignment != c_page)
++		{
++			r = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, c_page, c_wb_onion, &phys);
++		}
++
++		if (r != 0)
++		{
++			trace("vm: out of direct memory committing %zu KiB at %p (%llu MiB in use): %x", size >> 10,
++				reinterpret_cast<void*>(start), static_cast<unsigned long long>(g_direct_in_use >> 20), r);
++			fmt::throw_exception("memory_commit: out of direct memory (size=0x%x)", size);
++		}
++
++		// Direct memory isn't cleared by the kernel: committed memory starts out as zeros
++		ensure(map_direct(start, size, phys, 0x3));
++		std::memset(reinterpret_cast<void*>(start), 0, size);
++
++		if (prot != 0x3)
++		{
++			sceKernelMprotect(reinterpret_cast<void*>(start), size, prot);
++		}
++
++		g_direct_in_use += size;
++
++		for (uptr p = start; p < end; p += c_page)
++		{
++			committed_map().emplace(p, phys + static_cast<off_t>(p - start));
++		}
++	}
++
++	// Gives back the committed pages in [start, end). Called with g_mutex held.
++	void decommit_range(uptr start, uptr end)
++	{
++		auto it = committed_map().lower_bound(start);
++
++		while (it != committed_map().end() && it->first < end)
++		{
++			// A run of pages contiguous in both address spaces (or all from the flexible pool)
++			const uptr run_start = it->first;
++			const off_t run_phys = it->second;
++			uptr run_end = run_start + c_page;
++			auto next = std::next(it);
++
++			while (next != committed_map().end() && next->first == run_end && run_end < end &&
++				(run_phys == c_flexible ? next->second == c_flexible : next->second == run_phys + static_cast<off_t>(run_end - run_start)))
++			{
++				run_end += c_page;
++				++next;
++			}
++
++			unmap_to_reserved(run_start, run_end - run_start);
++
++			if (run_phys != c_flexible)
++			{
++				sceKernelReleaseDirectMemory(run_phys, run_end - run_start);
++				g_direct_in_use -= run_end - run_start;
++			}
++
++			it = committed_map().erase(it, next);
++		}
++	}
++}
++
++namespace utils
++{
++	long get_page_size()
++	{
++		return static_cast<long>(c_page);
++	}
++
++	void* memory_reserve(usz size, void* use_addr, bool /*is_memory_mapping*/, bool /*can_be_jit*/)
++	{
++		if (use_addr && reinterpret_cast<uptr>(use_addr) % 0x10000)
++		{
++			return nullptr;
++		}
++
++		size = align_up(size, c_page);
++
++		// Large reservations on large-page boundaries: their mappings can use 2 MiB pages
++		const usz alignment = size >= c_large ? c_large : c_page;
++		void* ptr = nullptr;
++		{
++			std::lock_guard lock(g_mutex);
++			ptr = use_addr ? reserve_at(use_addr, size, alignment) : reserve_anywhere(size, alignment);
++
++			if (ptr)
++			{
++				reserved_map()[reinterpret_cast<uptr>(ptr)] = size;
++			}
++		}
++
++		if (ptr && size >= 0x1000'0000)
++		{
++			trace("vm: reserved %zu MiB at %p", size >> 20, ptr);
++		}
++
++		return ptr;
++	}
++
++	void memory_commit(void* pointer, usz size, protection prot)
++	{
++		if (!size)
++		{
++			return;
++		}
++
++		const uptr start = align_down(reinterpret_cast<uptr>(pointer), c_page);
++		const uptr end = align_up(reinterpret_cast<uptr>(pointer) + size, c_page);
++		const s32 p = to_prot(prot);
++
++		std::lock_guard lock(g_mutex);
++
++		// Committed pages keep their memory and get the new protection (as mprotect on Linux);
++		// runs of uncommitted pages get new memory
++		uptr run = 0;
++		auto it = committed_map().lower_bound(start);
++
++		for (uptr page = start; page < end; page += c_page)
++		{
++			const bool committed = it != committed_map().end() && it->first == page;
++
++			if (committed)
++			{
++				if (run)
++				{
++					commit_run(run, page, p);
++					run = 0;
++				}
++
++				sceKernelMprotect(reinterpret_cast<void*>(page), c_page, p);
++				it = committed_map().lower_bound(page + c_page);
++			}
++			else if (!run)
++			{
++				run = page;
++			}
++		}
++
++		if (run)
++		{
++			commit_run(run, end, p);
++		}
++	}
++
++	void memory_decommit(void* pointer, usz size, bool /*can_be_jit*/)
++	{
++		if (!size)
++		{
++			return;
++		}
++
++		const uptr start = align_down(reinterpret_cast<uptr>(pointer), c_page);
++		const uptr end = align_up(reinterpret_cast<uptr>(pointer) + size, c_page);
++
++		std::lock_guard lock(g_mutex);
++		decommit_range(start, end);
++	}
++
++	void memory_reset(void* pointer, usz size, protection prot, bool can_be_jit)
++	{
++		memory_decommit(pointer, size, can_be_jit);
++		memory_commit(pointer, size, prot);
++	}
++
++	void memory_release(void* pointer, usz size)
++	{
++		if (!size)
++		{
++			return;
++		}
++
++		const uptr start = align_down(reinterpret_cast<uptr>(pointer), c_page);
++		const uptr end = align_up(reinterpret_cast<uptr>(pointer) + size, c_page);
++
++		std::lock_guard lock(g_mutex);
++		decommit_range(start, end);
++
++		if (auto it = reserved_map().find(start); it != reserved_map().end())
++		{
++			reserved_map().erase(it);
++		}
++
++		sceKernelMunmap(reinterpret_cast<void*>(start), end - start);
++	}
++
++	void memory_protect(void* pointer, usz size, protection prot)
++	{
++		if (!size)
++		{
++			return;
++		}
++
++		const uptr start = align_down(reinterpret_cast<uptr>(pointer), c_page);
++		const uptr end = align_up(reinterpret_cast<uptr>(pointer) + size, c_page);
++
++		if (const s32 r = sceKernelMprotect(reinterpret_cast<void*>(start), end - start, to_prot(prot)); r != 0)
++		{
++			static atomic_t<u32> s_errors = 0;
++			if (s_errors++ < 16)
++			{
++				trace("vm: protecting %p (+%zu KiB) as %d failed: %x", reinterpret_cast<void*>(start), (end - start) >> 10,
++					to_prot(prot), r);
++			}
++		}
++	}
++
++	bool memory_lock(void* /*pointer*/, usz /*size*/)
++	{
++		// Direct and flexible memory is never paged out
++		return true;
++	}
++
++	void* memory_map_fd(native_handle /*fd*/, usz /*size*/, protection /*prot*/)
++	{
++		return nullptr;
++	}
++
++	shm::shm(u64 size, u32 flags)
++		: m_flags(flags)
++		, m_size(utils::align(size, 0x10000))
++	{
++		enable_aliasing();
++
++		// 2 MiB aligned blocks (and sizes) can be mapped with large pages
++		const usz alignment = m_size % c_large == 0 ? c_large : 0x10000;
++		off_t phys = 0;
++		s32 r = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), m_size, alignment, c_wb_onion, &phys);
++		if (r != 0 && alignment != 0x10000)
++		{
++			r = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), m_size, 0x10000, c_wb_onion, &phys);
++		}
++
++		if (r != 0)
++		{
++			trace("vm: out of direct memory for a %llu KiB shared block (%llu MiB in use): %x",
++				static_cast<unsigned long long>(m_size >> 10), static_cast<unsigned long long>(g_direct_in_use >> 20), r);
++			fmt::throw_exception("shm: out of direct memory (size=0x%x)", m_size);
++		}
++
++		m_phys = phys;
++
++		// Clear it through a temporary mapping (direct memory isn't cleared by the kernel)
++		std::lock_guard lock(g_mutex);
++		g_direct_in_use += m_size;
++
++		if (void* tmp = reserve_anywhere(m_size, alignment))
++		{
++			if (map_direct(reinterpret_cast<uptr>(tmp), m_size, m_phys, 0x3))
++			{
++				std::memset(tmp, 0, m_size);
++			}
++
++			sceKernelMunmap(tmp, m_size);
++		}
++
++		if (m_size >= 0x100'0000)
++		{
++			trace("vm: shared block of %llu MiB at physical %llx (%llu MiB of direct memory in use)",
++				static_cast<unsigned long long>(m_size >> 20), static_cast<unsigned long long>(m_phys),
++				static_cast<unsigned long long>(g_direct_in_use >> 20));
++		}
++	}
++
++	shm::shm(u64 size, const std::string& /*storage*/)
++		: shm(size, 0)
++	{
++		// No sparse files on the PS4: the block is plain direct memory
++	}
++
++	shm::~shm()
++	{
++		this->unmap_self();
++
++		if (m_phys >= 0)
++		{
++			sceKernelReleaseDirectMemory(m_phys, m_size);
++			std::lock_guard lock(g_mutex);
++			g_direct_in_use -= m_size;
++		}
++	}
++
++	u8* shm::map(void* ptr, protection prot, bool cow) const
++	{
++		if (cow)
++		{
++			static bool s_warned = false;
++			if (!s_warned)
++			{
++				s_warned = true;
++				trace("vm: copy-on-write mapping requested, mapped shared instead");
++			}
++		}
++
++		const uptr target = reinterpret_cast<uptr>(ptr) & ~uptr{0xffff};
++		std::lock_guard lock(g_mutex);
++
++		if (target)
++		{
++			return map_direct(target, m_size, m_phys, to_prot(prot)) ? reinterpret_cast<u8*>(target) : nullptr;
++		}
++
++		void* address = reserve_anywhere(m_size, m_size % c_large == 0 ? c_large : 0x10000);
++		if (!address)
++		{
++			return nullptr;
++		}
++
++		if (!map_direct(reinterpret_cast<uptr>(address), m_size, m_phys, to_prot(prot)))
++		{
++			sceKernelMunmap(address, m_size);
++			return nullptr;
++		}
++
++		return static_cast<u8*>(address);
++	}
++
++	u8* shm::try_map(void* ptr, protection prot, bool cow) const
++	{
++		// Only where nothing is mapped or reserved yet
++		const auto target = ensure(reinterpret_cast<u8*>(reinterpret_cast<u64>(ptr) & -0x10000));
++
++		{
++			std::lock_guard lock(g_mutex);
++			if (!reserve_at(target, m_size))
++			{
++				return nullptr;
++			}
++		}
++
++		if (u8* result = this->map(target, prot, cow))
++		{
++			return result;
++		}
++
++		sceKernelMunmap(target, m_size);
++		return nullptr;
++	}
++
++	std::pair<u8*, std::string> shm::map_critical(void* ptr, protection prot, bool cow)
++	{
++		// Over a reservation: the mapping replaces that part of it
++		const auto target = reinterpret_cast<u8*>(reinterpret_cast<u64>(ptr) & -0x10000);
++
++		if (u8* mapped = this->map(target, prot, cow))
++		{
++			return {mapped, {}};
++		}
++
++		return {nullptr, "Failed to map direct memory"};
++	}
++
++	u8* shm::map_self(protection prot)
++	{
++		void* ptr = m_ptr;
++
++		for (void* mapped = nullptr; !ptr;)
++		{
++			if (!mapped)
++			{
++				mapped = this->map(nullptr, prot);
++
++				if (!mapped)
++				{
++					if ((ptr = m_ptr))
++					{
++						break;
++					}
++
++					return nullptr;
++				}
++			}
++
++			// Install mapped memory
++			if (m_ptr.compare_exchange(ptr, mapped))
++			{
++				ptr = mapped;
++			}
++			else if (ptr)
++			{
++				// Mapped already, nothing to do.
++				ensure(ptr != mapped);
++				this->unmap(mapped);
++			}
++		}
++
++		return static_cast<u8*>(ptr);
++	}
++
++	void shm::unmap(void* ptr) const
++	{
++		std::lock_guard lock(g_mutex);
++		unmap_to_reserved(reinterpret_cast<uptr>(ptr), m_size);
++	}
++
++	void shm::unmap_critical(void* ptr)
++	{
++		const auto target = reinterpret_cast<u8*>(reinterpret_cast<u64>(ptr) & -0x10000);
++		this->unmap(target);
++	}
++
++	void shm::unmap_self()
++	{
++		if (auto ptr = m_ptr.exchange(nullptr))
++		{
++			this->unmap(ptr);
++		}
++	}
++} // namespace utils
++
++#endif // __ORBIS__

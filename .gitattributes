@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.sprx binary
+*.prx binary
+# the RPCS3 patch keeps the CRLF lines of the files it changes
+*.patch -text
