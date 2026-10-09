@@ -42,6 +42,7 @@ int32_t sceKernelAllocateDirectMemory(off_t start, off_t end, size_t len, size_t
 int32_t sceKernelMapDirectMemory(void** addr, size_t len, int32_t prot, int32_t flags, off_t phys,
                                  size_t align);
 int32_t sceKernelReleaseDirectMemory(off_t start, size_t len);
+int32_t sceKernelAvailableDirectMemorySize(off_t start, off_t end, size_t align, off_t* startOut, size_t* sizeOut);
 struct SceKernelSwVersion {
     size_t size;
     char text[0x1C];
@@ -261,52 +262,92 @@ inline mspace getHeap() {
     return g_heap;
 }
 
-// Overflow heap: direct memory, mapped the first time the main heap can't serve a request.
-// Spider-Man 2 fills most of the 512 MiB main heap; a save state then needed one 99 MiB block
-// (148 MiB in Mario Kart: Double Dash!!), the allocation failed and the app crashed. Direct
-// memory is a separate 4.5 GiB pool (the GPU's); with FOOTERS, free and realloc find this heap
+// Overflow heaps: direct memory, mapped when the main heap (and the ones before) can't serve a
+// request. Spider-Man 2 fills most of the 512 MiB main heap; a save state then needed one 99 MiB
+// block (148 MiB in Mario Kart: Double Dash!!), the allocation failed and the app crashed. Direct
+// memory is a separate 4.5 GiB pool (the GPU's); with FOOTERS, free and realloc find these heaps
 // from the chunk itself.
-mspace g_overflow = nullptr;
-uintptr_t g_overflowBase = 0;
-size_t g_overflowSize = 0;
-bool g_overflowTried = false;
+// rcps3: up to four. LLVM compiling Feeding Frenzy 2's 312,000-block executable 7 ways at once
+// filled the 1 GiB main heap and a 512 MiB overflow heap (v01.21) with over 1 GiB of direct memory
+// still free. A new heap leaves DIRECT_RESERVE for the emulated PS3 (its memory, the RSX's).
+constexpr int MAX_OVERFLOW = 4;
+constexpr size_t DIRECT_RESERVE = 384 * MB;
+mspace g_overflow[MAX_OVERFLOW] = {};
+uintptr_t g_overflowBase[MAX_OVERFLOW] = {};
+size_t g_overflowSize[MAX_OVERFLOW] = {};
+int g_overflowCount = 0;  // published heaps (atomic accesses)
+bool g_overflowExhausted = false;
+std::atomic_flag g_overflowLock = ATOMIC_FLAG_INIT;
 
-mspace overflowHeap() {
-    if (mspace msp = __atomic_load_n(&g_overflow, __ATOMIC_ACQUIRE))
-        return msp;
-    if (__atomic_exchange_n(&g_overflowTried, true, __ATOMIC_ACQ_REL))
-        return __atomic_load_n(&g_overflow, __ATOMIC_ACQUIRE);  // another thread is (or was) at it
-    const size_t sizes[] = {512 * MB, 384 * MB, 256 * MB, 128 * MB};
-    for (size_t size : sizes) {
-        off_t phys = 0;
-        if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, 2 * MB, 0, &phys) != 0)
-            continue;
-        // A hint well above 0x200000000, where the kernel library puts its own objects.
-        void* base = reinterpret_cast<void*>(0x1800000000ull);
-        const int32_t ret = sceKernelMapDirectMemory(&base, size, PROT_CPU_RW, 0, phys, 2 * MB);
-        if (ret != 0 || reinterpret_cast<uintptr_t>(base) < 0x400000000ull) {
-            heapLog("[rcps3] heap: overflow heap: mapping %zu MiB of direct memory failed (0x%x, %p)\n",
-                    size / MB, ret, base);
-            continue;
+// Maps one more overflow heap; false if none could be (no direct memory to spare, or all in use)
+bool addOverflowHeap(int seen) {
+    while (g_overflowLock.test_and_set(std::memory_order_acquire))
+        sched_yield();
+    const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
+    bool added = count != seen;  // another thread added one meanwhile: try that first
+    if (!added && count < MAX_OVERFLOW && !g_overflowExhausted) {
+        const size_t sizes[] = {512 * MB, 384 * MB, 256 * MB, 128 * MB};
+        for (size_t size : sizes) {
+            off_t largestStart = 0;
+            size_t largest = 0;
+            sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 2 * MB, &largestStart, &largest);
+            if (largest < size + DIRECT_RESERVE)
+                continue;
+            off_t phys = 0;
+            if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, 2 * MB, 0, &phys) != 0)
+                continue;
+            // A hint well above 0x200000000, where the kernel library puts its own objects; 1 GiB apart
+            void* base = reinterpret_cast<void*>(0x1800000000ull + static_cast<uint64_t>(count) * 0x40000000ull);
+            const int32_t ret = sceKernelMapDirectMemory(&base, size, PROT_CPU_RW, 0, phys, 2 * MB);
+            if (ret != 0 || reinterpret_cast<uintptr_t>(base) < 0x400000000ull) {
+                heapLog("[rcps3] heap: overflow heap: mapping %zu MiB of direct memory failed (0x%x, %p)\n",
+                        size / MB, ret, base);
+                sceKernelReleaseDirectMemory(phys, size);
+                continue;
+            }
+            mspace msp = create_mspace_with_base(base, size, 1);
+            if (!msp)
+                continue;
+            g_overflow[count] = msp;
+            g_overflowBase[count] = reinterpret_cast<uintptr_t>(base);
+            g_overflowSize[count] = size;
+            __atomic_store_n(&g_overflowCount, count + 1, __ATOMIC_RELEASE);
+            heapLog("[rcps3] heap: heaps full: overflow heap %d of %d, %zu MiB of direct memory at %p (largest "
+                    "free direct block was %zu MiB)\n", count + 1, MAX_OVERFLOW, size / MB, base, largest / MB);
+            added = true;
+            break;
         }
-        mspace msp = create_mspace_with_base(base, size, 1);
-        if (!msp)
-            continue;
-        g_overflowBase = reinterpret_cast<uintptr_t>(base);
-        g_overflowSize = size;
-        __atomic_store_n(&g_overflow, msp, __ATOMIC_RELEASE);
-        heapLog("[rcps3] heap: main heap full: overflow heap of %zu MiB of direct memory at %p\n", size / MB,
-                base);
-        return msp;
+        if (!added) {
+            g_overflowExhausted = true;
+            heapLog("[rcps3] heap: heaps full and no direct memory to spare for another overflow heap\n");
+        }
     }
-    heapLog("[rcps3] heap: main heap full and no direct memory for an overflow heap\n");
-    return nullptr;
+    g_overflowLock.clear(std::memory_order_release);
+    return added;
+}
+
+// An allocation from the overflow heaps, adding one when they are all full
+template <typename F>
+void* overflowAlloc(F alloc) {
+    for (;;) {
+        const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < count; i++)
+            if (void* p = alloc(g_overflow[i]))
+                return p;
+        if (!addOverflowHeap(count))
+            return nullptr;
+    }
 }
 
 bool ownsPointer(const void* p) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(p);
-    return (address >= g_heapBase && address < g_heapBase + g_heapSize) ||
-           (address >= g_overflowBase && address < g_overflowBase + g_overflowSize);
+    if (address >= g_heapBase && address < g_heapBase + g_heapSize)
+        return true;
+    const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; i++)
+        if (address >= g_overflowBase[i] && address < g_overflowBase[i] + g_overflowSize[i])
+            return true;
+    return false;
 }
 
 // The operation in progress, for error reports (thread-local: allocations happen on any thread).
@@ -450,8 +491,8 @@ void* __wrap_malloc(size_t size) {
     if (!p)
         p = mspace_malloc(getHeap(), size);
     if (!p)
-        if (mspace overflow = overflowHeap())
-            p = mspace_malloc(overflow, size);
+        if (!p)
+            p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); });
     if (!p)
         reportFailure("malloc", size);
     return p;
@@ -482,8 +523,8 @@ void* __wrap_calloc(size_t nelem, size_t size) {
     if (!p)
         p = mspace_calloc(getHeap(), nelem, size);
     if (!p)
-        if (mspace overflow = overflowHeap())
-            p = mspace_calloc(overflow, nelem, size);
+        if (!p)
+            p = overflowAlloc([&](mspace m) { return mspace_calloc(m, nelem, size); });
     if (!p)
         reportFailure("calloc", nelem * size);
     return p;
@@ -511,8 +552,8 @@ void* __wrap_realloc(void* ptr, size_t size) {
         if (!p)
             p = mspace_malloc(getHeap(), size);
         if (!p)
-            if (mspace overflow = overflowHeap())
-                p = mspace_malloc(overflow, size);
+            if (!p)
+                p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); });
         if (p && ptr) {
             const size_t old_size = mspace_usable_size(ptr);
             memcpy(p, ptr, old_size < size ? old_size : size);
@@ -532,8 +573,8 @@ void* __wrap_memalign(size_t alignment, size_t size) {
     if (!p)
         p = mspace_memalign(getHeap(), alignment, size);
     if (!p)
-        if (mspace overflow = overflowHeap())
-            p = mspace_memalign(overflow, alignment, size);
+        if (!p)
+            p = overflowAlloc([&](mspace m) { return mspace_memalign(m, alignment, size); });
     if (!p)
         reportFailure("memalign", size);
     return p;
@@ -585,8 +626,8 @@ void ps4_heap_private_arena(const char* name) {
             const int index = g_bigArenaCount.load(std::memory_order_acquire);
             void* block = index < MAX_BIG_ARENAS ? mspace_malloc(getHeap(), BIG_ARENA_SIZE) : nullptr;
             if (!block && index < MAX_BIG_ARENAS)
-                if (mspace overflow = overflowHeap())
-                    block = mspace_malloc(overflow, BIG_ARENA_SIZE);
+                if (!block)
+                    block = overflowAlloc([&](mspace m) { return mspace_malloc(m, BIG_ARENA_SIZE); });
             if (block) {
                 lockFreeArenas();
                 const int slot = g_bigArenaCount.load(std::memory_order_relaxed);
