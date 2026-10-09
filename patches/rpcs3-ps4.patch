@@ -3428,10 +3428,10 @@ index 000000000..6e1712a8d
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
-index 000000000..2d7e756cc
+index 000000000..99c2ea437
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_stubs.cpp
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,184 @@
 +// rcps3: definitions the core expects from parts of the desktop frontend that don't exist on the
 +// PS4 (Qt-based input helpers, the pad settings dialog), the emulator's side of the crash reports
 +// (port/ps4_crashlog.cpp), and definitions for weak references: create-fself refuses an executable
@@ -3512,6 +3512,27 @@ index 000000000..2d7e756cc
 +	// hang.log (a stall: no frame for 15/60 s): where each emulated PS3 thread is - PPU address, the
 +	// function it is in and its guest call stack, SPU program counter. Not lock-free (unlike the crash
 +	// hooks): written from the PerfMonitor thread, the emulator stalled but alive
++	// Guest memory as big-endian words, if mapped
++	static void dump_guest(std::string& out, const std::string& what, u32 addr, u32 size)
++	{
++		fmt::append(out, "  %s @0x%08x:", what, addr);
++
++		for (u32 a = addr & ~3u; a < (addr & ~3u) + size; a += 4)
++		{
++			if (vm::check_addr(a))
++			{
++				fmt::append(out, " %08x", +vm::_ref<be_t<u32>>(a));
++			}
++			else
++			{
++				out += " --------";
++				break;
++			}
++		}
++
++		out += "\n";
++	}
++
 +	void ps4_hang_guest_threads(int fd)
 +	{
 +		std::string out = "\n== emulated threads\n";
@@ -3568,6 +3589,12 @@ index 000000000..2d7e756cc
 +
 +					out += "\n";
 +				}
++
++				// What the wait loop's registers point at (the request it waits for)
++				for (u32 r : {27u, 28u, 29u, 31u})
++				{
++					dump_guest(out, fmt::format("r%u", r), static_cast<u32>(ppu.gpr[r]), 0x40);
++				}
 +			}
 +		});
 +
@@ -3575,6 +3602,14 @@ index 000000000..2d7e756cc
 +		{
 +			fmt::append(out, "SPU 0x%x '%s': state %s, pc 0x%05x, events 0x%x\n", id, spu.get_name(), spu.state.load(), spu.pc,
 +				spu.ch_events.load().events);
++			fmt::append(out, "  reservation 0x%x, last failed putllc 0x%x, putllc fail/success %u/%u, r3 0x%x r4 0x%x r5 0x%x\n",
++				spu.raddr, spu.last_faddr, spu.last_fail, spu.last_succ, spu.gpr[3]._u32[3], spu.gpr[4]._u32[3],
++				spu.gpr[5]._u32[3]);
++
++			if (spu.raddr)
++			{
++				dump_guest(out, "reservation line", spu.raddr, 0x80);
++			}
 +		});
 +
 +		write(fd, out.data(), out.size());
