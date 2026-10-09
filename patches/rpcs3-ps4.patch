@@ -133,7 +133,7 @@ index a30eef496..4be38c9bd 100644
  
  include(CheckCXXCompilerFlag)
 diff --git a/Utilities/File.cpp b/Utilities/File.cpp
-index e8c7ab6e9..b9228c3b7 100644
+index e8c7ab6e9..0c4834114 100644
 --- a/Utilities/File.cpp
 +++ b/Utilities/File.cpp
 @@ -168,6 +168,10 @@ static fs::error to_error(DWORD e)
@@ -165,7 +165,57 @@ index e8c7ab6e9..b9228c3b7 100644
  	// Here the path points to a mounted optical disc or to a mounted disc image (e.g. attached with "hdiutil"/"mdconfig"),
  	// so retrieve the device backing the filesystem it belongs to
  	struct ::stat file_info;
-@@ -2445,6 +2449,9 @@ std::string fs::get_executable_path()
+@@ -1884,6 +1888,13 @@ bool fs::utime(const std::string& path, s64 atime, s64 mtime)
+ 
+ 	if (::utime(path.c_str(), &buf) != 0)
+ 	{
++#ifdef __ORBIS__
++		// PS4: no utime system call for applications (ENOSYS); timestamps are only kept for show
++		if (errno == ENOSYS)
++		{
++			return true;
++		}
++#endif
+ 		g_tls_error = to_error(errno);
+ 		return false;
+ 	}
+@@ -2372,10 +2383,12 @@ bool fs::dir::open(const std::string& path)
+ 	class unix_dir final : public dir_base
+ 	{
+ 		::DIR* m_dd;
++		std::string m_path; // PS4: entries are stat()ed by full path
+ 
+ 	public:
+-		unix_dir(::DIR* dd)
++		unix_dir(::DIR* dd, std::string path = {})
+ 			: m_dd(dd)
++			, m_path(std::move(path))
+ 		{
+ 		}
+ 
+@@ -2398,7 +2411,12 @@ bool fs::dir::open(const std::string& path)
+ 
+ 			struct ::stat file_info;
+ 
++#ifdef __ORBIS__
++			// PS4: no *at() system calls for applications (fstatat fails with ENOSYS)
++			if (::stat((m_path + "/" + found->d_name).c_str(), &file_info) != 0)
++#else
+ 			if (::fstatat(::dirfd(m_dd), found->d_name, &file_info, 0) != 0)
++#endif
+ 			{
+ 				//failed metadata (broken symlink?), ignore and skip to next file
+ 				return read(info);
+@@ -2424,7 +2442,7 @@ bool fs::dir::open(const std::string& path)
+ 		}
+ 	};
+ 
+-	m_dir = std::make_unique<unix_dir>(ptr);
++	m_dir = std::make_unique<unix_dir>(ptr, path);
+ #endif
+ 
+ 	return true;
+@@ -2445,6 +2463,9 @@ std::string fs::get_executable_path()
  {
  #ifdef ANDROID
  	return g_android_executable_dir + "/dummy-rpcs3.apk";
@@ -175,7 +225,7 @@ index e8c7ab6e9..b9228c3b7 100644
  #else
  	// Use magic static
  	static const std::string s_exe_path = []
-@@ -2519,6 +2526,15 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
+@@ -2519,6 +2540,15 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
  {
  #ifdef ANDROID
  	return g_android_config_dir;
@@ -191,7 +241,7 @@ index e8c7ab6e9..b9228c3b7 100644
  #else
  	// Use magic static
  	static const std::string s_dir = []
-@@ -2617,6 +2633,14 @@ const std::string& fs::get_cache_dir()
+@@ -2617,6 +2647,14 @@ const std::string& fs::get_cache_dir()
  {
  #ifdef ANDROID
  	return g_android_cache_dir;
@@ -207,7 +257,7 @@ index e8c7ab6e9..b9228c3b7 100644
  	static const std::string s_dir = []
  	{
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..dbe14b112 100644
+index 322333c11..678a51dd4 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,18 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -317,7 +367,22 @@ index 322333c11..dbe14b112 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -3843,6 +3885,11 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3429,6 +3471,14 @@ void thread_base::exec()
+ 
+ void thread_ctrl::set_name(std::string name)
+ {
++#ifdef __ORBIS__
++	// PS4: the frontend's main thread (which runs Big Picture mode's boot, and with it the firmware
++	// modules' precompilation) isn't one of RPCS3's named threads
++	if (!g_tls_this_thread)
++	{
++		return;
++	}
++#endif
+ 	ensure(g_tls_this_thread);
+ 	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
+ 	g_tls_this_thread->set_name(std::move(name));
+@@ -3843,6 +3893,11 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -329,7 +394,7 @@ index 322333c11..dbe14b112 100644
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +3921,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +3929,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -339,7 +404,7 @@ index 322333c11..dbe14b112 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +3950,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +3958,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -357,7 +422,7 @@ index 322333c11..dbe14b112 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4013,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4021,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -373,7 +438,7 @@ index 322333c11..dbe14b112 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4075,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4083,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
@@ -3920,10 +3985,10 @@ index 2bd422b59..2f712082c 100644
 +#endif // !__ORBIS__
 diff --git a/rpcs3/util/vm_native_ps4.cpp b/rpcs3/util/vm_native_ps4.cpp
 new file mode 100644
-index 000000000..ddf6d43fd
+index 000000000..9c4f05e14
 --- /dev/null
 +++ b/rpcs3/util/vm_native_ps4.cpp
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,701 @@
 +// rcps3: utils:: virtual memory (util/vm.hpp) on the PS4.
 +//
 +// The PS4 kernel can't reserve gigabytes with mmap(PROT_NONE), has no memfd/shm_open to share
@@ -4072,10 +4137,30 @@ index 000000000..ddf6d43fd
 +		for (int i = 0; i < 64; i++)
 +		{
 +			const uptr hint = align_up(s_next, std::max<usz>(alignment, 0x10000));
-+			if (void* p = reserve_at(reinterpret_cast<void*>(hint), size, alignment))
++			void* address = reinterpret_cast<void*>(hint);
++			const s32 r = sceKernelReserveVirtualRange(&address, size, 0, alignment);
++
++			if (r == 0 && address == reinterpret_cast<void*>(hint))
 +			{
 +				s_next = hint + align_up(size, 0x10000);
-+				return p;
++				return address;
++			}
++
++			if (r == 0)
++			{
++				// The kernel placed it elsewhere: fine if it's away from its own objects
++				if (reinterpret_cast<uptr>(address) >= 0x10'0000'0000)
++				{
++					return address;
++				}
++
++				sceKernelMunmap(address, size);
++			}
++
++			static atomic_t<u32> s_misses = 0;
++			if (s_misses++ < 4)
++			{
++				trace("vm: reserving %zu KiB at %p (alignment %zu KiB): %x, got %p", size >> 10, reinterpret_cast<void*>(hint), alignment >> 10, r, address);
 +			}
 +
 +			s_next = hint + std::max<usz>(align_up(size, 0x10000), 0x1000'0000);
