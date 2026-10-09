@@ -3428,10 +3428,10 @@ index 000000000..6e1712a8d
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
-index 000000000..cce7c69b1
+index 000000000..2d7e756cc
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_stubs.cpp
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,149 @@
 +// rcps3: definitions the core expects from parts of the desktop frontend that don't exist on the
 +// PS4 (Qt-based input helpers, the pad settings dialog), the emulator's side of the crash reports
 +// (port/ps4_crashlog.cpp), and definitions for weak references: create-fself refuses an executable
@@ -3529,6 +3529,45 @@ index 000000000..cce7c69b1
 +				out += "  ";
 +				out += stack.substr(0, 1500);
 +				out += "\n";
++			}
++
++			// The main thread in full: every register, and the game's code (big-endian words, for
++			// llvm-mc -triple=powerpc64 --disassemble) at its address and around each return address
++			if (id == 0x1000000)
++			{
++				for (u32 i = 0; i < 32; i += 4)
++				{
++					fmt::append(out, "  r%-2u 0x%016x r%-2u 0x%016x r%-2u 0x%016x r%-2u 0x%016x\n", i, ppu.gpr[i], i + 1, ppu.gpr[i + 1],
++						i + 2, ppu.gpr[i + 2], i + 3, ppu.gpr[i + 3]);
++				}
++
++				fmt::append(out, "  ctr 0x%x cr 0x%08x\n", ppu.ctr, ppu.cr.pack());
++
++				std::vector<u32> sites{ppu.cia, static_cast<u32>(ppu.lr)};
++				for (const auto& [addr, sp] : ppu.dump_callstack_list())
++				{
++					sites.push_back(addr);
++				}
++
++				for (usz s = 0; s < sites.size() && s < 10; s++)
++				{
++					const u32 start = (sites[s] & ~3u) - 0x60;
++					fmt::append(out, "  code 0x%08x:", start);
++
++					for (u32 a = start; a < start + 0x80; a += 4)
++					{
++						if (vm::check_addr(a))
++						{
++							fmt::append(out, " %08x", +vm::_ref<be_t<u32>>(a));
++						}
++						else
++						{
++							out += " --------";
++						}
++					}
++
++					out += "\n";
++				}
 +			}
 +		});
 +
