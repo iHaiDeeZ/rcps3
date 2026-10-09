@@ -2042,10 +2042,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..ca73d2e88
+index 000000000..e48d16962
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,673 @@
+@@ -0,0 +1,691 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2545,6 +2545,11 @@ index 000000000..ca73d2e88
 +			u64 last_frames = ps4::frames_presented();
 +			auto last = std::chrono::steady_clock::now();
 +
++			// Stall watch: once frames have been presented, 15 s and again 60 s without any put every
++			// thread's stack into hang.log (the boot watchdog stops at the first frame)
++			bool presented = false;
++			u32 stalled = 0;
++
 +			for (;;)
 +			{
 +				std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -2560,6 +2565,19 @@ index 000000000..ca73d2e88
 +				ps4_available_direct(0, static_cast<off_t>(ps4_direct_size()), 0x4000, &direct_start, &direct);
 +				ps4_trace("perf: %.1f frames/s, free: flexible %zu MiB, largest direct block %zu MiB | %s", (frames - last_frames) / secs,
 +					flexible >> 20, direct >> 20, threads);
++
++				if (frames != last_frames)
++				{
++					presented = true;
++					stalled = 0;
++				}
++				else if (presented && (++stalled == 3 || stalled == 12))
++				{
++					const std::string reason = fmt::format("stall: no frame presented for %u s", stalled * 5);
++					ps4_trace("%s: thread stacks in hang.log", reason.c_str());
++					ps4_dump_thread_stacks((ps4::c_data_root + "/hang.log").c_str(), reason.c_str());
++				}
++
 +				last_frames = frames;
 +			}
 +		}).detach();
@@ -3261,10 +3279,10 @@ index 000000000..184d718a3
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..797efc12d
+index 000000000..6e1712a8d
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,48 @@
 +#pragma once
 +
 +// rcps3: RPCS3's PS4 frontend - shared definitions.
@@ -3312,6 +3330,7 @@ index 000000000..797efc12d
 +extern "C" void ps4_sampler_register_thread(const char* name);
 +extern "C" void ps4_sampler_start();
 +extern "C" void ps4_thread_busy_report(char* out, size_t size, int min_percent);
++extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
 index 000000000..2f05bd838
@@ -4358,6 +4377,24 @@ index 0f4149e90..948e6d797 100644
  		int mib[] = {
  			CTL_KERN,
  			KERN_PROC,
+diff --git a/rpcs3/util/logs.cpp b/rpcs3/util/logs.cpp
+index 930cdaad2..9c3480f09 100644
+--- a/rpcs3/util/logs.cpp
++++ b/rpcs3/util/logs.cpp
+@@ -504,7 +504,13 @@ logs::file_writer::file_writer(const std::string& name, u64 max_size)
+ 	{
+ 		thread_base::set_name("Log Writer");
+ 
++#ifndef __ORBIS__
+ 		thread_ctrl::scoped_priority low_prio(-1);
++#else
++		// PS4 (rcps3): the PS4 schedules by strict priority. At the lowest one (767) the writer got no CPU
++		// time while emulation threads kept busy; its buffer filled and every thread that logs stopped:
++		// game, RSX, everything (v01.11 froze ~70 s in, the RPCS3 log ending mid-run)
++#endif
+ 
+ 		while (true)
+ 		{
 diff --git a/rpcs3/util/sysinfo.cpp b/rpcs3/util/sysinfo.cpp
 index f17e274d3..80d883d25 100755
 --- a/rpcs3/util/sysinfo.cpp
