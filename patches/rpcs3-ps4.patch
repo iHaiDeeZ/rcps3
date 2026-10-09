@@ -257,7 +257,7 @@ index e8c7ab6e9..0c4834114 100644
  	static const std::string s_dir = []
  	{
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..1826a8d0b 100644
+index 322333c11..80fdd1747 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,18 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -351,7 +351,46 @@ index 322333c11..1826a8d0b 100644
  	if (::sigaction(SIGBUS, &sa, NULL) == -1)
  	{
  		std::fprintf(stderr, "sigaction(SIGBUS) failed (%d).\n", errno);
-@@ -2773,6 +2806,20 @@ void thread_base::start()
+@@ -2726,6 +2759,13 @@ const bool s_exception_handler_set = []() -> bool
+ 
+ #endif
+ 
++#ifdef __ORBIS__
++extern "C" void ps4_boot_trace(const char* stage);                            // port/ps4_crashlog.cpp
++extern "C" void ps4_trace_callers(const char* what);                          // port/ps4_crashlog.cpp
++extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
++extern "C" void ps4_describe_exception(char* out, usz size);                  // rpcs3/ps4/ps4_terminate.cpp
++#endif
++
+ const bool s_terminate_handler_set = []() -> bool
+ {
+ 	std::set_terminate([]()
+@@ -2736,6 +2776,24 @@ const bool s_terminate_handler_set = []() -> bool
+ 			utils::trap();
+ 		}
+ 
++#ifdef __ORBIS__
++		// PS4 (rcps3): v01.08 ended here with nothing else in any log. Which exception, which thread,
++		// and every thread's stack into crash.log (the throwing frames are still on this thread's stack:
++		// std::terminate runs before the unwinder leaves them)
++		{
++			// RPCS3 is built without exceptions: the C++ library threw (operator new, std::vector, std::thread...)
++			char buf[512];
++			ps4_describe_exception(buf, sizeof(buf));
++			const std::string what = buf;
++			const std::string reason = "std::terminate in thread '" + thread_ctrl::get_name() + "': " + what;
++			ps4_boot_trace(reason.c_str());
++			sys_log.fatal("%s", reason);
++			ps4_trace_callers("terminate");
++			ps4_dump_thread_stacks("/data/rcps3/crash.log", reason.c_str());
++			report_fatal_error("RPCS3 has abnormally terminated: " + what);
++		}
++#endif
++
+ 		report_fatal_error("RPCS3 has abnormally terminated.");
+ 	});
+ 
+@@ -2773,6 +2831,20 @@ void thread_base::start()
  	pthread_attr_setschedpolicy(&attrs, SCHED_RR);
  	pthread_attr_setschedparam(&attrs, &sp);
  	ensure(pthread_create(&thread_id, &attrs, entry_point, this) == 0);
@@ -372,7 +411,7 @@ index 322333c11..1826a8d0b 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -2846,8 +2893,17 @@ void thread_base::initialize(void (*error_cb)())
+@@ -2846,8 +2918,17 @@ void thread_base::initialize(void (*error_cb)())
  	set_name(thread_ctrl::get_name_cached());
  }
  
@@ -390,7 +429,7 @@ index 322333c11..1826a8d0b 100644
  #ifdef _WIN32
  	if (SetThreadDescriptionImport)
  	{
-@@ -3267,6 +3323,14 @@ thread_base::~thread_base() noexcept
+@@ -3267,6 +3348,14 @@ thread_base::~thread_base() noexcept
  		pthread_join(reinterpret_cast<pthread_t>(m_thread.load()), nullptr);
  #endif
  	}
@@ -405,7 +444,7 @@ index 322333c11..1826a8d0b 100644
  }
  
  bool thread_base::join(bool dtor) const
-@@ -3429,6 +3493,14 @@ void thread_base::exec()
+@@ -3429,6 +3518,14 @@ void thread_base::exec()
  
  void thread_ctrl::set_name(std::string name)
  {
@@ -420,7 +459,7 @@ index 322333c11..1826a8d0b 100644
  	ensure(g_tls_this_thread);
  	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
  	g_tls_this_thread->set_name(std::move(name));
-@@ -3843,6 +3915,11 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3843,6 +3940,11 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -432,7 +471,7 @@ index 322333c11..1826a8d0b 100644
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +3951,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +3976,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -442,7 +481,7 @@ index 322333c11..1826a8d0b 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +3980,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +4005,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -460,7 +499,7 @@ index 322333c11..1826a8d0b 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4043,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4068,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -476,7 +515,7 @@ index 322333c11..1826a8d0b 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4105,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4130,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
@@ -1107,10 +1146,10 @@ index 6d9e4e939..6857f003e 100644
  		return std::make_shared<xinput_pad_handler>();
 diff --git a/rpcs3/ps4/CMakeLists.txt b/rpcs3/ps4/CMakeLists.txt
 new file mode 100644
-index 000000000..5bb66968e
+index 000000000..951f31402
 --- /dev/null
 +++ b/rpcs3/ps4/CMakeLists.txt
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,54 @@
 +# rcps3: RPCS3 on PS4 homebrew. Built with the rcps3 toolchain (toolchain/ps4-rcps3.cmake,
 +# ps4-love-style.cmake: PS4_RUNTIME_SOURCES, ps4_link_mesa, ps4_add_eboot).
 +
@@ -1131,6 +1170,7 @@ index 000000000..5bb66968e
 +    ps4_gs_frame.cpp
 +    ps4_pad_handler.cpp
 +    ps4_stubs.cpp
++    ps4_terminate.cpp
 +    ps4_tls_init.c
 +    ps4_vulkan.cpp
 +    ps4_watchdog.cpp
@@ -1145,6 +1185,7 @@ index 000000000..5bb66968e
 +# The PS4 runtime (port/, shared with Crema and DeCast-S4) isn't written to RPCS3's warning rules
 +# (and uses exceptions, which RPCS3 turns off)
 +set_source_files_properties(${PS4_RUNTIME_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-Wno-error;-fexceptions")
++set_source_files_properties(ps4_terminate.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
 +
 +target_include_directories(rcps3 PRIVATE
 +    ${CMAKE_CURRENT_SOURCE_DIR}
@@ -3279,6 +3320,44 @@ index 000000000..2f05bd838
 +	void ps4_crash_restart() {}
 +	void ps4_hang_guest_threads(int /*fd*/) {}
 +	void ps4_recompiler_status(int /*fd*/) {}
++}
+diff --git a/rpcs3/ps4/ps4_terminate.cpp b/rpcs3/ps4/ps4_terminate.cpp
+new file mode 100755
+index 000000000..be3f68925
+--- /dev/null
++++ b/rpcs3/ps4/ps4_terminate.cpp
+@@ -0,0 +1,32 @@
++// rcps3: what std::terminate was called for. RPCS3 is built with -fno-exceptions, so an exception the
++// C++ library throws (std::bad_alloc from operator new, std::length_error, std::system_error from
++// std::thread or std::mutex...) ends in std::terminate as soon as it meets RPCS3's code; the handler in
++// Utilities/Thread.cpp asks here (built with -fexceptions) for its type and message.
++#include <cstddef>
++#include <cstdio>
++#include <exception>
++#include <typeinfo>
++
++extern "C" void ps4_describe_exception(char* out, std::size_t size)
++{
++	const std::exception_ptr ep = std::current_exception();
++
++	if (!ep)
++	{
++		std::snprintf(out, size, "no active exception (std::terminate called directly)");
++		return;
++	}
++
++	try
++	{
++		std::rethrow_exception(ep);
++	}
++	catch (const std::exception& e)
++	{
++		std::snprintf(out, size, "%s: %s", typeid(e).name(), e.what());
++	}
++	catch (...)
++	{
++		std::snprintf(out, size, "exception of an unknown type");
++	}
 +}
 diff --git a/rpcs3/ps4/ps4_tls_init.c b/rpcs3/ps4/ps4_tls_init.c
 new file mode 100644
