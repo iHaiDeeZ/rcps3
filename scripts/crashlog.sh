@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fetch /data/rcps3/{boot-trace,crash,hang}.log and Cemu's log.txt from the console and symbolize
-# the crash and hang addresses against the Cemu ELF (default: the newest packaged version's, from
+# Fetch /data/rcps3/{boot-trace,crash,hang}.log and RPCS3's log (cache/RPCS3.log) from the console
+# and symbolize the crash and hang addresses against the rcps3 ELF (default: the build that ran, from
 # oelf/).
 #   crashlog.sh [elf]
 set -euo pipefail
@@ -10,9 +10,15 @@ ELF="${1:-$(ls -t "$PS4_BUILD_ROOT"/oelf/v*.elf 2>/dev/null | head -1)}"
 HOST="ftp://${PS4_HOST:-192.168.0.90}:${PS4_FTP_PORT:-2121}"
 OUT="$PS4_BUILD_ROOT/logs"
 mkdir -p "$OUT"
-for f in boot-trace.log boot-trace-game.log crash.log hang.log log.txt; do
+for f in boot-trace.log crash.log hang.log; do
     curl -s --max-time 30 -o "$OUT/$f" "$HOST/data/rcps3/$f" || rm -f "$OUT/$f"
 done
+curl -s --max-time 60 -o "$OUT/RPCS3.log" "$HOST/data/rcps3/cache/RPCS3.log" || rm -f "$OUT/RPCS3.log"
+# symbolize against the build that ran (boot-trace.log: "rcps3 XX.YY starting")
+if [ -z "${1:-}" ]; then
+    ran="$(grep -oE "rcps3 [0-9]{2}\.[0-9]{2} starting" "$OUT/boot-trace.log" 2>/dev/null | head -1 | cut -d' ' -f2 || true)"
+    [ -n "$ran" ] && [ -f "$PS4_BUILD_ROOT/oelf/v$ran.elf" ] && ELF="$PS4_BUILD_ROOT/oelf/v$ran.elf"
+fi
 symbolize() {
     llvm-symbolizer-21 --obj="$ELF" --functions=linkage --demangle --no-inlines "$1" | head -2 | paste -sd' '
 }
@@ -45,7 +51,7 @@ echo "== boot-trace.log"; cat "$OUT/boot-trace.log" 2>/dev/null || echo "(none)"
 if [ -s "$OUT/boot-trace-game.log" ] && grep -q "game stopped" "$OUT/boot-trace.log" 2>/dev/null; then
     echo "== boot-trace-game.log (the game that stopped)"; grep -v "mmap:" "$OUT/boot-trace-game.log" | tail -40
 fi
-echo "== log.txt (last 60 lines)"; tail -60 "$OUT/log.txt" 2>/dev/null || echo "(none)"
+echo "== RPCS3.log (errors and the last 60 lines)"; grep -E "^[^·]*·[EF] |·F |·E " "$OUT/RPCS3.log" 2>/dev/null | head -40; tail -60 "$OUT/RPCS3.log" 2>/dev/null || echo "(none)"
 # crash.log collects every run's crashes: only the last one, and only if this run crashed
 if [ -s "$OUT/crash.log" ] && grep -q "crashed\|game stopped: The game crashed" "$OUT/boot-trace.log" "$OUT/boot-trace-game.log" 2>/dev/null; then
     echo "== crash.log (last crash)"
