@@ -525,9 +525,14 @@ void ps4_heap_private_arena(const char* name) {
                                        "vkDriverPlCache", "fileCache", "PS4AudioOut", "H264Decoder"};
     if (t_arena || !name || !getHeap())
         return;
+    // rcps3: RPCS3's busy threads, by name prefix (PPU[0x...] Thread (...), SPU[0x...] ...)
+    static const char* const busyPrefixes[] = {"PPU[", "SPU[", "rsx::", "RSX", "cellAudio", "VK ", "PPU Worker",
+                                               "SPU Worker", "Shader", "PS4AudioOut"};
     bool wanted = false;
     for (const char* b : busy)
         wanted |= strcmp(name, b) == 0;
+    for (const char* p : busyPrefixes)
+        wanted |= strncmp(name, p, strlen(p)) == 0;
     if (!wanted)
         return;
     if (!g_arenaKeyReady.load(std::memory_order_acquire)) {

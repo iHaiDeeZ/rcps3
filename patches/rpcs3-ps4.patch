@@ -257,7 +257,7 @@ index e8c7ab6e9..0c4834114 100644
  	static const std::string s_dir = []
  	{
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..678a51dd4 100644
+index 322333c11..c66ae4fc3 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,18 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -367,7 +367,25 @@ index 322333c11..678a51dd4 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -3429,6 +3471,14 @@ void thread_base::exec()
+@@ -2846,8 +2888,17 @@ void thread_base::initialize(void (*error_cb)())
+ 	set_name(thread_ctrl::get_name_cached());
+ }
+ 
++#ifdef __ORBIS__
++extern "C" void ps4_watch_thread(const char* name); // port/ps4_sampler.cpp
++#endif
++
+ void thread_base::set_name(std::string name)
+ {
++#ifdef __ORBIS__
++	// PS4 (rcps3): the name in hang.log / crash.log stack dumps and the per-thread CPU load of the
++	// performance lines in boot-trace.log; busy threads also get a private heap arena
++	ps4_watch_thread(name.c_str());
++#endif
+ #ifdef _WIN32
+ 	if (SetThreadDescriptionImport)
+ 	{
+@@ -3429,6 +3480,14 @@ void thread_base::exec()
  
  void thread_ctrl::set_name(std::string name)
  {
@@ -382,7 +400,7 @@ index 322333c11..678a51dd4 100644
  	ensure(g_tls_this_thread);
  	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
  	g_tls_this_thread->set_name(std::move(name));
-@@ -3843,6 +3893,11 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3843,6 +3902,11 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -394,7 +412,7 @@ index 322333c11..678a51dd4 100644
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +3929,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +3938,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -404,7 +422,7 @@ index 322333c11..678a51dd4 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +3958,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +3967,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -422,7 +440,7 @@ index 322333c11..678a51dd4 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4021,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4030,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -438,7 +456,7 @@ index 322333c11..678a51dd4 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4083,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4092,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
@@ -1685,10 +1703,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..9813d8007
+index 000000000..ca73d2e88
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,655 @@
+@@ -0,0 +1,673 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2078,6 +2096,23 @@ index 000000000..9813d8007
 +		};
 +	}
 +
++	// PS4 defaults added later, applied once to existing configurations too
++	void apply_defaults_v2()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v2";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		// The shader interpreter's base variants took minutes to build on the PS4 ("Building base
++		// variant"): game shaders are compiled as they appear instead
++		g_cfg.video.shadermode.set(shader_mode::async_recompiler);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rcps3 defaults v2 written\n"));
++		ps4_trace("defaults v2: Shader Mode = Async Shader Recompiler");
++	}
++
 +	// First start on the PS4: the defaults that fit it (the user can change everything in config.yml)
 +	void apply_first_start_defaults()
 +	{
@@ -2295,6 +2330,7 @@ index 000000000..9813d8007
 +	}
 +	Emu.Init();
 +	apply_first_start_defaults();
++	apply_defaults_v2();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +

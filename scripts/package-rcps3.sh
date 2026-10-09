@@ -20,6 +20,9 @@ mkdir -p "$STAGE/sce_sys"
 cp "$EBOOT" "$STAGE/eboot.bin"
 cp "$HERE/../sce_sys/icon0.png" "$STAGE/sce_sys/"
 echo "$VERSION" > "$STAGE/version.txt"
+# RPCS3's native UI images (button glyphs, spinner, fades): looked up in /app0/Icons/ui
+mkdir -p "$STAGE/Icons"
+cp -r "$PS4_BUILD_ROOT/src/rpcs3/bin/Icons/ui" "$STAGE/Icons/"
 # PkgTool's pkg_build crashes ("Sequence contains no elements") on empty folders.
 find "$STAGE" -type d -empty -delete
 # Vulkan (RADV on GNM) runs under the plain homebrew identity (4.5 GiB of direct memory).
