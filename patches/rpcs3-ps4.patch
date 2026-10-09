@@ -1685,10 +1685,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..b59c9bb1e
+index 000000000..9813d8007
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,634 @@
+@@ -0,0 +1,655 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -1829,6 +1829,27 @@ index 000000000..b59c9bb1e
 +					static_cast<int>(std::min<usz>(text.size(), 400)), text.data());
 +			}
 +		}
++	};
++
++	// The game's boot movie and music (ICON1.PAM, SND0.AT3) in the native UI: the desktop plays them
++	// with Qt's media player; nothing plays them here yet
++	class null_video_source final : public video_source
++	{
++	public:
++		void set_iso_path(const std::string&) override {}
++		void set_video_path(const std::string&, bool) override {}
++		void set_audio_path(const std::string&, bool) override {}
++		void set_active(bool active) override { m_active = active; }
++		bool get_active() const override { return m_active; }
++		bool has_new() const override { return false; }
++		void get_image(std::vector<u8>& data, int& w, int& h, int& ch, int& bpp) override
++		{
++			data.clear();
++			w = h = ch = bpp = 0;
++		}
++
++	private:
++		bool m_active = false;
 +	};
 +
 +	void load_system_modules()
@@ -2020,7 +2041,7 @@ index 000000000..b59c9bb1e
 +		g_emu_callbacks.display_sleep_control_supported = []() { return false; };
 +		g_emu_callbacks.enable_display_sleep = [](bool) {};
 +		g_emu_callbacks.check_microphone_permissions = []() {};
-+		g_emu_callbacks.make_video_source = []() { return nullptr; };
++		g_emu_callbacks.make_video_source = []() -> std::unique_ptr<video_source> { return std::make_unique<null_video_source>(); };
 +		g_emu_callbacks.enable_gamemode = [](bool) {};
 +		g_emu_callbacks.get_database_config = [](const std::string&) { return std::string(); };
 +
