@@ -689,7 +689,7 @@ index f53c6844b..be0d39278 100644
      add_library(rpcs3_lib STATIC)
  
 diff --git a/rpcs3/Emu/CMakeLists.txt b/rpcs3/Emu/CMakeLists.txt
-index 018e9d11b..e0bc1b9c2 100644
+index 018e9d11b..4e645fb00 100644
 --- a/rpcs3/Emu/CMakeLists.txt
 +++ b/rpcs3/Emu/CMakeLists.txt
 @@ -70,6 +70,7 @@ target_sources(rpcs3_emu PRIVATE
@@ -718,7 +718,15 @@ index 018e9d11b..e0bc1b9c2 100644
  if(USE_FAUDIO)
      find_package(SDL3)
      if(SDL3_FOUND AND SDL3_VERSION VERSION_GREATER_EQUAL 3.2.0)
-@@ -587,7 +593,7 @@ target_sources(rpcs3_emu PRIVATE
+@@ -525,6 +531,7 @@ target_sources(rpcs3_emu PRIVATE
+     RSX/Overlays/BigPicture/overlay_big_picture.cpp
+     RSX/Overlays/BigPicture/overlay_big_picture_game_details.cpp
+     RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
++    RSX/Overlays/BigPicture/overlay_big_picture_packages.cpp
+     RSX/Overlays/BigPicture/overlay_big_picture_game_info.cpp
+     RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
+     RSX/Overlays/Network/overlay_recvmessage_dialog.cpp
+@@ -587,7 +594,7 @@ target_sources(rpcs3_emu PRIVATE
      RSX/Utils/rsx_utils.cpp
  )
  
@@ -727,7 +735,7 @@ index 018e9d11b..e0bc1b9c2 100644
      target_sources(rpcs3_emu PRIVATE
          RSX/GL/GLCommonDecompiler.cpp
          RSX/GL/GLCompute.cpp
-@@ -680,7 +686,7 @@ if(TARGET 3rdparty_vulkan)
+@@ -680,7 +687,7 @@ if(TARGET 3rdparty_vulkan)
      endif()
  endif()
  
@@ -1004,6 +1012,338 @@ index c7346061a..77eb095d0 100644
  		ifaddrs* ifap;
  
  		if (getifaddrs(&ifap) == 0)
+diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
+index 100d27d98..8cd992e45 100644
+--- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
++++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
+@@ -388,6 +388,16 @@ namespace rsx
+ 		{
+ 			std::lock_guard lock(m_mutex);
+ 
++			// A reload asked for by another page (a package was installed), once the last one is done
++			if (m_reload_requested && !m_loading && !(m_details && m_details->is_visible()))
++			{
++				m_reload_requested = false;
++				m_grid.reset();
++				m_selected_index = 0;
++				m_is_compiled = false;
++				start_reload();
++			}
++
+ 			if (!m_highlight->is_compiled() ||
+ 				(!m_tiles.empty() && m_grid && !m_grid->is_compiled()) ||
+ 				(m_details && m_details->is_visible()))
+diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.h b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.h
+index 40f6a1a24..19e989da9 100644
+--- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.h
++++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.h
+@@ -41,6 +41,9 @@ namespace rsx
+ 			page_navigation handle_button_press(pad_button button_press, bool is_auto_repeat, u64 auto_repeat_interval_ms) override;
+ 			compiled_resource& get_compiled() override;
+ 
++			// Scan the games again on the next frame (a package was installed); any thread
++			void request_reload() { m_reload_requested = true; }
++
+ 		private:
+ 			void start_reload();
+ 			void finish_reload(std::vector<std::unique_ptr<big_picture_game_tile>>&& tiles);
+@@ -72,6 +75,7 @@ namespace rsx
+ 			u16 m_content_height = 0;
+ 
+ 			atomic_t<bool> m_loading = true;
++			atomic_t<bool> m_reload_requested = false;
+ 		};
+ 	}
+ }
+diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
+index 5b6a06e60..75bd9f2f8 100644
+--- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
++++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
+@@ -1,6 +1,9 @@
+ #include "stdafx.h"
+ #include "overlay_big_picture_main_menu.h"
+ #include "overlay_big_picture_game_grid.h"
++#ifdef __ORBIS__
++#include "overlay_big_picture_packages.h"
++#endif
+ #include "Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.h"
+ 
+ namespace rsx
+@@ -12,7 +15,20 @@ namespace rsx
+ 		{
+ 			is_current_page = true;
+ 
+-			add_page(home_menu::fa_icon::home, std::make_shared<big_picture_game_grid>(x, y, width, height, this, std::move(on_game_selected)));
++			auto game_grid = std::make_shared<big_picture_game_grid>(x, y, width, height, this, std::move(on_game_selected));
++			add_page(home_menu::fa_icon::home, game_grid);
++
++#ifdef __ORBIS__
++			// PS4 (rcps3): no Qt menus to install packages from - a page lists packages/*.pkg
++			add_page(home_menu::fa_icon::floppy, std::make_shared<big_picture_packages>(x, y, width, height, this,
++				[grid = std::weak_ptr<big_picture_game_grid>(game_grid)]()
++				{
++					if (const auto g = grid.lock())
++					{
++						g->request_reload();
++					}
++				}));
++#endif
+ 
+ 			add_page(home_menu::fa_icon::settings, std::make_shared<home_menu_settings>(x, y, width, height, false, this));
+ 
+diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.cpp
+new file mode 100644
+index 000000000..a83e2adea
+--- /dev/null
++++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.cpp
+@@ -0,0 +1,187 @@
++#include "stdafx.h"
++#include "overlay_big_picture_packages.h"
++#include "Emu/RSX/Overlays/HomeMenu/overlay_home_menu_components.h"
++#include "Crypto/unpkg.h"
++#include "Utilities/File.h"
++
++#include <algorithm>
++
++namespace rsx
++{
++	namespace overlays
++	{
++		namespace
++		{
++			std::string format_size(u64 size)
++			{
++				if (size >= 1024ull * 1024 * 1024)
++				{
++					return fmt::format("%.1f GB", size / (1024. * 1024 * 1024));
++				}
++
++				return fmt::format("%.1f MB", size / (1024. * 1024));
++			}
++		}
++
++		std::string big_picture_packages::packages_dir()
++		{
++			return fs::get_config_dir() + "packages/";
++		}
++
++		big_picture_packages::big_picture_packages(s16 x, s16 y, u16 width, u16 height, home_menu_page* parent, std::function<void()> on_installed)
++			: home_menu_page(x, y, width, height, false, parent, "Packages")
++			, m_on_installed(std::move(on_installed))
++		{
++			const std::string dir = packages_dir();
++			fs::create_path(dir);
++
++			for (const auto& e : fs::dir(dir))
++			{
++				if (!e.is_directory && (e.name.ends_with(".pkg") || e.name.ends_with(".PKG")))
++				{
++					m_entries.push_back(entry{e.name, e.size});
++				}
++			}
++
++			std::sort(m_entries.begin(), m_entries.end(), [](const entry& a, const entry& b) { return a.file_name < b.file_name; });
++
++			auto make_label = [width](const std::string& text) -> std::unique_ptr<label>
++			{
++				auto lbl = std::make_unique<label>(text);
++				lbl->set_size(width, menu_entry_height);
++				lbl->set_font(16);
++				lbl->align_text(text_align::left);
++				lbl->back_color.a = 0.f;
++				return lbl;
++			};
++
++			if (m_entries.empty())
++			{
++				std::unique_ptr<overlay_element> element = make_label(fmt::format("No packages. Copy .pkg files to %s (and their .rap licenses to dev_hdd0/home/00000001/exdata/)", dir));
++				add_item(element, [](pad_button) { return page_navigation::stay; });
++			}
++
++			for (usz i = 0; i < m_entries.size(); i++)
++			{
++				auto lbl = make_label("");
++				m_entries[i].text = lbl.get();
++				set_entry_text(m_entries[i], "press Cross to install");
++
++				std::unique_ptr<overlay_element> element = std::move(lbl);
++				add_item(element, [this, i](pad_button btn) -> page_navigation
++				{
++					if (btn == pad_button::cross)
++					{
++						start_install(i);
++					}
++
++					return page_navigation::stay;
++				});
++			}
++
++			apply_layout();
++		}
++
++		big_picture_packages::~big_picture_packages()
++		{
++			// Leaving Big Picture mode (a game boots) during an installation: stop it (the installer
++			// cleans up a partial installation) and wait for its thread
++			if (m_worker)
++			{
++				*m_worker = thread_state::aborting;
++				(*m_worker)();
++				m_worker.reset();
++			}
++		}
++
++		void big_picture_packages::set_entry_text(entry& e, const std::string& status)
++		{
++			if (e.text)
++			{
++				e.text->set_text(fmt::format("%s  (%s)  -  %s", e.file_name, format_size(e.size), status));
++			}
++		}
++
++		void big_picture_packages::start_install(usz index)
++		{
++			std::lock_guard lock(m_mutex);
++
++			if (m_installing != umax || index >= m_entries.size() || m_entries[index].done)
++			{
++				return;
++			}
++
++			entry& e = m_entries[index];
++			rsx_log.success("Big Picture Mode: installing package %s", e.file_name);
++
++			m_installing = index;
++			m_last_progress = -1;
++			m_worker_result = 0;
++			m_readers.clear();
++			m_readers.emplace_back(packages_dir() + e.file_name);
++			set_entry_text(e, "installing 0%");
++
++			m_worker = std::make_unique<named_thread<std::function<void()>>>("PKG Installer", [this]()
++			{
++				std::deque<std::string> bootables;
++				const package_install_result result = package_reader::extract_data(m_readers, bootables, false);
++				m_worker_result = result.error == package_install_result::error_type::no_error ? 1 : 2;
++			});
++		}
++
++		void big_picture_packages::poll_install()
++		{
++			std::lock_guard lock(m_mutex);
++
++			if (m_installing == umax)
++			{
++				return;
++			}
++
++			entry& e = m_entries[m_installing];
++
++			if (const int result = m_worker_result.load(); result != 0)
++			{
++				(*m_worker)();
++				m_worker.reset();
++				m_readers.clear();
++
++				if (result == 1)
++				{
++					const std::string dir = packages_dir();
++					fs::create_path(dir + "installed/");
++					fs::rename(dir + e.file_name, dir + "installed/" + e.file_name, true);
++					set_entry_text(e, "installed - it is in the game list now");
++					rsx_log.success("Big Picture Mode: package %s installed", e.file_name);
++
++					if (m_on_installed)
++					{
++						m_on_installed();
++					}
++				}
++				else
++				{
++					set_entry_text(e, "installation FAILED (see the log)");
++					rsx_log.error("Big Picture Mode: package %s failed to install", e.file_name);
++				}
++
++				e.done = true;
++				m_installing = umax;
++				return;
++			}
++
++			if (const int progress = m_readers.empty() ? 0 : m_readers[0].get_progress(100); progress != m_last_progress)
++			{
++				m_last_progress = progress;
++				set_entry_text(e, fmt::format("installing %d%%", progress));
++			}
++		}
++
++		compiled_resource& big_picture_packages::get_compiled()
++		{
++			// Drawn every frame while the page is shown: the installation's progress goes into its entry
++			poll_install();
++			return home_menu_page::get_compiled();
++		}
++	}
++}
+diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.h b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.h
+new file mode 100644
+index 000000000..902ecab0c
+--- /dev/null
++++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include "Emu/RSX/Overlays/HomeMenu/overlay_home_menu_page.h"
++#include "Utilities/Thread.h"
++#include "Crypto/unpkg.h"
++
++#include <deque>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace rsx
++{
++	namespace overlays
++	{
++		// PS4 (rcps3): the .pkg files waiting in <config dir>/packages/, installed one at a time when the
++		// user presses Cross on one (the desktop installs packages from its Qt menus). An installed package
++		// moves to packages/installed/ and the game list is reloaded.
++		struct big_picture_packages : public home_menu_page
++		{
++			big_picture_packages(s16 x, s16 y, u16 width, u16 height, home_menu_page* parent, std::function<void()> on_installed);
++			~big_picture_packages() override;
++
++			compiled_resource& get_compiled() override;
++
++			static std::string packages_dir();
++
++		private:
++			struct entry
++			{
++				std::string file_name;
++				u64 size = 0;
++				label* text = nullptr; // non-owning, owned by the list
++				bool done = false;
++			};
++
++			void start_install(usz index);
++			void poll_install();
++			void set_entry_text(entry& e, const std::string& status);
++
++			std::vector<entry> m_entries;
++			std::function<void()> m_on_installed;
++
++			std::mutex m_mutex;
++			std::deque<package_reader> m_readers;
++			std::unique_ptr<named_thread<std::function<void()>>> m_worker;
++			atomic_t<int> m_worker_result = 0; // 0 = running, 1 = installed, 2 = failed
++			usz m_installing = umax;
++			int m_last_progress = -1;
++		};
++	}
++}
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
 index c1db90ad0..9432215a8 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
@@ -2042,10 +2382,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..66db6d3d7
+index 000000000..9a08913ca
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,787 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2787,7 +3127,8 @@ index 000000000..66db6d3d7
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
 +	ps4::install_pending_firmware();
-+	ps4::install_pending_packages();
++	// Packages are installed from the Packages page of Big Picture mode, when the user picks one
++	// (installing them all at start showed nothing on screen for minutes - God of War's crashed it, v01.19)
 +
 +	start_perf_monitor();
 +
@@ -3428,10 +3769,10 @@ index 000000000..6e1712a8d
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
-index 000000000..99c2ea437
+index 000000000..843330280
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_stubs.cpp
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,193 @@
 +// rcps3: definitions the core expects from parts of the desktop frontend that don't exist on the
 +// PS4 (Qt-based input helpers, the pad settings dialog), the emulator's side of the crash reports
 +// (port/ps4_crashlog.cpp), and definitions for weak references: create-fself refuses an executable
@@ -3442,6 +3783,7 @@ index 000000000..99c2ea437
 +#include "Emu/Cell/PPUThread.h"
 +#include "Emu/Cell/SPUThread.h"
 +#include "Emu/IdManager.h"
++#include "Emu/System.h"
 +#include "Input/mouse_gyro_handler.h"
 +
 +#include <unistd.h>
@@ -3535,6 +3877,14 @@ index 000000000..99c2ea437
 +
 +	void ps4_hang_guest_threads(int fd)
 +	{
++		// Nothing emulated (the boot watchdog during a long start): no thread lists to read - asking
++		// for them crashed the app (v01.19)
++		if (Emu.IsStopped() || !g_fxo->is_init<id_manager::id_map<named_thread<ppu_thread>>>() ||
++			!g_fxo->is_init<id_manager::id_map<named_thread<spu_thread>>>())
++		{
++			return;
++		}
++
 +		std::string out = "\n== emulated threads\n";
 +
 +		idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
