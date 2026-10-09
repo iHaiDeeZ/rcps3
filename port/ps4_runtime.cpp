@@ -330,6 +330,26 @@ std::atomic<int> g_arenaCount{0};
 // reuse each restart took a fresh 8 MiB until MAX_ARENAS ran out.
 mspace g_freeArenas[MAX_ARENAS];
 int g_freeArenaCount = 0;
+
+// rcps3: LLVM's compiler threads (PPU modules, SPU functions) allocate far more than anything else:
+// 10 MiB filled at once and they were back on the one locked heap, 7 cores waiting on each other
+// (the PS3 firmware took ~40 min to compile). Bigger arenas, with their own free list (the
+// module compilers are a new thread per module).
+constexpr size_t BIG_ARENA_SIZE = 32 * MB;
+constexpr int MAX_BIG_ARENAS = 10;
+mspace g_bigArenas[MAX_BIG_ARENAS];
+std::atomic<int> g_bigArenaCount{0};
+mspace g_freeBigArenas[MAX_BIG_ARENAS];
+int g_freeBigArenaCount = 0;
+
+bool isBigArena(const void* arena) {
+    const int loaded = g_bigArenaCount.load(std::memory_order_acquire);
+    const int count = loaded < MAX_BIG_ARENAS ? loaded : MAX_BIG_ARENAS;
+    for (int i = 0; i < count; i++)
+        if (g_bigArenas[i] == arena)
+            return true;
+    return false;
+}
 std::atomic_flag g_freeArenaLock = ATOMIC_FLAG_INIT;
 pthread_key_t g_arenaKey;
 std::atomic<bool> g_arenaKeyReady{false};
@@ -346,8 +366,12 @@ void releaseArena(void* arena) {
     if (!arena)
         return;
     lockFreeArenas();
-    if (g_freeArenaCount < MAX_ARENAS)
+    if (isBigArena(arena)) {
+        if (g_freeBigArenaCount < MAX_BIG_ARENAS)
+            g_freeBigArenas[g_freeBigArenaCount++] = static_cast<mspace>(arena);
+    } else if (g_freeArenaCount < MAX_ARENAS) {
         g_freeArenas[g_freeArenaCount++] = static_cast<mspace>(arena);
+    }
     unlockFreeArenas();
 }
 
@@ -528,12 +552,18 @@ void ps4_heap_private_arena(const char* name) {
     // rcps3: RPCS3's busy threads, by name prefix (PPU[0x...] Thread (...), SPU[0x...] ...)
     static const char* const busyPrefixes[] = {"PPU[", "SPU[", "rsx::", "RSX", "cellAudio", "VK ", "PPU Worker",
                                                "SPU Worker", "Shader", "PS4AudioOut"};
+    // rcps3: LLVM compiler threads (PPUW.<n>.<m>: one per PPU module; SPRX Worker: firmware modules;
+    // SPUW.<n> / SPU Worker <n>: SPU functions) get the big arenas
+    static const char* const compilerPrefixes[] = {"PPUW.", "SPRX Worker", "SPUW.", "SPU Worker", "PPU Worker"};
     bool wanted = false;
+    bool compiler = false;
     for (const char* b : busy)
         wanted |= strcmp(name, b) == 0;
     for (const char* p : busyPrefixes)
         wanted |= strncmp(name, p, strlen(p)) == 0;
-    if (!wanted)
+    for (const char* p : compilerPrefixes)
+        compiler |= strncmp(name, p, strlen(p)) == 0;
+    if (!wanted && !compiler)
         return;
     if (!g_arenaKeyReady.load(std::memory_order_acquire)) {
         static std::atomic_flag s_creating = ATOMIC_FLAG_INIT;
@@ -543,6 +573,42 @@ void ps4_heap_private_arena(const char* name) {
         }
         while (!g_arenaKeyReady.load(std::memory_order_acquire))
             sched_yield();
+    }
+    if (compiler) {
+        // An exited compiler's arena first (quietly: a new thread per PPU module), else a new one
+        // while there are fewer than MAX_BIG_ARENAS; past that, a normal arena
+        lockFreeArenas();
+        if (g_freeBigArenaCount > 0)
+            t_arena = g_freeBigArenas[--g_freeBigArenaCount];
+        unlockFreeArenas();
+        if (!t_arena) {
+            const int index = g_bigArenaCount.load(std::memory_order_acquire);
+            void* block = index < MAX_BIG_ARENAS ? mspace_malloc(getHeap(), BIG_ARENA_SIZE) : nullptr;
+            if (!block && index < MAX_BIG_ARENAS)
+                if (mspace overflow = overflowHeap())
+                    block = mspace_malloc(overflow, BIG_ARENA_SIZE);
+            if (block) {
+                lockFreeArenas();
+                const int slot = g_bigArenaCount.load(std::memory_order_relaxed);
+                if (slot < MAX_BIG_ARENAS) {
+                    t_arena = create_mspace_with_base(block, BIG_ARENA_SIZE, 1);
+                    if (t_arena) {
+                        g_bigArenas[slot] = t_arena;
+                        g_bigArenaCount.store(slot + 1, std::memory_order_release);
+                    }
+                }
+                unlockFreeArenas();
+                if (!t_arena)
+                    mspace_free(getHeap(), block);
+                else
+                    heapLog("[rcps3] heap: compiler arena %d of %d (%zu MiB) for '%s'\n", slot + 1, MAX_BIG_ARENAS,
+                            BIG_ARENA_SIZE / MB, name);
+            }
+        }
+        if (t_arena) {
+            pthread_setspecific(g_arenaKey, t_arena);
+            return;
+        }
     }
     // An exited thread's arena first.
     lockFreeArenas();
