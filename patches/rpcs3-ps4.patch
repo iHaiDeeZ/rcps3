@@ -2042,10 +2042,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..1228efbfb
+index 000000000..27e3b0504
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,786 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2115,6 +2115,51 @@ index 000000000..1228efbfb
 +
 +namespace
 +{
++	// "/a//b/./c/../d/" -> "/a/b/d" (what Qt's canonicalFilePath gives the desktop, without following links)
++	std::string normalize_path(std::string_view sv)
++	{
++		std::vector<std::string_view> parts;
++
++		for (usz pos = 0; pos <= sv.size();)
++		{
++			usz end = sv.find('/', pos);
++			if (end == umax)
++			{
++				end = sv.size();
++			}
++
++			const std::string_view part = sv.substr(pos, end - pos);
++
++			if (part == "..")
++			{
++				if (!parts.empty())
++				{
++					parts.pop_back();
++				}
++			}
++			else if (!part.empty() && part != ".")
++			{
++				parts.push_back(part);
++			}
++
++			pos = end + 1;
++		}
++
++		std::string result = sv.starts_with('/') ? "/" : "";
++
++		for (usz i = 0; i < parts.size(); i++)
++		{
++			if (i)
++			{
++				result += '/';
++			}
++
++			result += parts[i];
++		}
++
++		return result;
++	}
++
 +	// --- the main thread's queue (Emu.CallFromMainThread) ---
 +
 +	struct main_call
@@ -2382,7 +2427,23 @@ index 000000000..1228efbfb
 +		g_emu_callbacks.enable_disc_insert = [](bool) {};
 +		g_emu_callbacks.handle_taskbar_progress = [](s32, s32) {};
 +
-+		g_emu_callbacks.get_localized_string = [](localized_string_id id, const char* args) -> std::string
++		// The desktop resolves paths with Qt (QFileInfo::canonicalFilePath: no trailing slash, no "//",
++		// "." or ".."). The default passes them through: the games folder came back as ".../game/" and
++		// Emulator::Load cut one character too many off the game's path - inFAMOUS was told its folder
++		// is "PUA80480", found none of its data there and crashed (v01.15). realpath is ENOSYS on the
++		// PS4, so this normalizes the string
++		g_emu_callbacks.resolve_path = [](std::string_view sv) -> std::string
++		{
++			std::string path = normalize_path(sv);
++			return fs::exists(path) ? path : std::string{};
++		};
++
++		g_emu_callbacks.resolve_path_may_not_exist = [](std::string_view sv) -> std::string
++		{
++			return normalize_path(sv);
++		};
++
++		g_emu_callbacks.get_localized_string =[](localized_string_id id, const char* args) -> std::string
 +		{
 +			return localized_emu::get_string(id, args);
 +		};
