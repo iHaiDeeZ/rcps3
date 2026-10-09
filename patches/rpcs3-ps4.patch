@@ -870,6 +870,32 @@ index 58015352f..bb52ff6e0 100644
  #else
  #error "Implement"
  #endif
+diff --git a/rpcs3/Emu/Io/pad_config.cpp b/rpcs3/Emu/Io/pad_config.cpp
+index 7d042bddb..dd8e218e1 100644
+--- a/rpcs3/Emu/Io/pad_config.cpp
++++ b/rpcs3/Emu/Io/pad_config.cpp
+@@ -169,6 +169,21 @@ bool cfg_input::load(const std::string& title_id, const std::string& config_file
+ 		}
+ 	}
+ 
++#ifdef __ORBIS__
++	// PS4 (rcps3): no keyboard; player N is the PS4 user in controller slot N ("DualShock 4 N", see
++	// rpcs3/ps4/ps4_pad_handler.cpp). The desktop's keyboard on player 1 left the DualShock 4 on player 2,
++	// and games reading port 1 got no input (v01.10)
++	input_log.notice("Input configuration empty. Players 1-4: DualShock 4 1-4");
++	for (usz i = 0; i < 4; i++)
++	{
++		player[i]->handler.from_string(fmt::format("%s", pad_handler::ds4));
++		player[i]->device.from_string(fmt::format("DualShock 4 %d", i + 1));
++		player[i]->buddy_device.from_string(""sv);
++	}
++
++	return false;
++#endif
++
+ 	// Add keyboard by default
+ 	input_log.notice("Input configuration empty. Adding default keyboard pad handler");
+ 	player[0]->handler.from_string(fmt::format("%s", pad_handler::keyboard));
 diff --git a/rpcs3/Emu/Io/pad_config.h b/rpcs3/Emu/Io/pad_config.h
 index 86779c085..8b7f467a4 100644
 --- a/rpcs3/Emu/Io/pad_config.h
