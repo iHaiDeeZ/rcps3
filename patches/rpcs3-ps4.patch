@@ -2042,7 +2042,7 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..27e3b0504
+index 000000000..66db6d3d7
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
 @@ -0,0 +1,786 @@
@@ -2639,7 +2639,7 @@ index 000000000..27e3b0504
 +			u64 last_frames = ps4::frames_presented();
 +			auto last = std::chrono::steady_clock::now();
 +
-+			// Stall watch: once frames have been presented, 15 s and again 60 s without any put every
++			// Stall watch: once frames have been presented, 10 s and again 60 s without any put every
 +			// thread's stack into hang.log (the boot watchdog stops at the first frame)
 +			bool presented = false;
 +			u32 stalled = 0;
@@ -2665,7 +2665,7 @@ index 000000000..27e3b0504
 +					presented = true;
 +					stalled = 0;
 +				}
-+				else if (presented && (++stalled == 3 || stalled == 12))
++				else if (presented && (++stalled == 2 || stalled == 12))
 +				{
 +					const std::string reason = fmt::format("stall: no frame presented for %u s", stalled * 5);
 +					ps4_trace("%s: thread stacks in hang.log", reason.c_str());
@@ -3649,10 +3649,10 @@ index 000000000..1f442d0b9
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..a3e26f176
+index 000000000..9497eb090
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,700 @@
 +// rcps3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
@@ -3714,6 +3714,17 @@ index 000000000..a3e26f176
 +	u64 s_flips_submitted = 0;
 +	int s_next_first_buffer = 0;
 +	std::mutex s_mutex;
++
++	// Buffer sets VideoOut refused to unregister (still on screen when their swapchain went away):
++	// released when the next swapchain is created. Without that, the third swapchain of a session
++	// (Big Picture -> game -> back to Big Picture) found its index range taken - 0x80290010 - and the
++	// app crashed (v01.17)
++	std::vector<int> s_stale_buffer_sets;
++
++	void release_stale_buffer_sets()
++	{
++		std::erase_if(s_stale_buffer_sets, [](int set) { return sceVideoOutUnregisterBuffers(s_video, set) >= 0; });
++	}
 +
 +	template <typename T>
 +	T device_fn(VkDevice device, const char* name)
@@ -3949,9 +3960,9 @@ index 000000000..a3e26f176
 +
 +	void free_swapchain(ps4_swapchain* sc)
 +	{
-+		if (sc->buffer_set >= 0)
++		if (sc->buffer_set >= 0 && sceVideoOutUnregisterBuffers(s_video, sc->buffer_set) < 0)
 +		{
-+			sceVideoOutUnregisterBuffers(s_video, sc->buffer_set);
++			s_stale_buffer_sets.push_back(sc->buffer_set);
 +		}
 +
 +		const auto destroy_image = device_fn<PFN_vkDestroyImage>(sc->device, "vkDestroyImage");
@@ -4049,10 +4060,18 @@ index 000000000..a3e26f176
 +		sceVideoOutSetBufferAttribute(&attribute, ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB, ORBIS_VIDEO_OUT_TILING_MODE_LINEAR, 0,
 +			ps4::c_width, ps4::c_height, pitch);
 +
-+		// alternate between two buffer index ranges so a new swapchain can register while the old one is still on screen
-+		sc->first_buffer = s_next_first_buffer;
-+		s_next_first_buffer = s_next_first_buffer == 0 ? 8 : 0;
-+		sc->buffer_set = sceVideoOutRegisterBuffers(s_video, sc->first_buffer, addresses, static_cast<int>(sc->image_count), &attribute);
++		// four buffer index ranges (VideoOut has 16 indices, a swapchain uses up to 4) in turn, so a new
++		// swapchain can register while the old one is still on screen; a range still held by a set
++		// that couldn't be released yet is skipped
++		release_stale_buffer_sets();
++		sc->buffer_set = -1;
++		for (int attempt = 0; attempt < 4 && sc->buffer_set < 0; attempt++)
++		{
++			sc->first_buffer = s_next_first_buffer;
++			s_next_first_buffer = (s_next_first_buffer + c_max_images) % 16;
++			sc->buffer_set = sceVideoOutRegisterBuffers(s_video, sc->first_buffer, addresses, static_cast<int>(sc->image_count), &attribute);
++		}
++
 +		if (sc->buffer_set < 0)
 +		{
 +			ps4_vk_log.error("sceVideoOutRegisterBuffers failed: 0x%x", sc->buffer_set);
