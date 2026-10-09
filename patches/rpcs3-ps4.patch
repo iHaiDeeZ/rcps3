@@ -988,10 +988,10 @@ index 6d9e4e939..6857f003e 100644
  		return std::make_shared<xinput_pad_handler>();
 diff --git a/rpcs3/ps4/CMakeLists.txt b/rpcs3/ps4/CMakeLists.txt
 new file mode 100644
-index 000000000..27e13d812
+index 000000000..dadfddcd4
 --- /dev/null
 +++ b/rpcs3/ps4/CMakeLists.txt
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,51 @@
 +# rcps3: RPCS3 on PS4 homebrew. Built with the rcps3 toolchain (toolchain/ps4-rcps3.cmake,
 +# ps4-love-style.cmake: PS4_RUNTIME_SOURCES, ps4_link_mesa, ps4_add_eboot).
 +
@@ -1013,6 +1013,7 @@ index 000000000..27e13d812
 +    ps4_stubs.cpp
 +    ps4_tls_init.c
 +    ps4_vulkan.cpp
++    ps4_watchdog.cpp
 +    ${PS4_VK_ENTRYPOINTS}
 +    ../rpcs3_version.cpp
 +    ../Input/pad_thread.cpp
@@ -1619,10 +1620,10 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..cf7982b9d
+index 000000000..882817948
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,575 @@
+@@ -0,0 +1,584 @@
 +// rcps3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -1680,6 +1681,9 @@ index 000000000..cf7982b9d
 +#include <thread>
 +
 +LOG_CHANNEL(sys_log, "SYS");
++
++// rpcs3/ps4/ps4_watchdog.cpp: 1 = main() reached, 2 = emulation running
++extern std::atomic<int> g_ps4_boot_stage;
 +
 +// Defined by the desktop frontend (rpcs3/rpcs3.cpp), used by the core
 +std::string g_input_config_override;
@@ -1897,7 +1901,7 @@ index 000000000..cf7982b9d
 +		g_emu_callbacks.get_recvmessage_dialog         = []() -> std::shared_ptr<RecvMessageDialogBase> { return {}; };
 +		g_emu_callbacks.get_trophy_notification_dialog = []() -> std::unique_ptr<TrophyNotificationBase> { return {}; };
 +
-+		g_emu_callbacks.on_run = [](bool) { ps4_trace("emulation running: %s (%s)", Emu.GetTitle().c_str(), Emu.GetTitleID().c_str()); };
++		g_emu_callbacks.on_run = [](bool) { g_ps4_boot_stage = 2; ps4_trace("emulation running: %s (%s)", Emu.GetTitle().c_str(), Emu.GetTitleID().c_str()); };
 +		g_emu_callbacks.on_pause = []() {};
 +		g_emu_callbacks.on_resume = []() {};
 +		g_emu_callbacks.on_stop = []() { ps4_trace("emulation stopped"); };
@@ -2113,6 +2117,8 @@ index 000000000..cf7982b9d
 +
 +int main(int /*argc*/, char** /*argv*/)
 +{
++	g_ps4_boot_stage = 1;
++	ps4_trace("main");
 +	load_system_modules();
 +	sceUserServiceInitialize(nullptr);
 +	ps4_trace("rcps3 %s starting (RPCS3 %s)", ps4::app_version().c_str(), rpcs3::get_verbose_version().c_str());
@@ -2184,6 +2190,10 @@ index 000000000..cf7982b9d
 +			if (!Emu.BootBigPictureMode())
 +			{
 +				ps4_trace("Big Picture mode could not start");
++			}
++			else
++			{
++				g_ps4_boot_stage = 2;
 +			}
 +		}, nullptr);
 +	}
@@ -3591,6 +3601,74 @@ index 000000000..a3e26f176
 +}
 +
 +#include "ps4_vk_entrypoints.inc"
+diff --git a/rpcs3/ps4/ps4_watchdog.cpp b/rpcs3/ps4/ps4_watchdog.cpp
+new file mode 100644
+index 000000000..e959ed9fa
+--- /dev/null
++++ b/rpcs3/ps4/ps4_watchdog.cpp
+@@ -0,0 +1,62 @@
++// rcps3: the startup watchdog. Until a game (or Big Picture mode) is running, the stacks of every
++// thread - the main thread from static initialization on - go to /data/rcps3/hang.log 20 s, 60 s,
++// 2 and 4 minutes after start (scripts/crashlog.sh symbolizes them). A start that stops on a
++// black screen then shows where it stopped.
++#include <atomic>
++#include <cstdio>
++#include <ctime>
++#include <pthread.h>
++#include <unistd.h>
++
++extern "C" void ps4_watch_thread(const char* name);                       // port/ps4_sampler.cpp
++extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason);
++extern "C" void ps4_boot_trace(const char* line);                         // port/ps4_crashlog.cpp
++
++// Set by the frontend (ps4_main.cpp): 1 = main() reached, 2 = emulation running
++std::atomic<int> g_ps4_boot_stage{0};
++
++namespace
++{
++	void* watchdog(void*)
++	{
++		ps4_watch_thread("StartWatchdog");
++		const int checkpoints[] = {20, 60, 120, 240};
++		int slept = 0;
++
++		for (int at : checkpoints)
++		{
++			sleep(static_cast<unsigned>(at - slept));
++			slept = at;
++
++			const int stage = g_ps4_boot_stage.load();
++			if (stage >= 2)
++			{
++				return nullptr;
++			}
++
++			char reason[96];
++			std::snprintf(reason, sizeof(reason), "%d s after start, %s", at, stage == 0 ? "still in static initialization" : "nothing running yet");
++			ps4_dump_thread_stacks("/data/rcps3/hang.log", reason);
++
++			char line[128];
++			std::snprintf(line, sizeof(line), "watchdog: %s - thread stacks written to hang.log", reason);
++			ps4_boot_trace(line);
++		}
++
++		return nullptr;
++	}
++
++	// Right after port/ps4_crashlog.cpp's early init (priority 101), before RPCS3's static
++	// initializers run
++	__attribute__((constructor(102))) void start_watchdog()
++	{
++		std::remove("/data/rcps3/hang.log");
++		ps4_watch_thread("main");
++
++		pthread_t thread;
++		if (pthread_create(&thread, nullptr, watchdog, nullptr) == 0)
++		{
++			pthread_detach(thread);
++		}
++	}
++}
 diff --git a/rpcs3/ps4/qt_shim/QObject b/rpcs3/ps4/qt_shim/QObject
 new file mode 100644
 index 000000000..71b219a11
@@ -3770,10 +3848,10 @@ index 2bd422b59..2f712082c 100644
 +#endif // !__ORBIS__
 diff --git a/rpcs3/util/vm_native_ps4.cpp b/rpcs3/util/vm_native_ps4.cpp
 new file mode 100644
-index 000000000..496ce8290
+index 000000000..ddf6d43fd
 --- /dev/null
 +++ b/rpcs3/util/vm_native_ps4.cpp
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,681 @@
 +// rcps3: utils:: virtual memory (util/vm.hpp) on the PS4.
 +//
 +// The PS4 kernel can't reserve gigabytes with mmap(PROT_NONE), has no memfd/shm_open to share
@@ -3817,6 +3895,7 @@ index 000000000..496ce8290
 +	s32 sceKernelAvailableDirectMemorySize(off_t search_start, off_t search_end, usz alignment, off_t* start_out, usz* size_out);
 +	s32 sceKernelEnableDmemAliasing();
 +	s32 sceKernelEnableDmemAliasing2();
++	s32 sceKernelAvailableFlexibleMemorySize(usz* size);
 +	void ps4_boot_trace(const char* line); // port/ps4_crashlog.cpp
 +}
 +
@@ -4018,7 +4097,10 @@ index 000000000..496ce8290
 +			if (!s_warned)
 +			{
 +				s_warned = true;
-+				trace("vm: executable system flexible memory not available, JIT code goes to direct memory");
++				usz flexible = 0;
++				sceKernelAvailableFlexibleMemorySize(&flexible);
++				trace("vm: no executable system flexible memory for %zu KiB at %p (%zu MiB flexible free), JIT code goes to direct memory",
++					size >> 10, reinterpret_cast<void*>(start), flexible >> 20);
 +			}
 +		}
 +
@@ -4043,7 +4125,14 @@ index 000000000..496ce8290
 +
 +		if (prot != 0x3)
 +		{
-+			sceKernelMprotect(reinterpret_cast<void*>(start), size, prot);
++			if (const s32 r = sceKernelMprotect(reinterpret_cast<void*>(start), size, prot); r != 0)
++			{
++				static atomic_t<u32> s_errors = 0;
++				if (s_errors++ < 8)
++				{
++					trace("vm: direct memory at %p (+%zu KiB) can't be given protection %d: %x", reinterpret_cast<void*>(start), size >> 10, prot, r);
++				}
++			}
 +		}
 +
 +		g_direct_in_use += size;
@@ -4119,6 +4208,15 @@ index 000000000..496ce8290
 +		if (ptr && size >= 0x1000'0000)
 +		{
 +			trace("vm: reserved %zu MiB at %p", size >> 20, ptr);
++		}
++		else if (!ptr && size >= 0x4000'0000)
++		{
++			// vm.cpp tries one 4 GiB step after another: the first failures tell why
++			static atomic_t<u32> s_failures = 0;
++			if (s_failures++ < 4)
++			{
++				trace("vm: reserving %zu MiB at %p failed", size >> 20, use_addr);
++			}
 +		}
 +
 +		return ptr;
