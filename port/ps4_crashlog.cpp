@@ -78,7 +78,7 @@ constexpr int kMcontextOffset = 0x40;  // measured on hardware
 constexpr const char* kRegNames[] = {"rdi", "rsi", "rdx", "rcx", "r8",  "r9",  "rax", "rbx",
                                      "rbp", "r10", "r11", "r12", "r13", "r14", "r15"};
 constexpr int kRipIndex = 20, kRspIndex = 23;
-constexpr uintptr_t kTextWindow = 0x4000000;  // 64 MiB covers the eboot's code
+constexpr uintptr_t kTextWindow = 0x8000000;  // 128 MiB covers the eboot's code (rcps3: 67 MiB)
 
 int g_traceFd = -1;
 

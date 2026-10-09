@@ -77,6 +77,22 @@ foreach (rule ".data" ".tdata" ".tbss")
     endif ()
     string(REPLACE "*(${rule})" "*(${rule} ${rule}.*)" PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
 endforeach ()
+# rcps3: protobuf's default instances live in their own section, pb_defaults, walked at start up
+# from __start_pb_defaults to __stop_pb_defaults. As an orphan section after .data it was cut off
+# by create-fself (the OELF's data image ends with .data), so it was zeros on the console and
+# protobuf's start up loop over it never ended (black screen, v01.00-01.02). Keep it inside .data,
+# with the bounds the linker would have defined.
+string(FIND "${PS4_LINK_SCRIPT_TEXT}" "*(.data .data.*)" PS4_DATA_RULE_POS)
+if (PS4_DATA_RULE_POS EQUAL -1)
+    message(FATAL_ERROR "Unexpected ${PS4_LINK_SCRIPT_IN}: no '*(.data .data.*)' rule for pb_defaults")
+endif ()
+string(REPLACE "*(.data .data.*)"
+    "*(.data .data.*)
+		. = ALIGN(8);
+		__start_pb_defaults = .;
+		KEEP(*(pb_defaults))
+		__stop_pb_defaults = .;"
+    PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
 file(WRITE ${PS4_LINK_SCRIPT} "${PS4_LINK_SCRIPT_TEXT}")
 string(REPLACE "${PS4_LINK_SCRIPT_IN}" "${PS4_LINK_SCRIPT}" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
 if (NOT CMAKE_EXE_LINKER_FLAGS MATCHES "ps4-link.x")
@@ -145,6 +161,7 @@ function(ps4_add_eboot target)
             --paid ${PS4_PAID} --authinfo ${PS4_AUTH_INFO}
         COMMAND ${CMAKE_COMMAND} -DOELF=${out_dir}/${target}.oelf
             -P ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/check-oelf.cmake
+        COMMAND python3 ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/check-oelf-data.py ${out_dir}/${target}.oelf
         DEPENDS ${target}
         VERBATIM)
     add_custom_target(${target}_eboot ALL DEPENDS ${out_dir}/eboot.bin)

@@ -39,7 +39,7 @@ constexpr int kRipIndex = 20, kRspIndex = 23;
 // Samples in system libraries (libkernel/libc at 0x800000000+) are attributed to the eboot
 // function that called into them: the first eboot code address on the stack, tagged.
 constexpr uint64_t kSystemLibs = 0x800000000ULL, kCallerTag = 1ULL << 62;
-constexpr uintptr_t kTextWindow = 0x4000000;
+constexpr uintptr_t kTextWindow = 0x8000000;  // rcps3: its code is 67 MiB
 constexpr int kMaxThreads = 5;  // Crema: the GPU thread, the 3 emulated cores, the recompiler
 constexpr int kMaxSamples = 16384;  // per thread and window (10 s at 1 kHz fits)
 
