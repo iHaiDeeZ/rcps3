@@ -2433,10 +2433,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..6a8264fe3
+index 000000000..209a9f715
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,822 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2480,6 +2480,19 @@ index 000000000..6a8264fe3
 +#include "rpcs3_version.h"
 +
 +extern atomic_t<bool> g_big_picture_mode_active; // Emu/System.cpp: the game list is showing
++
++// Applied after a settings change (as in main_application.cpp)
++namespace audio
++{
++	extern void configure_audio(bool force_reset = false);
++	extern void configure_rsxaudio();
++}
++
++namespace rsx::overlays
++{
++	extern void reset_performance_overlay();
++	extern void reset_debug_overlay();
++}
 +
 +#include <orbis/Sysmodule.h>
 +#include <orbis/UserService.h>
@@ -2704,7 +2717,26 @@ index 000000000..6a8264fe3
 +			return false;
 +		};
 +
-+		g_emu_callbacks.update_emu_settings = []() {};
++		// A setting changed (the in-game menu's Settings page): apply what the desktop applies in
++		// main_application::OnEmuSettingsChange. Empty before v01.27, so turning on the performance
++		// overlay there showed nothing
++		g_emu_callbacks.update_emu_settings = []()
++		{
++			Emu.CallFromMainThread([]()
++			{
++				rpcs3::utils::configure_logs(Emu.IsStopped());
++
++				if (!Emu.IsStopped())
++				{
++					g_cfg.audio.provider.set(Emu.IsVsh() ? audio_provider::rsxaudio : audio_provider::cell_audio);
++				}
++
++				audio::configure_audio();
++				audio::configure_rsxaudio();
++				rsx::overlays::reset_performance_overlay();
++				rsx::overlays::reset_debug_overlay();
++			});
++		};
 +		g_emu_callbacks.save_emu_settings = []()
 +		{
 +			Emu.BlockingCallFromMainThread([]()

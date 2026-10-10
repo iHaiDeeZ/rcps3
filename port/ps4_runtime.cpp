@@ -415,10 +415,139 @@ bool ownsPointer(const void* p) {
 std::atomic<int64_t> g_heapInUse{0};
 __attribute__((tls_model("initial-exec"))) thread_local int64_t t_heapDelta = 0;
 
+// rpcs3: sampling heap profiler, to find what keeps growing (Devil May Cry 4 lost ~70 KiB of heap per
+// short-lived thread, v01.26). About one allocation per 256 KiB allocated - and every larger one - is
+// remembered with the code addresses on its stack (its "site") until it is freed; every minute the
+// sites holding the most live memory go into boot-trace.log (symbolize like crash.log).
+constexpr int64_t kSampleBytes = 256 * 1024;
+constexpr int kSamplePcs = 8;
+constexpr int kLiveSlots = 1 << 15;
+constexpr int kMaxSites = 2048;
+constexpr uintptr_t kTombstone = 1;
+struct LiveSample {
+    std::atomic<uintptr_t> ptr;
+    uint32_t site;
+    uint32_t weight_kib;
+};
+struct Site {
+    uint64_t pcs[kSamplePcs];
+    std::atomic<int64_t> live_kib;
+    std::atomic<uint32_t> samples;
+};
+LiveSample g_live[kLiveSlots];
+Site g_sites[kMaxSites];
+int g_siteCount = 0;
+std::atomic_flag g_siteLock = ATOMIC_FLAG_INIT;
+__attribute__((tls_model("initial-exec"))) thread_local int64_t t_sampleCountdown = kSampleBytes;
+__attribute__((tls_model("initial-exec"))) thread_local bool t_inSampler = false;
+
+uint32_t liveHash(uintptr_t p) {
+    return static_cast<uint32_t>((p >> 4) * 0x9E3779B97F4A7C15ull >> 49) & (kLiveSlots - 1);
+}
+
+void recordSample(const void* p, uint32_t weight_kib) {
+    // the code addresses on this stack, nearest first (no frame pointers: a scan, like logStack)
+    uint64_t pcs[kSamplePcs] = {};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(__text_start);
+    const auto* stack = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+    int found = 0;
+    for (int i = 0; i < 768 && found < kSamplePcs; i++)
+        if (stack[i] >= base && stack[i] < base + 0x8000000)
+            pcs[found++] = stack[i] - base;
+    while (g_siteLock.test_and_set(std::memory_order_acquire))
+        sched_yield();
+    int site = -1;
+    for (int i = 0; i < g_siteCount && site < 0; i++)
+        if (memcmp(g_sites[i].pcs, pcs, sizeof(pcs)) == 0)
+            site = i;
+    if (site < 0 && g_siteCount < kMaxSites) {
+        site = g_siteCount++;
+        memcpy(g_sites[site].pcs, pcs, sizeof(pcs));
+    }
+    g_siteLock.clear(std::memory_order_release);
+    if (site < 0)
+        return;
+    const uintptr_t key = reinterpret_cast<uintptr_t>(p);
+    for (uint32_t probe = 0, h = liveHash(key); probe < 16; probe++, h = (h + 1) & (kLiveSlots - 1)) {
+        uintptr_t expected = g_live[h].ptr.load(std::memory_order_relaxed);
+        if ((expected == 0 || expected == kTombstone) &&
+            g_live[h].ptr.compare_exchange_strong(expected, key, std::memory_order_acq_rel)) {
+            g_live[h].site = static_cast<uint32_t>(site);
+            g_live[h].weight_kib = weight_kib;
+            g_sites[site].live_kib.fetch_add(weight_kib, std::memory_order_relaxed);
+            g_sites[site].samples.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void forgetSample(const void* p) {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(p);
+    for (uint32_t probe = 0, h = liveHash(key); probe < 16; probe++, h = (h + 1) & (kLiveSlots - 1)) {
+        const uintptr_t value = g_live[h].ptr.load(std::memory_order_acquire);
+        if (value == 0)
+            return;
+        if (value == key) {
+            const uint32_t site = g_live[h].site, weight = g_live[h].weight_kib;
+            uintptr_t expected = key;
+            if (g_live[h].ptr.compare_exchange_strong(expected, kTombstone, std::memory_order_acq_rel))
+                g_sites[site].live_kib.fetch_sub(weight, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void sampleChunk(const void* p, size_t size, int64_t sign) {
+    if (t_inSampler)
+        return;
+    t_inSampler = true;
+    if (sign < 0) {
+        forgetSample(p);
+    } else if (static_cast<int64_t>(size) >= kSampleBytes) {
+        recordSample(p, static_cast<uint32_t>(size >> 10));
+    } else if ((t_sampleCountdown -= static_cast<int64_t>(size)) <= 0) {
+        t_sampleCountdown += kSampleBytes;
+        recordSample(p, static_cast<uint32_t>(kSampleBytes >> 10));
+    }
+    t_inSampler = false;
+}
+
+// Every minute: the sites holding the most sampled live memory
+void reportHeapProfile() {
+    int order[8];
+    int n = 0;
+    const int count = __atomic_load_n(&g_siteCount, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; i++) {
+        const int64_t live = g_sites[i].live_kib.load(std::memory_order_relaxed);
+        if (live < 4096)
+            continue;  // under ~4 MiB
+        int pos = n < 8 ? n++ : 8;
+        while (pos > 0 && g_sites[order[pos - 1]].live_kib.load(std::memory_order_relaxed) < live) {
+            if (pos < 8)
+                order[pos] = order[pos - 1];
+            pos--;
+        }
+        if (pos < 8)
+            order[pos] = i;
+    }
+    for (int k = 0; k < n; k++) {
+        const Site& s = g_sites[order[k]];
+        heapLog("[rpcs3] heap profile: %lld MiB live (%u samples) at elf 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx "
+                "0x%llx\n",
+                static_cast<long long>(s.live_kib.load() >> 10), s.samples.load(),
+                static_cast<unsigned long long>(s.pcs[0]), static_cast<unsigned long long>(s.pcs[1]),
+                static_cast<unsigned long long>(s.pcs[2]), static_cast<unsigned long long>(s.pcs[3]),
+                static_cast<unsigned long long>(s.pcs[4]), static_cast<unsigned long long>(s.pcs[5]),
+                static_cast<unsigned long long>(s.pcs[6]), static_cast<unsigned long long>(s.pcs[7]));
+    }
+}
+
 void accountChunk(const void* p, int64_t sign) {
     if (!p)
         return;
-    t_heapDelta += sign * static_cast<int64_t>(mspace_usable_size(p));
+    const size_t usable = mspace_usable_size(p);
+    sampleChunk(p, usable, sign);
+    t_heapDelta += sign * static_cast<int64_t>(usable);
     if (t_heapDelta > static_cast<int64_t>(MB) || t_heapDelta < -static_cast<int64_t>(MB)) {
         g_heapInUse.fetch_add(t_heapDelta, std::memory_order_relaxed);
         t_heapDelta = 0;
@@ -814,6 +943,9 @@ void* __wrap___memalign(size_t alignment, size_t size) { return __wrap_memalign(
 // for 10 s give their direct memory back
 void ps4_heap_trim(void) {
     trimOverflowHeaps();
+    static int s_calls = 0;
+    if (++s_calls % 12 == 0)  // every minute
+        reportHeapProfile();
 }
 
 // MiB in use in all heaps (within ~1 MiB per thread) and the overflow heaps mapped now
