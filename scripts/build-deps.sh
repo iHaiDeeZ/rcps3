@@ -182,8 +182,9 @@ build_curl() {
 build_ffmpeg() {
     # RPCS3's cellVdec/cellAdec/cellAtrac/cellJpg*/media_utils: the decoders PS3 games use (H.264,
     # MPEG-2/4, DivX 3.11, ATRAC3(+), MP3, AAC, AC3, LPCM), the demuxers for music/video files, the
-    # recording encoders, swscale and swresample. No x86 assembly (no nasm), no network, nothing
-    # autodetected from the host.
+    # recording encoders, swscale and swresample. With FFmpeg's x86 assembly (nasm; the SSE/AVX paths
+    # are picked at run time from the CPU: the Jaguar has AVX, no AVX2) - without it every decoder ran
+    # as plain C, H.264 2-3x slower. No network, nothing autodetected from the host.
     fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
     local o="$BLD/ffmpeg"
     rm -rf "$o"; mkdir -p "$o"
@@ -193,7 +194,7 @@ build_ffmpeg() {
         --ar="$PS4_AR" --ranlib="$PS4_RANLIB" --nm=llvm-nm-21 --strip=llvm-strip-21 \
         --pkg-config=false --enable-static --disable-shared --enable-pic \
         --disable-programs --disable-doc --disable-network --disable-autodetect --disable-iconv \
-        --disable-x86asm --disable-debug --disable-everything \
+        --x86asmexe=nasm --disable-debug --disable-everything \
         --enable-avcodec --enable-avformat --enable-avutil --enable-swscale --enable-swresample \
         --enable-decoder=h264,mpeg2video,mpeg1video,mpeg4,msmpeg4v3,h263,mjpeg \
         --enable-decoder=atrac3,atrac3al,atrac3p,atrac3pal,mp1,mp2,mp3,mp3float,aac,aac_latm,ac3,eac3 \
