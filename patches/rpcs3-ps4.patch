@@ -2433,10 +2433,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..c5fcae7f1
+index 000000000..95e63a492
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,846 @@
+@@ -0,0 +1,865 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2953,11 +2953,29 @@ index 000000000..c5fcae7f1
 +		}
 +
 +		g_cfg.core.use_accurate_dfma.set(false);
-+		g_cfg.video.multithreaded_rsx.set(true);
-+		g_cfg.video.relaxed_zcull_sync.set(true);
++		g_cfg.video.multithreaded_rsx.set(false); // (on in v01.28: see v5)
++		g_cfg.video.relaxed_zcull_sync.set(false); // (on in v01.28: see v5)
 +		Emulator::SaveSettings(g_cfg.to_string(), "");
 +		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v4 written\n"));
-+		ps4_trace("defaults v4: accurate DFMA off, multithreaded RSX on, relaxed ZCULL sync on");
++		ps4_trace("defaults v4: accurate DFMA off");
++	}
++
++	// PS4 defaults v5: back off the two graphics settings of v4. With them God of War kept running at
++	// 60 frames/s without showing the game (v01.28), and the multithreaded RSX helper thread
++	// ("RSX Offloader") spun at 98% of a core the whole time, even while nothing was drawn
++	void apply_defaults_v5()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v5";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.video.multithreaded_rsx.set(false);
++		g_cfg.video.relaxed_zcull_sync.set(false);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v5 written\n"));
++		ps4_trace("defaults v5: multithreaded RSX off, relaxed ZCULL sync off (accurate DFMA stays off)");
 +	}
 +
 +	void apply_defaults_v3()
@@ -3233,6 +3251,7 @@ index 000000000..c5fcae7f1
 +	apply_defaults_v2();
 +	apply_defaults_v3();
 +	apply_defaults_v4();
++	apply_defaults_v5();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
