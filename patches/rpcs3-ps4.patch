@@ -2462,7 +2462,7 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..207ec99f1
+index 000000000..904a6f20b
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
 @@ -0,0 +1,923 @@
@@ -3007,10 +3007,6 @@ index 000000000..207ec99f1
 +		ps4_trace("defaults v5: multithreaded RSX off, relaxed ZCULL sync off (accurate DFMA stays off)");
 +	}
 +
-+	// PS4 defaults v6: Sleep Timers Accuracy "As Host", RPCS3's own default on Linux and macOS. The PS4
-+	// (a FreeBSD kernel, precise sleeps) got the other platforms' "Usleep Only", where short sleeps
-+	// are busy loops: God of War's AsyncLoad thread sleeps ~6,400 times a second and kept a core at
-+	// 88% (v01.30), taking time from the threads the game (and its sound) waited for
 +	// PS4 defaults v7: Disable Sampling Skip. When a game's sound thread delivers its next block late,
 +	// cellAudio skipped that period - a gap in the sound, the in-game stutter of God of War (v01.32,
 +	// with only 16 ms of gaps on the output side). With it on, cellAudio waits for the block and the
@@ -3048,6 +3044,10 @@ index 000000000..207ec99f1
 +		ps4_trace("defaults v7: disable sampling skip on");
 +	}
 +
++	// PS4 defaults v6: Sleep Timers Accuracy "As Host", RPCS3's own default on Linux and macOS. The PS4
++	// (a FreeBSD kernel, precise sleeps) got the other platforms' "Usleep Only", where short sleeps
++	// are busy loops: God of War's AsyncLoad thread sleeps ~6,400 times a second and kept a core at
++	// 88% (v01.30), taking time from the threads the game (and its sound) waited for
 +	void apply_defaults_v6()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v6";
