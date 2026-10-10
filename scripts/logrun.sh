@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# logrun.sh <log name> <command...>: run a command with its output in ~/rcps3-build/logs/<name>.log
+# logrun.sh <log name> <command...>: run a command with its output in ~/rpcs3-build/logs/<name>.log
 # and its exit status appended as the last line (for long runs started from Windows).
 name="$1"; shift
-log="$HOME/rcps3-build/logs/$name.log"
+log="$HOME/rpcs3-build/logs/$name.log"
 mkdir -p "$(dirname "$log")"
 "$@" > "$log" 2>&1
 rc=$?

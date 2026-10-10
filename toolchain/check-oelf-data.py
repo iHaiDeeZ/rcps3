@@ -2,8 +2,8 @@
 """Fails if an initialized writable section of the OELF lies outside the file image of its PT_LOAD.
 
 create-fself writes each data segment's file image only as far as it expects (.data); a section
-after it - an orphan the linker script doesn't place (protobuf's pb_defaults in rcps3 v01.00-01.02,
-.data.* in DolphinPS4 before fdd639f) - then starts out as zeros on the console. Silent: rcps3 hung
+after it - an orphan the linker script doesn't place (protobuf's pb_defaults in rpcs3 v01.00-01.02,
+.data.* in DolphinPS4 before fdd639f) - then starts out as zeros on the console. Silent: rpcs3 hung
 in protobuf's start-up loop with a black screen.
 
     check-oelf-data.py <file.oelf>

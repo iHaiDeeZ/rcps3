@@ -1,4 +1,4 @@
-# Builds sce_sys/icon0.png (512x512, the PS4 app icon) for rcps3: a dark blue field with soft
+# Builds sce_sys/icon0.png (512x512, the PS4 app icon) for rpcs3: a dark blue field with soft
 # waves of light and the app's name. Drawn at 2x and scaled down for smooth edges.
 # Needs Pillow (Windows python on this machine).
 import math
@@ -39,7 +39,7 @@ for name in ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
     except OSError:
         pass
 font = font or ImageFont.load_default()
-text = "rcps3"
+text = "rpcs3"
 box = draw.textbbox((0, 0), text, font=font)
 tx = (S - (box[2] - box[0])) // 2 - box[0]
 ty = int(S * 0.18) - box[1]

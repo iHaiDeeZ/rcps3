@@ -1,4 +1,4 @@
-# Toolchain for RPCS3 on PS4 (rcps3): DolphinPS4/Crema's love-ps4-style modern toolchain (clang 21 +
+# Toolchain for RPCS3 on PS4 (rpcs3): DolphinPS4/Crema's love-ps4-style modern toolchain (clang 21 +
 # libc++ 21, ld.lld called directly, OpenOrbis CRT/libc), plus this port's sysroot (Crema's
 # libraries, FFmpeg, LLVM 21) on the find path ahead of PacBrew's.
 include(${CMAKE_CURRENT_LIST_DIR}/ps4-love-modern.cmake)

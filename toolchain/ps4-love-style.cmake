@@ -77,7 +77,7 @@ foreach (rule ".data" ".tdata" ".tbss")
     endif ()
     string(REPLACE "*(${rule})" "*(${rule} ${rule}.*)" PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
 endforeach ()
-# rcps3: protobuf's default instances live in their own section, pb_defaults, walked at start up
+# rpcs3: protobuf's default instances live in their own section, pb_defaults, walked at start up
 # from __start_pb_defaults to __stop_pb_defaults. As an orphan section after .data it was cut off
 # by create-fself (the OELF's data image ends with .data), so it was zeros on the console and
 # protobuf's start up loop over it never ended (black screen, v01.00-01.02). Keep it inside .data,
@@ -101,7 +101,7 @@ endif ()
 
 # The libc heap can't initialize on retail consoles; route the malloc family to
 # port/ps4_runtime.cpp. ps4.cmake links with ld.lld directly, so these are raw linker flags.
-# rcps3: collected in PS4_WRAP_LINK_FLAGS and given to the eboot's target only (ps4_add_eboot):
+# rpcs3: collected in PS4_WRAP_LINK_FLAGS and given to the eboot's target only (ps4_add_eboot):
 # in CMAKE_EXE_LINKER_FLAGS they broke every configure-time link check (no runtime in those).
 set(PS4_WRAP_LINK_FLAGS "")
 foreach (fn malloc free calloc realloc memalign __memalign)
@@ -130,7 +130,7 @@ set(PS4_AUTH_INFO "000000000000000000000000001C004000FF0000000000800000000000000
 # as Mesa's own shared-library link does: the dispatch tables refer to entry points through weak
 # symbols, which don't pull archive members (they'd silently be NULL). libvulkan_radeon.a
 # already contains the Vulkan runtime and WSI objects.
-set(PS4_MESA_BUILD "$ENV{HOME}/rcps3-build/build/mesa" CACHE PATH "Mesa PS4 build directory")
+set(PS4_MESA_BUILD "$ENV{HOME}/rpcs3-build/build/mesa" CACHE PATH "Mesa PS4 build directory")
 function(ps4_link_mesa target)
     set(libs
         src/amd/vulkan/libvulkan_radeon.a src/amd/common/libamd_common.a

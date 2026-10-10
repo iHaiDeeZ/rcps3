@@ -108,7 +108,7 @@ void logStack() {
     int found = 0;
     for (int i = 0; i < 512 && found < 16; i++) {
         if (stack[i] >= base && stack[i] < base + 0x1000000) {
-            heapLog("[rcps3] heap:   stack elf 0x%llx\n", static_cast<unsigned long long>(stack[i] - base));
+            heapLog("[rpcs3] heap:   stack elf 0x%llx\n", static_cast<unsigned long long>(stack[i] - base));
             found++;
         }
     }
@@ -117,19 +117,19 @@ void logStack() {
 mspace createMspace(const char* pool, void* base, size_t size) {
     mspace msp = create_mspace_with_base(base, size, 1);
     if (!msp) {
-        heapLog("[rcps3] heap: create_mspace_with_base on %zu MiB of %s failed\n", size / MB, pool);
+        heapLog("[rpcs3] heap: create_mspace_with_base on %zu MiB of %s failed\n", size / MB, pool);
         return nullptr;
     }
     void* test = mspace_malloc(msp, 4096);
     if (!test) {
-        heapLog("[rcps3] heap: %zu MiB of %s at %p: self-test allocation failed\n", size / MB, pool, base);
+        heapLog("[rpcs3] heap: %zu MiB of %s at %p: self-test allocation failed\n", size / MB, pool, base);
         return nullptr;
     }
     mspace_free(msp, test);
     g_heapPool = pool;
     g_heapBase = reinterpret_cast<uintptr_t>(base);
     g_heapSize = size;
-    heapLog("[rcps3] heap: dlmalloc on %zu MiB of %s at %p\n", size / MB, pool, base);
+    heapLog("[rpcs3] heap: dlmalloc on %zu MiB of %s at %p\n", size / MB, pool, base);
     return msp;
 }
 
@@ -143,7 +143,7 @@ void* reserveAwayFromKernel(size_t size) {
         if (sceKernelReserveVirtualRange(&address, size, 0, PAGE) == 0) {
             if (reinterpret_cast<uintptr_t>(address) >= 0x400000000ull)
                 return address;
-            heapLog("[rcps3] heap: reservation hint %p gave %p, trying another\n", reinterpret_cast<void*>(hint),
+            heapLog("[rpcs3] heap: reservation hint %p gave %p, trying another\n", reinterpret_cast<void*>(hint),
                     address);
         }
     }
@@ -161,21 +161,21 @@ mspace mapAndCreate(bool systemPool, size_t size) {
                       ? sceKernelMapNamedSystemFlexibleMemory(&base, size, PROT_CPU_RW, MAP_FIXED_FLAG, "cemu heap")
                       : sceKernelMapNamedFlexibleMemory(&base, size, PROT_CPU_RW, MAP_FIXED_FLAG, "cemu heap");
     if (ret != 0) {
-        heapLog("[rcps3] heap: mapping %zu MiB of %s flexible memory failed (0x%x)\n", size / MB,
+        heapLog("[rpcs3] heap: mapping %zu MiB of %s flexible memory failed (0x%x)\n", size / MB,
                 systemPool ? "system" : "regular", ret);
         return nullptr;  // the leaked VA reservation doesn't matter in a 47-bit address space
     }
     return createMspace(systemPool ? "system flexible memory" : "flexible memory", base, size);
 }
 
-// rcps3: the main heap in direct memory, mapped where the kernel library's objects aren't. The app's
+// rpcs3: the main heap in direct memory, mapped where the kernel library's objects aren't. The app's
 // flexible memory is only ~720 MiB in all and the eboot's image takes ~200 MiB of it: with Crema's
 // 512 MiB heap there (system pool) nothing was left - the first run stopped in static init with
 // "FMEM 719.7/720.7" in the kernel log. Direct memory is the 4.5 GiB pool.
 mspace createDirectHeapAway(size_t size) {
     off_t phys = 0;
     if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, 2 * MB, 0, &phys) != 0) {
-        heapLog("[rcps3] heap: %zu MiB of direct memory not available\n", size / MB);
+        heapLog("[rpcs3] heap: %zu MiB of direct memory not available\n", size / MB);
         return nullptr;
     }
     void* guard = reserveAwayFromKernel(size + 2 * MB);
@@ -189,7 +189,7 @@ mspace createDirectHeapAway(size_t size) {
         base = static_cast<char*>(guard) + 2 * MB;
     const int32_t ret = sceKernelMapDirectMemory(&base, size, PROT_CPU_RW, MAP_FIXED_FLAG, phys, 2 * MB);
     if (ret != 0) {
-        heapLog("[rcps3] heap: mapping %zu MiB of direct memory failed (0x%x)\n", size / MB, ret);
+        heapLog("[rpcs3] heap: mapping %zu MiB of direct memory failed (0x%x)\n", size / MB, ret);
         sceKernelReleaseDirectMemory(phys, size);
         return nullptr;
     }
@@ -210,15 +210,15 @@ mspace createDirectHeap(size_t size) {
 mspace createHeap() {
     size_t available = 0;
     int32_t ret = sceKernelAvailableFlexibleMemorySize(&available);
-    heapLog("[rcps3] heap: flexible memory available %zu MiB (0x%x)\n", available / MB, ret);
+    heapLog("[rpcs3] heap: flexible memory available %zu MiB (0x%x)\n", available / MB, ret);
     // Where does the kernel library put its own objects? (8 bytes reserved even if the
     // headers' pthread_mutexattr_t is the 4-byte musl one.)
     void* attr[2] = {nullptr, nullptr};
     if (pthread_mutexattr_init(reinterpret_cast<pthread_mutexattr_t*>(attr)) == 0) {
-        heapLog("[rcps3] heap: kernel pthread objects live around %p\n", attr[0]);
+        heapLog("[rpcs3] heap: kernel pthread objects live around %p\n", attr[0]);
         pthread_mutexattr_destroy(reinterpret_cast<pthread_mutexattr_t*>(attr));
     }
-    // rcps3: direct memory first (see createDirectHeapAway)
+    // rpcs3: direct memory first (see createDirectHeapAway)
     const size_t directFirst[] = {1024 * MB, 768 * MB, 512 * MB};
     for (size_t size : directFirst) {
         if (mspace msp = createDirectHeapAway(size))
@@ -245,7 +245,7 @@ mspace createHeap() {
         if (mspace msp = createDirectHeap(direct))
             return msp;
     }
-    heapLog("[rcps3] heap: could not create a heap, out of memory\n");
+    heapLog("[rpcs3] heap: could not create a heap, out of memory\n");
     return nullptr;
 }
 
@@ -267,7 +267,7 @@ inline mspace getHeap() {
 // block (148 MiB in Mario Kart: Double Dash!!), the allocation failed and the app crashed. Direct
 // memory is a separate 4.5 GiB pool (the GPU's); with FOOTERS, free and realloc find these heaps
 // from the chunk itself.
-// rcps3: up to four. LLVM compiling Feeding Frenzy 2's 312,000-block executable 7 ways at once
+// rpcs3: up to four. LLVM compiling Feeding Frenzy 2's 312,000-block executable 7 ways at once
 // filled the 1 GiB main heap and a 512 MiB overflow heap (v01.21) with over 1 GiB of direct memory
 // still free. A new heap leaves DIRECT_RESERVE for the emulated PS3 (its memory, the RSX's).
 constexpr int MAX_OVERFLOW = 4;
@@ -300,7 +300,7 @@ bool addOverflowHeap(int seen) {
             void* base = reinterpret_cast<void*>(0x1800000000ull + static_cast<uint64_t>(count) * 0x40000000ull);
             const int32_t ret = sceKernelMapDirectMemory(&base, size, PROT_CPU_RW, 0, phys, 2 * MB);
             if (ret != 0 || reinterpret_cast<uintptr_t>(base) < 0x400000000ull) {
-                heapLog("[rcps3] heap: overflow heap: mapping %zu MiB of direct memory failed (0x%x, %p)\n",
+                heapLog("[rpcs3] heap: overflow heap: mapping %zu MiB of direct memory failed (0x%x, %p)\n",
                         size / MB, ret, base);
                 sceKernelReleaseDirectMemory(phys, size);
                 continue;
@@ -312,14 +312,14 @@ bool addOverflowHeap(int seen) {
             g_overflowBase[count] = reinterpret_cast<uintptr_t>(base);
             g_overflowSize[count] = size;
             __atomic_store_n(&g_overflowCount, count + 1, __ATOMIC_RELEASE);
-            heapLog("[rcps3] heap: heaps full: overflow heap %d of %d, %zu MiB of direct memory at %p (largest "
+            heapLog("[rpcs3] heap: heaps full: overflow heap %d of %d, %zu MiB of direct memory at %p (largest "
                     "free direct block was %zu MiB)\n", count + 1, MAX_OVERFLOW, size / MB, base, largest / MB);
             added = true;
             break;
         }
         if (!added) {
             g_overflowExhausted = true;
-            heapLog("[rcps3] heap: heaps full and no direct memory to spare for another overflow heap\n");
+            heapLog("[rpcs3] heap: heaps full and no direct memory to spare for another overflow heap\n");
         }
     }
     g_overflowLock.clear(std::memory_order_release);
@@ -372,7 +372,7 @@ std::atomic<int> g_arenaCount{0};
 mspace g_freeArenas[MAX_ARENAS];
 int g_freeArenaCount = 0;
 
-// rcps3: LLVM's compiler threads (PPU modules, SPU functions) allocate far more than anything else:
+// rpcs3: LLVM's compiler threads (PPU modules, SPU functions) allocate far more than anything else:
 // 10 MiB filled at once and they were back on the one locked heap, 7 cores waiting on each other
 // (the PS3 firmware took ~40 min to compile). Bigger arenas, with their own free list (the
 // module compilers are a new thread per module).
@@ -429,12 +429,12 @@ void checkHeap(const char* op, const void* caller) {
     g_ops++;
     if (g_heap && !g_heapBroken && !ps4_heap_ok(g_heap)) {
         g_heapBroken = true;
-        heapLog("[rcps3] heap: CONTROL BLOCK OVERWRITTEN, noticed at operation #%llu (%s from elf 0x%llx); "
+        heapLog("[rpcs3] heap: CONTROL BLOCK OVERWRITTEN, noticed at operation #%llu (%s from elf 0x%llx); "
                 "previous operation %s from elf 0x%llx\n",
                 g_ops, op, elf(caller), g_prevOp, elf(g_prevCaller));
         const auto* words = reinterpret_cast<const unsigned long long*>(g_heapBase);
         for (int i = 0; i < 16; i += 4)
-            heapLog("[rcps3] heap:   +0x%02x: %016llx %016llx %016llx %016llx\n", i * 8, words[i], words[i + 1],
+            heapLog("[rpcs3] heap:   +0x%02x: %016llx %016llx %016llx %016llx\n", i * 8, words[i], words[i + 1],
                     words[i + 2], words[i + 3]);
         logStack();
     }
@@ -444,7 +444,7 @@ void checkHeap(const char* op, const void* caller) {
 
 void reportFailure(const char* what, size_t size) {
     if (g_errors++ < 8) {
-        heapLog("[rcps3] heap: %s(%zu) failed, caller elf 0x%llx\n", what, size, elf(t_caller));
+        heapLog("[rpcs3] heap: %s(%zu) failed, caller elf 0x%llx\n", what, size, elf(t_caller));
         logStack();
     }
 }
@@ -476,7 +476,7 @@ extern "C" {
 // dlmalloc found a corrupted heap (corruption = 1) or was asked to free/realloc something it
 // didn't allocate (corruption = 0).
 void ps4_heap_error(void* msp, void* chunk, int corruption) {
-    heapLog("[rcps3] heap: %s during %s from elf 0x%llx (chunk %p)\n",
+    heapLog("[rpcs3] heap: %s during %s from elf 0x%llx (chunk %p)\n",
             corruption ? "CORRUPTION DETECTED" : "invalid pointer", t_op, elf(t_caller), chunk);
     logStack();
     if (corruption)
@@ -506,7 +506,7 @@ void __wrap_free(void* ptr) {
     checkHeap(t_op, t_caller);
     if (!ownsPointer(ptr)) {
         if (g_errors++ < 8) {
-            heapLog("[rcps3] heap: free(%p) of memory not from this heap, caller elf 0x%llx (ignored)\n", ptr,
+            heapLog("[rpcs3] heap: free(%p) of memory not from this heap, caller elf 0x%llx (ignored)\n", ptr,
                     elf(t_caller));
             logStack();
         }
@@ -535,7 +535,7 @@ void* __wrap_realloc(void* ptr, size_t size) {
     t_caller = __builtin_return_address(0);
     checkHeap(t_op, t_caller);
     if (ptr && !ownsPointer(ptr)) {
-        heapLog("[rcps3] heap: realloc(%p) of memory not from this heap, caller elf 0x%llx\n", ptr,
+        heapLog("[rpcs3] heap: realloc(%p) of memory not from this heap, caller elf 0x%llx\n", ptr,
                 elf(t_caller));
         logStack();
         return nullptr;
@@ -590,10 +590,10 @@ void ps4_heap_private_arena(const char* name) {
                                        "vkDriverPlCache", "fileCache", "PS4AudioOut", "H264Decoder"};
     if (t_arena || !name || !getHeap())
         return;
-    // rcps3: RPCS3's busy threads, by name prefix (PPU[0x...] Thread (...), SPU[0x...] ...)
+    // rpcs3: RPCS3's busy threads, by name prefix (PPU[0x...] Thread (...), SPU[0x...] ...)
     static const char* const busyPrefixes[] = {"PPU[", "SPU[", "rsx::", "RSX", "cellAudio", "VK ", "PPU Worker",
                                                "SPU Worker", "Shader", "PS4AudioOut"};
-    // rcps3: LLVM compiler threads (PPUW.<n>.<m>: one per PPU module; SPRX Worker: firmware modules;
+    // rpcs3: LLVM compiler threads (PPUW.<n>.<m>: one per PPU module; SPRX Worker: firmware modules;
     // SPUW.<n> / SPU Worker <n>: SPU functions) get the big arenas
     static const char* const compilerPrefixes[] = {"PPUW.", "SPRX Worker", "SPUW.", "SPU Worker", "PPU Worker"};
     bool wanted = false;
@@ -642,7 +642,7 @@ void ps4_heap_private_arena(const char* name) {
                 if (!t_arena)
                     mspace_free(getHeap(), block);
                 else
-                    heapLog("[rcps3] heap: compiler arena %d of %d (%zu MiB) for '%s'\n", slot + 1, MAX_BIG_ARENAS,
+                    heapLog("[rpcs3] heap: compiler arena %d of %d (%zu MiB) for '%s'\n", slot + 1, MAX_BIG_ARENAS,
                             BIG_ARENA_SIZE / MB, name);
             }
         }
@@ -658,7 +658,7 @@ void ps4_heap_private_arena(const char* name) {
     unlockFreeArenas();
     if (t_arena) {
         pthread_setspecific(g_arenaKey, t_arena);
-        heapLog("[rcps3] heap: reused arena for '%s'\n", name);
+        heapLog("[rpcs3] heap: reused arena for '%s'\n", name);
         return;
     }
     if (g_arenaCount.fetch_add(1) >= MAX_ARENAS)
@@ -669,7 +669,7 @@ void ps4_heap_private_arena(const char* name) {
     t_arena = create_mspace_with_base(block, ARENA_SIZE, 1);
     if (t_arena)
         pthread_setspecific(g_arenaKey, t_arena);
-    heapLog("[rcps3] heap: private %zu MiB arena for '%s'%s\n", ARENA_SIZE / MB, name,
+    heapLog("[rpcs3] heap: private %zu MiB arena for '%s'%s\n", ARENA_SIZE / MB, name,
             t_arena ? "" : " FAILED");
 }
 
@@ -801,7 +801,7 @@ void* mapSystemPoolExecutable(size_t size) {
         return nullptr;
     const int32_t ret = sceKernelMapNamedSystemFlexibleMemory(&base, size, PROT_CPU_RWX, MAP_FIXED_FLAG, "cemu code");
     if (ret != 0) {
-        heapLog("[rcps3] mmap: %zu KiB of executable system flexible memory not possible (0x%x)\n", size / 1024,
+        heapLog("[rpcs3] mmap: %zu KiB of executable system flexible memory not possible (0x%x)\n", size / 1024,
                 ret);
         sceKernelMunmap(base, size);
         return nullptr;
@@ -814,13 +814,13 @@ void* mapDirectExecutable(size_t size, off_t* physOut = nullptr) {
     off_t phys = 0;
     int32_t ret = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, PAGE, 0, &phys);
     if (ret != 0) {
-        heapLog("[rcps3] mmap: %zu KiB of direct memory not available (0x%x)\n", size / 1024, ret);
+        heapLog("[rpcs3] mmap: %zu KiB of direct memory not available (0x%x)\n", size / 1024, ret);
         return nullptr;
     }
     void* base = reserveAwayFromKernel(size);
     ret = base ? sceKernelMapDirectMemory(&base, size, PROT_CPU_RWX, MAP_FIXED_FLAG, phys, PAGE) : -1;
     if (ret != 0) {
-        heapLog("[rcps3] mmap: %zu KiB of executable direct memory not possible (0x%x)\n", size / 1024, ret);
+        heapLog("[rpcs3] mmap: %zu KiB of executable direct memory not possible (0x%x)\n", size / 1024, ret);
         if (base)
             sceKernelMunmap(base, size);
         sceKernelReleaseDirectMemory(phys, size);
@@ -837,14 +837,14 @@ ExecSource chooseExecSource() {
     version.size = sizeof(version);
     if (sceKernelGetSystemSwVersion(&version) == 0) {
         version.text[sizeof(version.text) - 1] = 0;
-        heapLog("[rcps3] firmware %s (0x%08x)\n", version.text, version.version);
+        heapLog("[rpcs3] firmware %s (0x%08x)\n", version.text, version.version);
     }
     if (ps4_jit_in_system_pool) {
         void* code = mapSystemPoolExecutable(PAGE);
         if (code) {
             const bool ok = runsCode(code);
             sceKernelMunmap(code, PAGE);
-            heapLog("[rcps3] executable memory: system flexible memory %s\n", ok ? "runs code" : "does not run code");
+            heapLog("[rpcs3] executable memory: system flexible memory %s\n", ok ? "runs code" : "does not run code");
             if (ok)
                 return kExecSystemPool;
         }
@@ -853,11 +853,11 @@ ExecSource chooseExecSource() {
     if (code != MAP_FAILED) {
         const bool ok = runsCode(code);
         munmap(code, PAGE);
-        heapLog("[rcps3] executable memory: regular flexible memory %s\n", ok ? "runs code" : "does not run code");
+        heapLog("[rpcs3] executable memory: regular flexible memory %s\n", ok ? "runs code" : "does not run code");
         if (ok)
             return kExecRegular;
     } else {
-        heapLog("[rcps3] executable memory: regular flexible memory cannot be mapped RWX\n");
+        heapLog("[rpcs3] executable memory: regular flexible memory cannot be mapped RWX\n");
     }
     off_t phys = 0;
     code = mapDirectExecutable(PAGE, &phys);
@@ -865,11 +865,11 @@ ExecSource chooseExecSource() {
         const bool ok = runsCode(code);
         sceKernelMunmap(code, PAGE);
         sceKernelReleaseDirectMemory(phys, PAGE);
-        heapLog("[rcps3] executable memory: direct memory %s\n", ok ? "runs code" : "does not run code");
+        heapLog("[rpcs3] executable memory: direct memory %s\n", ok ? "runs code" : "does not run code");
         if (ok)
             return kExecDirect;
     }
-    heapLog("[rcps3] executable memory: NONE runs code - this console's jailbreak does not let homebrew run "
+    heapLog("[rpcs3] executable memory: NONE runs code - this console's jailbreak does not let homebrew run "
             "generated code; games will crash\n");
     return kExecNone;
 }
@@ -887,12 +887,12 @@ void* __wrap_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off
         else if (source == kExecDirect)
             base = mapDirectExecutable(size);
         if (base) {
-            heapLog("[rcps3] mmap: %zu KiB prot %d from %s at %p, caller elf 0x%llx\n", size / 1024, prot,
+            heapLog("[rpcs3] mmap: %zu KiB prot %d from %s at %p, caller elf 0x%llx\n", size / 1024, prot,
                     kExecSourceNames[source], base, elf(__builtin_return_address(0)));
             return base;
         }
         void* result = __real_mmap(addr, len, prot, flags, fd, offset);
-        heapLog("[rcps3] mmap: %zu KiB prot %d from regular flexible memory = %p, caller elf 0x%llx\n", len / 1024,
+        heapLog("[rpcs3] mmap: %zu KiB prot %d from regular flexible memory = %p, caller elf 0x%llx\n", len / 1024,
                 prot, result, elf(__builtin_return_address(0)));
         return result;
     }
@@ -903,11 +903,11 @@ void* __wrap_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off
             const int32_t ret = sceKernelMapNamedSystemFlexibleMemory(&base, size, prot & 0x7, MAP_FIXED_FLAG,
                                                                       "cemu mmap");
             if (ret == 0) {
-                heapLog("[rcps3] mmap: %zu KiB prot %d from system flexible memory at %p, caller elf 0x%llx\n",
+                heapLog("[rpcs3] mmap: %zu KiB prot %d from system flexible memory at %p, caller elf 0x%llx\n",
                         size / 1024, prot, base, elf(__builtin_return_address(0)));
                 return base;
             }
-            heapLog("[rcps3] mmap: %zu KiB prot %d not possible from system flexible memory (0x%x)\n",
+            heapLog("[rpcs3] mmap: %zu KiB prot %d not possible from system flexible memory (0x%x)\n",
                     size / 1024, prot, ret);
             sceKernelMunmap(base, size);
         }
@@ -916,7 +916,7 @@ void* __wrap_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off
     if (anonymous && len >= MB) {
         size_t available = 0;
         sceKernelAvailableFlexibleMemorySize(&available);
-        heapLog("[rcps3] mmap: %zu KiB prot %d from regular flexible memory = %p, caller elf 0x%llx, "
+        heapLog("[rpcs3] mmap: %zu KiB prot %d from regular flexible memory = %p, caller elf 0x%llx, "
                 "%zu MiB flexible left\n",
                 len / 1024, prot, result, elf(__builtin_return_address(0)), available / MB);
     }

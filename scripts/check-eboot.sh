@@ -3,7 +3,7 @@
 # by name (a full path gives CE-41839-5), the runtime's wraps/overrides must be defined (T) rather
 # than imported, and there must be exactly one RW PT_LOAD.
 set -uo pipefail
-ELF="${1:-$HOME/rcps3-build/build/rpcs3/bin/rcps3}"
+ELF="${1:-$HOME/rpcs3-build/build/rpcs3/bin/rpcs3_ps4}"
 echo "== imported libraries"; llvm-readelf-21 -d "$ELF" | grep NEEDED
 if llvm-readelf-21 -d "$ELF" | grep NEEDED | grep -q '/'; then echo "ERROR: library imported by path"; fi
 echo "== runtime symbols"

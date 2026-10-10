@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build rcps3's (RPCS3's) third-party libraries for the PS4 (static) into $PS4_SYSROOT. Recipes for zlib,
+# Build rpcs3's (RPCS3's) third-party libraries for the PS4 (static) into $PS4_SYSROOT. Recipes for zlib,
 # libpng, OpenSSL and curl come from PSChrome's toolchain/build-deps.sh (verified on hardware).
 #
 #   scripts/build-deps.sh            build everything not built yet
 #   scripts/build-deps.sh curl       (re)build one library
 #
-# Run it through the space-free link ~/rcps3 (scripts/seed-build-tree.sh): toolchain flags such
+# Run it through the space-free link ~/rpcs3 (scripts/seed-build-tree.sh): toolchain flags such
 # as the linker script path break on the space in "PS4 Projects".
 #
 # Each library leaves a stamp in $PSB/build/deps/<name>.done.

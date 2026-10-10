@@ -2,9 +2,9 @@
 //
 // PS4 coredumps are encrypted and klog is shared with other tools, so the app reports its own
 // crashes: a constructor that runs before all others (priority 101) starts
-// /data/rcps3/boot-trace.log and installs a handler for fatal signals that appends the
+// /data/rpcs3/boot-trace.log and installs a handler for fatal signals that appends the
 // signal, fault address, registers and the code addresses found on the stack to
-// /data/rcps3/crash.log. Addresses are printed relative to the start of .text, i.e. as ELF
+// /data/rpcs3/crash.log. Addresses are printed relative to the start of .text, i.e. as ELF
 // virtual addresses: symbolize with `llvm-symbolizer --obj=<elf> 0x...`.
 //
 // Handlers installed later (Dolphin's fastmem handler) chain to this one for faults they don't
@@ -78,21 +78,23 @@ constexpr int kMcontextOffset = 0x40;  // measured on hardware
 constexpr const char* kRegNames[] = {"rdi", "rsi", "rdx", "rcx", "r8",  "r9",  "rax", "rbx",
                                      "rbp", "r10", "r11", "r12", "r13", "r14", "r15"};
 constexpr int kRipIndex = 20, kRspIndex = 23;
-constexpr uintptr_t kTextWindow = 0x8000000;  // 128 MiB covers the eboot's code (rcps3: 67 MiB)
+constexpr uintptr_t kTextWindow = 0x8000000;  // 128 MiB covers the eboot's code (rpcs3: 67 MiB)
 
 int g_traceFd = -1;
 
-// The app's folder was /data/CemuPS4 before the app was renamed Crema (v01.34): moved once, before
-// anything opens a file there, and the paths kept in its files changed to the new place.
+// The app's folder was /data/rcps3 before the app was renamed rpcs3 (v01.23; Crema's was /data/CemuPS4
+// before it became Crema): moved once, before anything opens a file there, and the paths kept in
+// its files changed to the new place.
 void migrateDataFolder() {
     struct stat st;
-    if (stat("/data/rcps3", &st) == 0 || stat("/data/CemuPS4", &st) != 0)
+    if (stat("/data/rpcs3", &st) == 0 || stat("/data/rcps3", &st) != 0)
         return;
-    if (rename("/data/CemuPS4", "/data/rcps3") != 0)
+    if (rename("/data/rcps3", "/data/rpcs3") != 0)
         return;
-    const char* const files[] = {"/data/rcps3/launcher.ini", "/data/rcps3/launch.txt", "/data/rcps3/played.ini",
-                                 "/data/rcps3/settings.xml"};
-    const char kOld[] = "/data/CemuPS4", kNew[] = "/data/rcps3";
+    // RPCS3 keeps full paths in games.yml (the game list) and config.yml; launch.txt names a game
+    const char* const files[] = {"/data/rpcs3/games.yml", "/data/rpcs3/config.yml", "/data/rpcs3/launch.txt",
+                                 "/data/rpcs3/vfs.yml"};
+    const char kOld[] = "/data/rcps3", kNew[] = "/data/rpcs3";
     for (const char* path : files) {
         const int in = open(path, O_RDONLY);
         if (in < 0)
@@ -126,7 +128,7 @@ void migrateDataFolder() {
 int traceFd() {
     if (g_traceFd < 0) {
         migrateDataFolder();
-        mkdir("/data/rcps3", 0777);
+        mkdir("/data/rpcs3", 0777);
         // After a game stopped, the launcher starts: the game's trace is kept as
         // boot-trace-game.log (the note for the launcher is there until it shows it).
         struct stat st;
@@ -134,16 +136,16 @@ int traceFd() {
         // by itself - the HOME button, its own exit - keeps its trace too
         static char head[2048];
         bool gameRun = false;
-        const int previous = open("/data/rcps3/boot-trace.log", O_RDONLY);
+        const int previous = open("/data/rpcs3/boot-trace.log", O_RDONLY);
         if (previous >= 0) {
             const ssize_t n = read(previous, head, sizeof(head) - 1);
             close(previous);
             head[n > 0 ? n : 0] = 0;
             gameRun = strstr(head, "] game: ") != nullptr;
         }
-        if (gameRun || stat("/data/rcps3/last-stop.txt", &st) == 0)
-            rename("/data/rcps3/boot-trace.log", "/data/rcps3/boot-trace-game.log");
-        g_traceFd = open("/data/rcps3/boot-trace.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (gameRun || stat("/data/rpcs3/last-stop.txt", &st) == 0)
+            rename("/data/rpcs3/boot-trace.log", "/data/rpcs3/boot-trace-game.log");
+        g_traceFd = open("/data/rpcs3/boot-trace.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     }
     return g_traceFd;
 }
@@ -193,7 +195,7 @@ void crashHandler(int sig, siginfo_t* info, void* context) {
     if (s_depth++ > 0)
         _exit(128 + sig);
 
-    int fd = open("/data/rcps3/crash.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    int fd = open("/data/rpcs3/crash.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
     const bool ownFile = fd >= 0;
     if (!ownFile && traceFd() >= 0) {  // (1.69: a crash left no report; opening files was failing)
         // the report then goes to the boot trace, which is already open (1.73: the PS4's open file
@@ -250,7 +252,7 @@ void crashHandler(int sig, siginfo_t* info, void* context) {
         endAfterCrash(126);
     }, nullptr);
     // Where every other thread was (stacks, and the lock each one waits on), after the crash.
-    ps4_dump_thread_stacks("/data/rcps3/crash.log", "every thread at the crash");
+    ps4_dump_thread_stacks("/data/rpcs3/crash.log", "every thread at the crash");
     // The emulator's view of the crash (Cemu: the guest CPU state, stack trace and threads, into
     // log.txt).
     if (ps4_crash_guest_info) {
@@ -283,7 +285,7 @@ void crashHandler(int sig, siginfo_t* info, void* context) {
     }
     if (traceFd() >= 0)
         writeFormat(traceFd(), "%s\n", message);
-    const int fd = open("/data/rcps3/crash.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    const int fd = open("/data/rpcs3/crash.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0 && traceFd() >= 0)
         writeFormat(traceFd(), "crash.log cannot be opened (errno %d)\n", errno);
     if (fd >= 0) {
@@ -329,7 +331,7 @@ extern "C" __attribute__((noinline)) void ps4_trace_callers(const char* what) {
     ps4_boot_trace(line);
 }
 
-// Appends a line to /data/rcps3/boot-trace.log (startup milestones), prefixed with the
+// Appends a line to /data/rpcs3/boot-trace.log (startup milestones), prefixed with the
 // seconds since the first trace line.
 extern "C" void ps4_boot_trace(const char* stage) {
     const int fd = traceFd();

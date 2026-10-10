@@ -3,7 +3,7 @@
 # mirror - LLVM is cross-built from a release tarball by scripts/build-llvm.sh - no Qt, no Windows
 # FFmpeg binaries).
 set -euo pipefail
-PSB="${PSB:-$HOME/rcps3-build}"
+PSB="${PSB:-$HOME/rpcs3-build}"
 mkdir -p "$PSB/src"
 cd "$PSB/src"
 [ -d rpcs3 ] || git clone https://github.com/RPCS3/rpcs3.git rpcs3

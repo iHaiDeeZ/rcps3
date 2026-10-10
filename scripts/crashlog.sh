@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fetch /data/rcps3/{boot-trace,crash,hang}.log and RPCS3's log (cache/RPCS3.log) from the console
-# and symbolize the crash and hang addresses against the rcps3 ELF (default: the build that ran, from
+# Fetch /data/rpcs3/{boot-trace,crash,hang}.log and RPCS3's log (cache/RPCS3.log) from the console
+# and symbolize the crash and hang addresses against the rpcs3 ELF (default: the build that ran, from
 # oelf/).
 #   crashlog.sh [elf]
 set -euo pipefail
@@ -11,12 +11,12 @@ HOST="ftp://${PS4_HOST:-192.168.0.90}:${PS4_FTP_PORT:-2121}"
 OUT="$PS4_BUILD_ROOT/logs"
 mkdir -p "$OUT"
 for f in boot-trace.log crash.log hang.log; do
-    curl -s --max-time 30 -o "$OUT/$f" "$HOST/data/rcps3/$f" || rm -f "$OUT/$f"
+    curl -s --max-time 30 -o "$OUT/$f" "$HOST/data/rpcs3/$f" || rm -f "$OUT/$f"
 done
-curl -s --max-time 60 -o "$OUT/RPCS3.log" "$HOST/data/rcps3/cache/RPCS3.log" || rm -f "$OUT/RPCS3.log"
-# symbolize against the build that ran (boot-trace.log: "rcps3 XX.YY starting")
+curl -s --max-time 60 -o "$OUT/RPCS3.log" "$HOST/data/rpcs3/cache/RPCS3.log" || rm -f "$OUT/RPCS3.log"
+# symbolize against the build that ran (boot-trace.log: "rpcs3 XX.YY starting")
 if [ -z "${1:-}" ]; then
-    ran="$(grep -oE "rcps3 [0-9]{2}\.[0-9]{2} starting" "$OUT/boot-trace.log" 2>/dev/null | head -1 | cut -d' ' -f2 || true)"
+    ran="$(grep -oE "rpcs3 [0-9]{2}\.[0-9]{2} starting" "$OUT/boot-trace.log" 2>/dev/null | head -1 | cut -d' ' -f2 || true)"
     [ -n "$ran" ] && [ -f "$PS4_BUILD_ROOT/oelf/v$ran.elf" ] && ELF="$PS4_BUILD_ROOT/oelf/v$ran.elf"
 fi
 symbolize() {
@@ -42,8 +42,8 @@ print_thread_dump() {
 }
 # TV screenshots the frontend takes during a run (PS4WindowSystem.cpp)
 rm -rf "$OUT/screenshots"; mkdir -p "$OUT/screenshots"
-for f in $(curl -s --max-time 30 --list-only "$HOST/data/rcps3/screenshots/" | grep '\.png$'); do
-    curl -s --max-time 60 -o "$OUT/screenshots/$f" "$HOST/data/rcps3/screenshots/$f"
+for f in $(curl -s --max-time 30 --list-only "$HOST/data/rpcs3/screenshots/" | grep '\.png$'); do
+    curl -s --max-time 60 -o "$OUT/screenshots/$f" "$HOST/data/rpcs3/screenshots/$f"
 done
 echo "== screenshots: $(ls "$OUT/screenshots" | tr '\n' ' ')"
 echo "== boot-trace.log"; cat "$OUT/boot-trace.log" 2>/dev/null || echo "(none)"
@@ -89,7 +89,7 @@ fi
 # the GPU driver's files (port/mesa/ac_ps4_drm.c, in data_dir/gpu): its log, a GPU
 # fault report, and with Diagnostics > GPU Fault Recorder the flight recorder (progress.log: the
 # last submission and per-draw trace id the GPU reached; ib-N.bin: the last 8 command streams)
-G="$HOST/data/rcps3/gpu"
+G="$HOST/data/rpcs3/gpu"
 rm -rf "$OUT/gpu"; mkdir -p "$OUT/gpu"
 for f in radv-ps4.log gpu-fault.txt; do
     curl -s --max-time 30 -o "$OUT/gpu/$f" "$G/$f" || rm -f "$OUT/gpu/$f"

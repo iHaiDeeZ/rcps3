@@ -107,14 +107,14 @@ index bff61148c..2cfe48c71 100644
    add_subdirectory(zstd/build/cmake EXCLUDE_FROM_ALL)
    add_library(3rdparty_zstd INTERFACE)
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index a30eef496..4be38c9bd 100644
+index a30eef496..8b64be499 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -65,6 +65,21 @@ option(BUILD_RPCS3_TESTS "Build RPCS3 unit tests." OFF)
  option(RUN_RPCS3_TESTS "Run RPCS3 unit tests. Requires BUILD_RPCS3_TESTS" OFF)
  option(USE_GAMEMODE "Choose whether to enable GameMode features or not." ON)
  
-+# PS4 homebrew (rcps3): the emulator core with a native PS4 frontend in rpcs3/ps4 (VideoOut, ScePad,
++# PS4 homebrew (rpcs3): the emulator core with a native PS4 frontend in rpcs3/ps4 (VideoOut, ScePad,
 +# AudioOut), Vulkan on Mesa's RADV linked in (GNM winsys), LLVM and the libraries from the port's
 +# sysroot. No Qt, no desktop libraries; like the Android build, but for the PS4's FreeBSD kernel.
 +if(PS4)
@@ -133,7 +133,7 @@ index a30eef496..4be38c9bd 100644
  
  include(CheckCXXCompilerFlag)
 diff --git a/Utilities/File.cpp b/Utilities/File.cpp
-index e8c7ab6e9..0c4834114 100644
+index e8c7ab6e9..b49fbf9b1 100644
 --- a/Utilities/File.cpp
 +++ b/Utilities/File.cpp
 @@ -168,6 +168,10 @@ static fs::error to_error(DWORD e)
@@ -230,10 +230,10 @@ index e8c7ab6e9..0c4834114 100644
  #ifdef ANDROID
  	return g_android_config_dir;
 +#elif defined(__ORBIS__)
-+	// PS4 (rcps3): everything writable lives in the app's folder on the console's storage
++	// PS4 (rpcs3): everything writable lives in the app's folder on the console's storage
 +	static const std::string s_dir = []
 +	{
-+		std::string dir = "/data/rcps3/";
++		std::string dir = "/data/rpcs3/";
 +		create_path(dir);
 +		return dir;
 +	}();
@@ -248,7 +248,7 @@ index e8c7ab6e9..0c4834114 100644
 +#elif defined(__ORBIS__)
 +	static const std::string s_dir = []
 +	{
-+		std::string dir = "/data/rcps3/cache/";
++		std::string dir = "/data/rpcs3/cache/";
 +		create_path(dir);
 +		return dir;
 +	}();
@@ -257,7 +257,7 @@ index e8c7ab6e9..0c4834114 100644
  	static const std::string s_dir = []
  	{
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..80fdd1747 100644
+index 322333c11..389887e4e 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,18 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -305,7 +305,7 @@ index 322333c11..80fdd1747 100644
  
 -static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
 +#ifdef __ORBIS__
-+// PS4 (rcps3): port/ps4_crashlog.cpp's handlers, installed before RPCS3's (constructor priority 101).
++// PS4 (rpcs3): port/ps4_crashlog.cpp's handlers, installed before RPCS3's (constructor priority 101).
 +// A fault RPCS3 can't handle goes on to them: crash.log gets the registers and every thread's stack.
 +static struct ::sigaction s_ps4_previous_segv{}, s_ps4_previous_bus{};
 +#endif
@@ -370,7 +370,7 @@ index 322333c11..80fdd1747 100644
  		}
  
 +#ifdef __ORBIS__
-+		// PS4 (rcps3): v01.08 ended here with nothing else in any log. Which exception, which thread,
++		// PS4 (rpcs3): v01.08 ended here with nothing else in any log. Which exception, which thread,
 +		// and every thread's stack into crash.log (the throwing frames are still on this thread's stack:
 +		// std::terminate runs before the unwinder leaves them)
 +		{
@@ -382,7 +382,7 @@ index 322333c11..80fdd1747 100644
 +			ps4_boot_trace(reason.c_str());
 +			sys_log.fatal("%s", reason);
 +			ps4_trace_callers("terminate");
-+			ps4_dump_thread_stacks("/data/rcps3/crash.log", reason.c_str());
++			ps4_dump_thread_stacks("/data/rpcs3/crash.log", reason.c_str());
 +			report_fatal_error("RPCS3 has abnormally terminated: " + what);
 +		}
 +#endif
@@ -422,7 +422,7 @@ index 322333c11..80fdd1747 100644
  void thread_base::set_name(std::string name)
  {
 +#ifdef __ORBIS__
-+	// PS4 (rcps3): the name in hang.log / crash.log stack dumps and the per-thread CPU load of the
++	// PS4 (rpcs3): the name in hang.log / crash.log stack dumps and the per-thread CPU load of the
 +	// performance lines in boot-trace.log; busy threads also get a private heap arena
 +	ps4_watch_thread(name.c_str());
 +#endif
@@ -529,7 +529,7 @@ index 322333c11..80fdd1747 100644
  	pthread_attr_t attr;
  	pthread_attr_get_np(pthread_self(), &attr);
 diff --git a/Utilities/Thread.h b/Utilities/Thread.h
-index cc6c82658..cfbebdf4c 100644
+index cc6c82658..832a8fb34 100644
 --- a/Utilities/Thread.h
 +++ b/Utilities/Thread.h
 @@ -135,6 +135,11 @@ private:
@@ -537,7 +537,7 @@ index cc6c82658..cfbebdf4c 100644
  	atomic_t<u64> m_thread{0};
  
 +#ifdef __ORBIS__
-+	// PS4 (rcps3): the thread's stack, in direct memory (returned after the join in the destructor)
++	// PS4 (rpcs3): the thread's stack, in direct memory (returned after the join in the destructor)
 +	u8* m_ps4_stack = nullptr;
 +#endif
 +
@@ -657,7 +657,7 @@ index 2e200e25c..9ca7d13c9 100644
  		add_link_options(-Wl,--exclude-libs,ALL)
  	elseif(WIN32)
 diff --git a/rpcs3/CMakeLists.txt b/rpcs3/CMakeLists.txt
-index f53c6844b..be0d39278 100644
+index f53c6844b..061e30cf0 100644
 --- a/rpcs3/CMakeLists.txt
 +++ b/rpcs3/CMakeLists.txt
 @@ -23,7 +23,7 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
@@ -682,7 +682,7 @@ index f53c6844b..be0d39278 100644
  
 -if (NOT ANDROID)
 +if (PS4)
-+    # rcps3: the PS4 frontend and eboot.bin
++    # rpcs3: the PS4 frontend and eboot.bin
 +    add_subdirectory(ps4)
 +elseif (NOT ANDROID)
      # Build rpcs3_lib
@@ -764,7 +764,7 @@ index 5f9eb7954..f6e3a4048 100644
  // Error Codes
  enum CellMicInError : u32
 diff --git a/rpcs3/Emu/Cell/Modules/cellVdec.cpp b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
-index d6471ab00..6eaa6b3dc 100644
+index d6471ab00..d185d0b7d 100644
 --- a/rpcs3/Emu/Cell/Modules/cellVdec.cpp
 +++ b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
 @@ -313,6 +313,15 @@ struct vdec_context final
@@ -772,7 +772,7 @@ index d6471ab00..6eaa6b3dc 100644
  		ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
  
 +#ifdef __ORBIS__
-+		// PS4 (rcps3): FFmpeg's default is one decoding thread - enough on a desktop core, not on a 1.6 GHz
++		// PS4 (rpcs3): FFmpeg's default is one decoding thread - enough on a desktop core, not on a 1.6 GHz
 +		// Jaguar: God of War's cutscenes fell to 40 fps and their sound stuttered (v01.20). Frame threads
 +		// (a little more latency, which the picture queue absorbs) and the speed-over-spec shortcuts
 +		ctx->thread_count = 3;
@@ -872,7 +872,7 @@ index 10ac8aa83..dd24f1e06 100644
  #error "Implement"
  #endif
 diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h
-index 58015352f..bb52ff6e0 100644
+index 58015352f..034271f3a 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h
 +++ b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.h
 @@ -1,5 +1,9 @@
@@ -890,7 +890,7 @@ index 58015352f..bb52ff6e0 100644
  	int kq{};
  	struct kevent handle[2]{};
 +#elif defined(__ORBIS__)
-+	// PS4 (rcps3): a one-shot deadline and a cancel flag, waited on with a condition variable
++	// PS4 (rpcs3): a one-shot deadline and a cancel flag, waited on with a condition variable
 +	std::mutex ps4_mutex;
 +	std::condition_variable ps4_cv;
 +	u64 ps4_deadline_us = 0; // steady clock, 0: not armed
@@ -899,7 +899,7 @@ index 58015352f..bb52ff6e0 100644
  #error "Implement"
  #endif
 diff --git a/rpcs3/Emu/Io/pad_config.cpp b/rpcs3/Emu/Io/pad_config.cpp
-index 7d042bddb..dd8e218e1 100644
+index 7d042bddb..e8144550d 100644
 --- a/rpcs3/Emu/Io/pad_config.cpp
 +++ b/rpcs3/Emu/Io/pad_config.cpp
 @@ -169,6 +169,21 @@ bool cfg_input::load(const std::string& title_id, const std::string& config_file
@@ -907,7 +907,7 @@ index 7d042bddb..dd8e218e1 100644
  	}
  
 +#ifdef __ORBIS__
-+	// PS4 (rcps3): no keyboard; player N is the PS4 user in controller slot N ("DualShock 4 N", see
++	// PS4 (rpcs3): no keyboard; player N is the PS4 user in controller slot N ("DualShock 4 N", see
 +	// rpcs3/ps4/ps4_pad_handler.cpp). The desktop's keyboard on player 1 left the DualShock 4 on player 2,
 +	// and games reading port 1 got no input (v01.10)
 +	input_log.notice("Input configuration empty. Players 1-4: DualShock 4 1-4");
@@ -925,7 +925,7 @@ index 7d042bddb..dd8e218e1 100644
  	input_log.notice("Input configuration empty. Adding default keyboard pad handler");
  	player[0]->handler.from_string(fmt::format("%s", pad_handler::keyboard));
 diff --git a/rpcs3/Emu/Io/pad_config.h b/rpcs3/Emu/Io/pad_config.h
-index 86779c085..8b7f467a4 100644
+index 86779c085..0f02a696a 100644
 --- a/rpcs3/Emu/Io/pad_config.h
 +++ b/rpcs3/Emu/Io/pad_config.h
 @@ -174,10 +174,18 @@ struct cfg_player final : cfg::node
@@ -933,7 +933,7 @@ index 86779c085..8b7f467a4 100644
  struct cfg_input final : cfg::node
  {
 +#ifdef __ORBIS__
-+	// PS4 (rcps3): the signed-in users' DualShock 4s (rpcs3/ps4/ps4_pad_handler.cpp)
++	// PS4 (rpcs3): the signed-in users' DualShock 4s (rpcs3/ps4/ps4_pad_handler.cpp)
 +	cfg_player player1{ this, "Player 1 Input", pad_handler::ds4 };
 +	cfg_player player2{ this, "Player 2 Input", pad_handler::ds4 };
 +	cfg_player player3{ this, "Player 3 Input", pad_handler::ds4 };
@@ -1076,7 +1076,7 @@ index 40f6a1a24..19e989da9 100644
  	}
  }
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
-index 5b6a06e60..75bd9f2f8 100644
+index 5b6a06e60..2587cd043 100644
 --- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
 +++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
 @@ -1,6 +1,9 @@
@@ -1098,7 +1098,7 @@ index 5b6a06e60..75bd9f2f8 100644
 +			add_page(home_menu::fa_icon::home, game_grid);
 +
 +#ifdef __ORBIS__
-+			// PS4 (rcps3): no Qt menus to install packages from - a page lists packages/*.pkg
++			// PS4 (rpcs3): no Qt menus to install packages from - a page lists packages/*.pkg
 +			add_page(home_menu::fa_icon::floppy, std::make_shared<big_picture_packages>(x, y, width, height, this,
 +				[grid = std::weak_ptr<big_picture_game_grid>(game_grid)]()
 +				{
@@ -1306,7 +1306,7 @@ index 000000000..a83e2adea
 +}
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.h b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.h
 new file mode 100644
-index 000000000..902ecab0c
+index 000000000..bd5057c8e
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_packages.h
 @@ -0,0 +1,54 @@
@@ -1327,7 +1327,7 @@ index 000000000..902ecab0c
 +{
 +	namespace overlays
 +	{
-+		// PS4 (rcps3): the .pkg files waiting in <config dir>/packages/, installed one at a time when the
++		// PS4 (rpcs3): the .pkg files waiting in <config dir>/packages/, installed one at a time when the
 +		// user presses Cross on one (the desktop installs packages from its Qt menus). An installed package
 +		// moves to packages/installed/ and the game list is reloaded.
 +		struct big_picture_packages : public home_menu_page
@@ -1365,7 +1365,7 @@ index 000000000..902ecab0c
 +	}
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index c1db90ad0..9432215a8 100644
+index c1db90ad0..2bb2c693f 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
 @@ -155,7 +155,13 @@ void VKGSRender::present(vk::frame_context_t *ctx)
@@ -1373,7 +1373,7 @@ index c1db90ad0..9432215a8 100644
  	if (!swapchain_unavailable)
  	{
 +#ifdef __ORBIS__
-+		// PS4 (rcps3/ps4_vulkan.cpp): one in-order queue and the flip is queued behind the frame's
++		// PS4 (rpcs3/ps4_vulkan.cpp): one in-order queue and the flip is queued behind the frame's
 +		// commands; no semaphores (a submit that only signals one fails there - Crema)
 +		switch (VkResult error = m_swapchain->present(VK_NULL_HANDLE, ctx->present_image))
 +#else
@@ -1437,7 +1437,7 @@ index f5128fc48..410850cbc 100644
  #else // Both linux and BSD families
 diff --git a/rpcs3/Emu/RSX/VK/vkutils/swapchain_ps4.hpp b/rpcs3/Emu/RSX/VK/vkutils/swapchain_ps4.hpp
 new file mode 100644
-index 000000000..5f6cd928a
+index 000000000..802f9da0d
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/vkutils/swapchain_ps4.hpp
 @@ -0,0 +1,26 @@
@@ -1448,7 +1448,7 @@ index 000000000..5f6cd928a
 +namespace vk
 +{
 +#if defined(__ORBIS__)
-+	// PS4 (rcps3): the WSI swapchain on a headless surface; rpcs3/ps4/ps4_vulkan.cpp implements
++	// PS4 (rpcs3): the WSI swapchain on a headless surface; rpcs3/ps4/ps4_vulkan.cpp implements
 +	// VK_EXT_headless_surface and VK_KHR_swapchain on VideoOut over the linked-in RADV.
 +	using swapchain_PS4 = native_swapchain_base;
 +	using swapchain_NATIVE = swapchain_PS4;
@@ -1503,7 +1503,7 @@ index 62306f072..916939f3a 100644
  #else
  						title_string += "OpenGL GPU";
 diff --git a/rpcs3/Input/pad_thread.cpp b/rpcs3/Input/pad_thread.cpp
-index 6d9e4e939..6857f003e 100644
+index 6d9e4e939..bb8c3f577 100644
 --- a/rpcs3/Input/pad_thread.cpp
 +++ b/rpcs3/Input/pad_thread.cpp
 @@ -1,11 +1,16 @@
@@ -1511,7 +1511,7 @@ index 6d9e4e939..6857f003e 100644
  #include "pad_thread.h"
  #include "product_info.h"
 +#ifdef __ORBIS__
-+// PS4 (rcps3): the DualShock 4s through ScePad; no HID devices
++// PS4 (rpcs3): the DualShock 4s through ScePad; no HID devices
 +#include "ps4/ps4_pad_handler.h"
 +#else
  #include "ds3_pad_handler.h"
@@ -1582,11 +1582,11 @@ index 6d9e4e939..6857f003e 100644
  		return std::make_shared<xinput_pad_handler>();
 diff --git a/rpcs3/ps4/CMakeLists.txt b/rpcs3/ps4/CMakeLists.txt
 new file mode 100644
-index 000000000..951f31402
+index 000000000..6675f673a
 --- /dev/null
 +++ b/rpcs3/ps4/CMakeLists.txt
 @@ -0,0 +1,54 @@
-+# rcps3: RPCS3 on PS4 homebrew. Built with the rcps3 toolchain (toolchain/ps4-rcps3.cmake,
++# rpcs3: RPCS3 on PS4 homebrew. Built with the rpcs3 toolchain (toolchain/ps4-rpcs3.cmake,
 +# ps4-love-style.cmake: PS4_RUNTIME_SOURCES, ps4_link_mesa, ps4_add_eboot).
 +
 +# The Vulkan loader's entry points over the linked-in RADV, from Mesa's headers
@@ -1598,7 +1598,7 @@ index 000000000..951f31402
 +    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gen_vk_entrypoints.py ${PS4_MESA_SOURCE}/include/vulkan/vulkan_core.h
 +    VERBATIM)
 +
-+add_executable(rcps3
++add_executable(rpcs3_ps4
 +    ps4_main.cpp
 +    ps4_audio_backend.cpp
 +    ps4_dlsym.cpp
@@ -1623,31 +1623,31 @@ index 000000000..951f31402
 +set_source_files_properties(${PS4_RUNTIME_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-Wno-error;-fexceptions")
 +set_source_files_properties(ps4_terminate.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
 +
-+target_include_directories(rcps3 PRIVATE
++target_include_directories(rpcs3_ps4 PRIVATE
 +    ${CMAKE_CURRENT_SOURCE_DIR}
 +    ${CMAKE_CURRENT_BINARY_DIR}
 +    # QObject/QString stand-ins for rpcs3qt/localized_emu.h (the overlays' English texts)
 +    ${CMAKE_CURRENT_SOURCE_DIR}/qt_shim)
 +
-+target_link_libraries(rcps3 PRIVATE
++target_link_libraries(rpcs3_ps4 PRIVATE
 +    rpcs3_emu
 +    3rdparty::fusion
 +    3rdparty::libpng
 +    3rdparty::zlib)
 +
 +# RADV on GNM, the system libraries, and eboot.bin
-+ps4_link_mesa(rcps3)
-+target_link_libraries(rcps3 PRIVATE
++ps4_link_mesa(rpcs3_ps4)
++target_link_libraries(rpcs3_ps4 PRIVATE
 +    SceSysmodule SceSystemService SceUserService SceVideoOut SceAudioOut ScePad SceNet)
-+ps4_add_eboot(rcps3)
++ps4_add_eboot(rpcs3_ps4)
 diff --git a/rpcs3/ps4/gen_vk_entrypoints.py b/rpcs3/ps4/gen_vk_entrypoints.py
 new file mode 100644
-index 000000000..ab0a09bf0
+index 000000000..876c5e918
 --- /dev/null
 +++ b/rpcs3/ps4/gen_vk_entrypoints.py
 @@ -0,0 +1,48 @@
 +#!/usr/bin/env python3
-+"""rcps3: the Vulkan loader's exported entry points for a PS4 build with RADV linked in.
++"""rpcs3: the Vulkan loader's exported entry points for a PS4 build with RADV linked in.
 +
 +RPCS3 calls Vulkan functions directly (vkCreateImage, vkCmdDraw, ...), as an application linked
 +against the Vulkan loader does. On the PS4 there is no loader: Mesa's RADV is linked statically and
@@ -1886,7 +1886,7 @@ index 000000000..f909d2e34
 +}
 diff --git a/rpcs3/ps4/ps4_audio_backend.h b/rpcs3/ps4/ps4_audio_backend.h
 new file mode 100644
-index 000000000..ee9377fe2
+index 000000000..c884e56e3
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_audio_backend.h
 @@ -0,0 +1,39 @@
@@ -1898,7 +1898,7 @@ index 000000000..ee9377fe2
 +#include <thread>
 +#include <vector>
 +
-+// rcps3: sound through sceAudioOut. The PS4's audio out plays 48 kHz stereo; an output thread asks
++// rpcs3: sound through sceAudioOut. The PS4's audio out plays 48 kHz stereo; an output thread asks
 +// RPCS3 for one 256-frame grain at a time (the write callback, as cubeb's data callback does) and
 +// hands it over (sceAudioOutOutput blocks until the previous grain plays, which paces the thread).
 +class ps4_audio_backend final : public AudioBackend
@@ -1931,11 +1931,11 @@ index 000000000..ee9377fe2
 +};
 diff --git a/rpcs3/ps4/ps4_dlsym.cpp b/rpcs3/ps4/ps4_dlsym.cpp
 new file mode 100644
-index 000000000..7f2c2f38f
+index 000000000..eb3a2e72e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_dlsym.cpp
 @@ -0,0 +1,179 @@
-+// rcps3: dlopen(nullptr)/dlsym for LLVM's JIT on the PS4.
++// rpcs3: dlopen(nullptr)/dlsym for LLVM's JIT on the PS4.
 +//
 +// LLVM's EngineBuilder opens the running program (sys::DynamicLibrary::LoadLibraryPermanently(nullptr))
 +// so the code it generates can call C library and compiler-runtime functions (memcpy, fmod, 128-bit
@@ -2075,7 +2075,7 @@ index 000000000..7f2c2f38f
 +			return &s_program_handle;
 +		}
 +
-+		t_error = "rcps3: no dynamic libraries on the PS4";
++		t_error = "rpcs3: no dynamic libraries on the PS4";
 +		return nullptr;
 +	}
 +
@@ -2098,7 +2098,7 @@ index 000000000..7f2c2f38f
 +			}
 +		}
 +
-+		t_error = "rcps3: symbol not found";
++		t_error = "rpcs3: symbol not found";
 +		return nullptr;
 +	}
 +
@@ -2116,12 +2116,12 @@ index 000000000..7f2c2f38f
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..5a72ff21f
+index 000000000..18cedecea
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
 @@ -0,0 +1,168 @@
-+// rcps3: installing the PS3 firmware and packages from files put on the console (there is no file
-+// picker): /data/rcps3/PS3UPDAT.PUP and /data/rcps3/packages/*.pkg, at start.
++// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
++// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
 +// the dialogs.
 +#include "stdafx.h"
@@ -2290,7 +2290,7 @@ index 000000000..5a72ff21f
 +}
 diff --git a/rpcs3/ps4/ps4_gs_frame.cpp b/rpcs3/ps4/ps4_gs_frame.cpp
 new file mode 100644
-index 000000000..ecc1281e7
+index 000000000..45b1f8a0a
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_gs_frame.cpp
 @@ -0,0 +1,93 @@
@@ -2343,7 +2343,7 @@ index 000000000..ecc1281e7
 +
 +void ps4_gs_frame::take_screenshot(std::vector<u8>&& sshot_data, u32 sshot_width, u32 sshot_height, bool is_bgra)
 +{
-+	// RGBA rows as a PNG in /data/rcps3/screenshots
++	// RGBA rows as a PNG in /data/rpcs3/screenshots
 +	const std::string dir = rpcs3::utils::get_screenshots_dir();
 +	fs::create_path(dir);
 +	const std::time_t now = std::time(nullptr);
@@ -2389,7 +2389,7 @@ index 000000000..ecc1281e7
 +}
 diff --git a/rpcs3/ps4/ps4_gs_frame.h b/rpcs3/ps4/ps4_gs_frame.h
 new file mode 100644
-index 000000000..0f10f807c
+index 000000000..cba36ce1a
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_gs_frame.h
 @@ -0,0 +1,38 @@
@@ -2398,7 +2398,7 @@ index 000000000..0f10f807c
 +#include "Emu/RSX/GSFrameBase.h"
 +#include "util/atomic.hpp"
 +
-+// rcps3: the "window" the RSX renders into on the PS4 - the whole TV through VideoOut. The Vulkan
++// rpcs3: the "window" the RSX renders into on the PS4 - the whole TV through VideoOut. The Vulkan
 +// swapchain (rpcs3/ps4/ps4_vulkan.cpp) opens VideoOut itself, so this only reports the size and
 +// counts frames.
 +class ps4_gs_frame final : public GSFrameBase
@@ -2433,17 +2433,17 @@ index 000000000..0f10f807c
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..9a08913ca
+index 000000000..e85d2ce84
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
 @@ -0,0 +1,787 @@
-+// rcps3: RPCS3's PS4 frontend.
++// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
 +// main_application.cpp do on the desktop, with the PS4's video, audio and controllers), and the
 +// "main thread" is a queue this file runs. The user interface is RPCS3's own native one, drawn by
 +// the RSX renderer: Big Picture mode lists the games, the home menu (PS button = L3 + R3) stops
-+// them. /data/rcps3/launch.txt (first line: a game's path) boots that game directly instead.
++// them. /data/rpcs3/launch.txt (first line: a game's path) boots that game directly instead.
 +#include "stdafx.h"
 +#include "ps4_platform.h"
 +#include "ps4_gs_frame.h"
@@ -2916,7 +2916,7 @@ index 000000000..9a08913ca
 +		g_cfg.audio.desired_buffer_duration.set(100);
 +		g_cfg.audio.enable_time_stretching.set(true);
 +		Emulator::SaveSettings(g_cfg.to_string(), "");
-+		fs::write_file(marker, fs::rewrite, std::string("rcps3 defaults v3 written\n"));
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v3 written\n"));
 +		ps4_trace("defaults v3: audio buffer 100 ms, time stretching on");
 +	}
 +
@@ -2933,7 +2933,7 @@ index 000000000..9a08913ca
 +		// variant"): game shaders are compiled as they appear instead
 +		g_cfg.video.shadermode.set(shader_mode::async_recompiler);
 +		Emulator::SaveSettings(g_cfg.to_string(), "");
-+		fs::write_file(marker, fs::rewrite, std::string("rcps3 defaults v2 written\n"));
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v2 written\n"));
 +		ps4_trace("defaults v2: Shader Mode = Async Shader Recompiler");
 +	}
 +
@@ -2951,7 +2951,7 @@ index 000000000..9a08913ca
 +		g_cfg.misc.show_shader_compilation_hint.set(true);
 +		g_cfg.misc.show_ppu_compilation_hint.set(true);
 +		Emulator::SaveSettings(g_cfg.to_string(), "");
-+		fs::write_file(marker, fs::rewrite, std::string("rcps3 defaults written\n"));
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults written\n"));
 +		ps4_trace("first start: Vulkan renderer, settings saved to %sconfig.yml", fs::get_config_dir(true).c_str());
 +	}
 +
@@ -2960,7 +2960,7 @@ index 000000000..9a08913ca
 +	std::string find_vulkan_adapter()
 +	{
 +		VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-+		app.pApplicationName = "rcps3";
++		app.pApplicationName = "rpcs3";
 +		app.apiVersion = VK_API_VERSION_1_1;
 +		VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 +		info.pApplicationInfo = &app;
@@ -3124,7 +3124,7 @@ index 000000000..9a08913ca
 +	ps4_trace("main");
 +	load_system_modules();
 +	sceUserServiceInitialize(nullptr);
-+	ps4_trace("rcps3 %s starting (RPCS3 %s)", ps4::app_version().c_str(), rpcs3::get_verbose_version().c_str());
++	ps4_trace("rpcs3 %s starting (RPCS3 %s)", ps4::app_version().c_str(), rpcs3::get_verbose_version().c_str());
 +
 +	fs::create_path(ps4::c_data_root + "/games");
 +
@@ -3145,7 +3145,7 @@ index 000000000..9a08913ca
 +
 +	{
 +		logs::stored_message ver{sys_log.always()};
-+		ver.text = fmt::format("RPCS3 v%s (rcps3 %s, PS4)", rpcs3::get_verbose_version(), ps4::app_version());
++		ver.text = fmt::format("RPCS3 v%s (rpcs3 %s, PS4)", rpcs3::get_verbose_version(), ps4::app_version());
 +
 +		logs::stored_message sys{sys_log.always()};
 +		sys.text = utils::get_system_info();
@@ -3675,7 +3675,7 @@ index 000000000..5bcf15196
 +}
 diff --git a/rpcs3/ps4/ps4_pad_handler.h b/rpcs3/ps4/ps4_pad_handler.h
 new file mode 100644
-index 000000000..184d718a3
+index 000000000..1a5546fd1
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_pad_handler.h
 @@ -0,0 +1,85 @@
@@ -3688,7 +3688,7 @@ index 000000000..184d718a3
 +#include <array>
 +#include <mutex>
 +
-+// rcps3: the PS4's DualShock 4 controllers through ScePad, as RPCS3's "DualShock 4" handler (the
++// rpcs3: the PS4's DualShock 4 controllers through ScePad, as RPCS3's "DualShock 4" handler (the
 +// HID one can't open devices on the PS4). Device "DualShock 4 N" is the Nth signed-in user's pad
 +// (the user who started the app first); the plain "DualShock 4" of a default config takes the
 +// next one in player order.
@@ -3766,22 +3766,22 @@ index 000000000..184d718a3
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..6e1712a8d
+index 000000000..c65e76584
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
 @@ -0,0 +1,48 @@
 +#pragma once
 +
-+// rcps3: RPCS3's PS4 frontend - shared definitions.
++// rpcs3: RPCS3's PS4 frontend - shared definitions.
 +//
 +//   /app0                       packaged files (eboot.bin, version.txt)
-+//   /data/rcps3                 RPCS3's config folder: config.yml, vfs.yml, input_configs, logs
++//   /data/rpcs3                 RPCS3's config folder: config.yml, vfs.yml, input_configs, logs
 +//                               (boot-trace.log, crash.log, hang.log, RPCS3.log in cache/)
-+//   /data/rcps3/dev_hdd0        the PS3's hard disk (installed PSN games, saves)
-+//   /data/rcps3/dev_flash       the PS3's firmware (installed from PS3UPDAT.PUP)
-+//   /data/rcps3/games           disc games (folders with PS3_GAME, or .iso)
-+//   /data/rcps3/PS3UPDAT.PUP    the firmware to install at the next start
-+//   /data/rcps3/packages        .pkg files (PSN games, updates, DLC) to install at the next start
++//   /data/rpcs3/dev_hdd0        the PS3's hard disk (installed PSN games, saves)
++//   /data/rpcs3/dev_flash       the PS3's firmware (installed from PS3UPDAT.PUP)
++//   /data/rpcs3/games           disc games (folders with PS3_GAME, or .iso)
++//   /data/rpcs3/PS3UPDAT.PUP    the firmware to install at the next start
++//   /data/rpcs3/packages        .pkg files (PSN games, updates, DLC) to install at the next start
 +
 +#include "util/types.hpp"
 +
@@ -3793,22 +3793,22 @@ index 000000000..6e1712a8d
 +	constexpr u32 c_width = 1920;
 +	constexpr u32 c_height = 1080;
 +
-+	inline const std::string c_data_root = "/data/rcps3";
++	inline const std::string c_data_root = "/data/rpcs3";
 +
-+	// The app's version (/app0/version.txt, written by scripts/package-rcps3.sh)
++	// The app's version (/app0/version.txt, written by scripts/package-rpcs3.sh)
 +	std::string app_version();
 +
-+	// rpcs3/ps4/ps4_firmware.cpp: installs /data/rcps3/PS3UPDAT.PUP if present (once)
++	// rpcs3/ps4/ps4_firmware.cpp: installs /data/rpcs3/PS3UPDAT.PUP if present (once)
 +	void install_pending_firmware();
 +
-+	// rpcs3/ps4/ps4_firmware.cpp: installs the .pkg files in /data/rcps3/packages
++	// rpcs3/ps4/ps4_firmware.cpp: installs the .pkg files in /data/rpcs3/packages
 +	void install_pending_packages();
 +
 +	// rpcs3/ps4/ps4_gs_frame.cpp: frames presented (for the performance monitor)
 +	u64 frames_presented();
 +}
 +
-+// One line in /data/rcps3/boot-trace.log (port/ps4_crashlog.cpp), printf style.
++// One line in /data/rpcs3/boot-trace.log (port/ps4_crashlog.cpp), printf style.
 +void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 +
 +// port/ps4_crashlog.cpp, port/ps4_sampler.cpp
@@ -3820,11 +3820,11 @@ index 000000000..6e1712a8d
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
-index 000000000..843330280
+index 000000000..65cc4a4eb
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_stubs.cpp
 @@ -0,0 +1,193 @@
-+// rcps3: definitions the core expects from parts of the desktop frontend that don't exist on the
++// rpcs3: definitions the core expects from parts of the desktop frontend that don't exist on the
 +// PS4 (Qt-based input helpers, the pad settings dialog), the emulator's side of the crash reports
 +// (port/ps4_crashlog.cpp), and definitions for weak references: create-fself refuses an executable
 +// with undefined weak symbols ("missing module for symbol").
@@ -4019,11 +4019,11 @@ index 000000000..843330280
 +}
 diff --git a/rpcs3/ps4/ps4_terminate.cpp b/rpcs3/ps4/ps4_terminate.cpp
 new file mode 100755
-index 000000000..be3f68925
+index 000000000..1b6143a8e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_terminate.cpp
 @@ -0,0 +1,32 @@
-+// rcps3: what std::terminate was called for. RPCS3 is built with -fno-exceptions, so an exception the
++// rpcs3: what std::terminate was called for. RPCS3 is built with -fno-exceptions, so an exception the
 +// C++ library throws (std::bad_alloc from operator new, std::length_error, std::system_error from
 +// std::thread or std::mutex...) ends in std::terminate as soon as it meets RPCS3's code; the handler in
 +// Utilities/Thread.cpp asks here (built with -fexceptions) for its type and message.
@@ -4057,11 +4057,11 @@ index 000000000..be3f68925
 +}
 diff --git a/rpcs3/ps4/ps4_tls_init.c b/rpcs3/ps4/ps4_tls_init.c
 new file mode 100644
-index 000000000..1f442d0b9
+index 000000000..06e1f2888
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_tls_init.c
 @@ -0,0 +1,22 @@
-+// rcps3: empty TLS init functions for thread_local variables that headers declare extern.
++// rpcs3: empty TLS init functions for thread_local variables that headers declare extern.
 +//
 +// Every use of such a variable calls its TLS init function if one is linked in (a weak reference
 +// named _ZTH<variable>). These variables are all constant-initialized, so their definitions emit
@@ -4085,11 +4085,11 @@ index 000000000..1f442d0b9
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..9497eb090
+index 000000000..21722d3ca
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
 @@ -0,0 +1,700 @@
-+// rcps3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
++// rpcs3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
 +// RADV (DolphinPS4's GNM port) is linked into the executable, exports only its ICD interface and
@@ -4188,7 +4188,7 @@ index 000000000..9497eb090
 +			return false;
 +		}
 +
-+		sceKernelCreateEqueue(&s_flip_queue, "rcps3 flip");
++		sceKernelCreateEqueue(&s_flip_queue, "rpcs3 flip");
 +		sceVideoOutAddFlipEvent(s_flip_queue, s_video, nullptr);
 +		return true;
 +	}
@@ -4791,12 +4791,12 @@ index 000000000..9497eb090
 +#include "ps4_vk_entrypoints.inc"
 diff --git a/rpcs3/ps4/ps4_watchdog.cpp b/rpcs3/ps4/ps4_watchdog.cpp
 new file mode 100644
-index 000000000..e959ed9fa
+index 000000000..d5b70d131
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_watchdog.cpp
 @@ -0,0 +1,62 @@
-+// rcps3: the startup watchdog. Until a game (or Big Picture mode) is running, the stacks of every
-+// thread - the main thread from static initialization on - go to /data/rcps3/hang.log 20 s, 60 s,
++// rpcs3: the startup watchdog. Until a game (or Big Picture mode) is running, the stacks of every
++// thread - the main thread from static initialization on - go to /data/rpcs3/hang.log 20 s, 60 s,
 +// 2 and 4 minutes after start (scripts/crashlog.sh symbolizes them). A start that stops on a
 +// black screen then shows where it stopped.
 +#include <atomic>
@@ -4833,7 +4833,7 @@ index 000000000..e959ed9fa
 +
 +			char reason[96];
 +			std::snprintf(reason, sizeof(reason), "%d s after start, %s", at, stage == 0 ? "still in static initialization" : "nothing running yet");
-+			ps4_dump_thread_stacks("/data/rcps3/hang.log", reason);
++			ps4_dump_thread_stacks("/data/rpcs3/hang.log", reason);
 +
 +			char line[128];
 +			std::snprintf(line, sizeof(line), "watchdog: %s - thread stacks written to hang.log", reason);
@@ -4847,7 +4847,7 @@ index 000000000..e959ed9fa
 +	// initializers run
 +	__attribute__((constructor(102))) void start_watchdog()
 +	{
-+		std::remove("/data/rcps3/hang.log");
++		std::remove("/data/rpcs3/hang.log");
 +		ps4_watch_thread("main");
 +
 +		pthread_t thread;
@@ -4859,13 +4859,13 @@ index 000000000..e959ed9fa
 +}
 diff --git a/rpcs3/ps4/qt_shim/QObject b/rpcs3/ps4/qt_shim/QObject
 new file mode 100644
-index 000000000..71b219a11
+index 000000000..e2b768141
 --- /dev/null
 +++ b/rpcs3/ps4/qt_shim/QObject
 @@ -0,0 +1,96 @@
 +#pragma once
 +
-+// rcps3: just enough of QObject/QString for rpcs3qt/localized_emu.h, the English texts of RPCS3's
++// rpcs3: just enough of QObject/QString for rpcs3qt/localized_emu.h, the English texts of RPCS3's
 +// native overlays (Big Picture mode, home menu, dialogs), without Qt on the PS4.
 +
 +#include <string>
@@ -4960,7 +4960,7 @@ index 000000000..71b219a11
 +	}
 +};
 diff --git a/rpcs3/util/atomic.cpp b/rpcs3/util/atomic.cpp
-index e1503ac01..6781c6aab 100644
+index e1503ac01..910b885ad 100644
 --- a/rpcs3/util/atomic.cpp
 +++ b/rpcs3/util/atomic.cpp
 @@ -6,7 +6,10 @@
@@ -4969,7 +4969,7 @@ index e1503ac01..6781c6aab 100644
  
 -#if defined(__linux__) || defined(__APPLE__)
 +#if defined(__linux__) || defined(__APPLE__) || defined(__ORBIS__)
-+// PS4 (rcps3): futex() is FreeBSD's _umtx_op (Utilities/sync.h). The std::mutex/condition_variable
++// PS4 (rpcs3): futex() is FreeBSD's _umtx_op (Utilities/sync.h). The std::mutex/condition_variable
 +// fallback (USE_STD) ended the v01.09 run: the PS4's mutexes check errors, and an SPU thread waiting
 +// for events locked its wait slot's mutex twice ("mutex lock failed: Resource deadlock would occur")
  #define USE_FUTEX
@@ -4998,7 +4998,7 @@ index 0f4149e90..948e6d797 100644
  			CTL_KERN,
  			KERN_PROC,
 diff --git a/rpcs3/util/logs.cpp b/rpcs3/util/logs.cpp
-index 930cdaad2..9c3480f09 100644
+index 930cdaad2..ba96db4b0 100644
 --- a/rpcs3/util/logs.cpp
 +++ b/rpcs3/util/logs.cpp
 @@ -504,7 +504,13 @@ logs::file_writer::file_writer(const std::string& name, u64 max_size)
@@ -5008,7 +5008,7 @@ index 930cdaad2..9c3480f09 100644
 +#ifndef __ORBIS__
  		thread_ctrl::scoped_priority low_prio(-1);
 +#else
-+		// PS4 (rcps3): the PS4 schedules by strict priority. At the lowest one (767) the writer got no CPU
++		// PS4 (rpcs3): the PS4 schedules by strict priority. At the lowest one (767) the writer got no CPU
 +		// time while emulation threads kept busy; its buffer filled and every thread that logs stopped:
 +		// game, RSX, everything (v01.11 froze ~70 s in, the RPCS3 log ending mid-run)
 +#endif
@@ -5061,7 +5061,7 @@ index f17e274d3..80d883d25 100755
  		return ::sysconf(_SC_NPROCESSORS_ONLN);
  #endif
 diff --git a/rpcs3/util/vm.hpp b/rpcs3/util/vm.hpp
-index 560823cb3..263da3c53 100644
+index 560823cb3..8171a8044 100644
 --- a/rpcs3/util/vm.hpp
 +++ b/rpcs3/util/vm.hpp
 @@ -73,6 +73,9 @@ namespace utils
@@ -5070,7 +5070,7 @@ index 560823cb3..263da3c53 100644
  		int m_file{};
 +#endif
 +#ifdef __ORBIS__
-+		s64 m_phys = -1; // rcps3: the block of direct memory (util/vm_native_ps4.cpp)
++		s64 m_phys = -1; // rpcs3: the block of direct memory (util/vm_native_ps4.cpp)
  #endif
  		u32 m_flags{};
  		u64 m_size{};
@@ -5092,11 +5092,11 @@ index 2bd422b59..2f712082c 100644
 +#endif // !__ORBIS__
 diff --git a/rpcs3/util/vm_native_ps4.cpp b/rpcs3/util/vm_native_ps4.cpp
 new file mode 100644
-index 000000000..9c4f05e14
+index 000000000..81aa3ed27
 --- /dev/null
 +++ b/rpcs3/util/vm_native_ps4.cpp
 @@ -0,0 +1,701 @@
-+// rcps3: utils:: virtual memory (util/vm.hpp) on the PS4.
++// rpcs3: utils:: virtual memory (util/vm.hpp) on the PS4.
 +//
 +// The PS4 kernel can't reserve gigabytes with mmap(PROT_NONE), has no memfd/shm_open to share
 +// memory between two addresses, and doesn't overcommit. So, as DolphinPS4's MemArena and
@@ -5342,7 +5342,7 @@ index 000000000..9c4f05e14
 +		{
 +			// Generated code: the system flexible pool runs it (Crema's probe on 12.00/13.52)
 +			void* addr = reinterpret_cast<void*>(start);
-+			if (sceKernelMapNamedSystemFlexibleMemory(&addr, size, 0x7, c_map_fixed, "rcps3 jit") == 0 && addr == reinterpret_cast<void*>(start))
++			if (sceKernelMapNamedSystemFlexibleMemory(&addr, size, 0x7, c_map_fixed, "rpcs3 jit") == 0 && addr == reinterpret_cast<void*>(start))
 +			{
 +				if (prot != 0x7)
 +				{

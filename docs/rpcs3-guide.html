@@ -1,4 +1,4 @@
-<title>rcps3 Setup Guide</title>
+<title>RPCS3 PS4 Setup Guide</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
@@ -156,17 +156,19 @@ footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line);
 <main class="page">
   <header class="stack">
     <span class="eyebrow">PS3 emulator for jailbroken PS4</span>
-    <h1>rcps3 Setup Guide</h1>
-    <p class="lede">rcps3 is the RPCS3 PlayStation&nbsp;3 emulator rebuilt to run as a homebrew app on a jailbroken PS4. This guide takes you from the package file to a running game. It is an early test build: some games run well, many run slowly, and some don't start.</p>
-    <div class="meta"><span>Covers version 01.22</span><span>Title ID RCPS00001</span><span>Data folder /data/rcps3</span></div>
+    <h1>RPCS3 for PS4 Setup Guide</h1>
+    <p class="lede">This is the RPCS3 PlayStation&nbsp;3 emulator rebuilt to run as a homebrew app on a jailbroken PS4. This guide takes you from the package file to a running game. It is an early test build: some games run well, many run slowly, and some don't start.</p>
+    <div class="meta"><span>Covers version 01.23</span><span>Title ID RPCS00001</span><span>Data folder /data/rpcs3</span></div>
   </header>
+
+  <p class="note" style="margin-top:20px"><strong>Had a test build called "rcps3"?</strong> Install this one, start it once, then delete the old rcps3 app from the home screen. The first start moves everything from <span class="path">/data/rcps3</span> to <span class="path">/data/rpcs3</span>, so your installed games and compiled caches stay.</p>
 
   <h2 id="need">What you need</h2>
   <div class="stack" style="margin-top:14px">
     <ul>
       <li><strong>A jailbroken PS4 running GoldHEN</strong>, so it can install homebrew packages and run an FTP server. Only tested on one console so far.</li>
       <li><strong>An FTP client on your PC</strong>, such as FileZilla or WinSCP, to copy files to the console.</li>
-      <li><strong>The PS3 system software file <code>PS3UPDAT.PUP</code></strong>, downloaded from Sony's PS3 system update page. It is not included in rcps3.</li>
+      <li><strong>The PS3 system software file <code>PS3UPDAT.PUP</code></strong>, downloaded from Sony's PS3 system update page. It is not included in rpcs3.</li>
       <li><strong>Your own PS3 games</strong> as <code>.pkg</code> files, each with its license file (<code>.rap</code>) where the game needs one.</li>
       <li><strong>Free space on the PS4</strong>: about twice each game's package size while installing.</li>
     </ul>
@@ -176,11 +178,11 @@ footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line);
   <ol class="steps" style="margin-top:8px">
     <li class="step"><div>
       <h3>Install the app</h3>
-      <p>Copy <code>rcps3-v01.22.pkg</code> to the PS4 (a USB stick, or FTP to <span class="path">/data/pkg</span>) and install it with GoldHEN's <strong>Package Installer</strong>. rcps3 then appears on the home screen.</p>
+      <p>Copy <code>rpcs3-v01.23.pkg</code> to the PS4 (a USB stick, or FTP to <span class="path">/data/pkg</span>) and install it with GoldHEN's <strong>Package Installer</strong>. It appears on the home screen as <strong>RPCS3</strong>.</p>
     </div></li>
     <li class="step"><div>
       <h3>Start it once</h3>
-      <p>Open rcps3, then close it from the PS4 home screen. The first start creates its folder, <span class="path">/data/rcps3</span>.</p>
+      <p>Open RPCS3, then close it from the PS4 home screen. The first start creates its folder, <span class="path">/data/rpcs3</span>.</p>
     </div></li>
     <li class="step"><div>
       <h3>Connect over FTP</h3>
@@ -188,21 +190,21 @@ footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line);
     </div></li>
     <li class="step"><div>
       <h3>Add the PS3 system software</h3>
-      <p>Copy <code>PS3UPDAT.PUP</code> into <span class="path">/data/rcps3/</span> and start rcps3. It installs the system software by itself, which takes a few minutes, then renames the file to <code>PS3UPDAT.PUP.installed</code>.</p>
+      <p>Copy <code>PS3UPDAT.PUP</code> into <span class="path">/data/rpcs3/</span> and start rpcs3. It installs the system software by itself, which takes a few minutes, then renames the file to <code>PS3UPDAT.PUP.installed</code>.</p>
       <p class="note"><strong>If it says .failed:</strong> the file was damaged or incomplete. Download it again, copy it over, and rename it back to <code>PS3UPDAT.PUP</code>.</p>
     </div></li>
     <li class="step"><div>
       <h3>Copy your games</h3>
       <p>Put the game packages and their license files in these two folders:</p>
-      <div class="tree">/data/rcps3/
+      <div class="tree">/data/rpcs3/
 ├── packages/                      <span class="c">← game .pkg files go here</span>
 │   └── installed/                 <span class="c">← installed packages move here</span>
 └── dev_hdd0/home/00000001/exdata/ <span class="c">← .rap license files go here</span></div>
-      <p>Keep the license files' original names, for example <code>UP9000-NPUA80480_00-WELCOMEBACKOFFER.rap</code>. The game ID inside the name (here <code>NPUA80480</code>) is how rcps3 matches a license to its game.</p>
+      <p>Keep the license files' original names, for example <code>UP9000-NPUA80480_00-WELCOMEBACKOFFER.rap</code>. The game ID inside the name (here <code>NPUA80480</code>) is how RPCS3 matches a license to its game.</p>
     </div></li>
     <li class="step"><div>
       <h3>Install the games</h3>
-      <p>Start rcps3. In the menu on the left, open <strong>Packages</strong>. It lists every package in the <span class="path">packages</span> folder. Select one and press <strong>✕</strong>; the line shows the progress, then <em>installed</em>. Large games take several minutes. Keep rcps3 open until it finishes.</p>
+      <p>Start RPCS3. In the menu on the left, open <strong>Packages</strong>. It lists every package in the <span class="path">packages</span> folder. Select one and press <strong>✕</strong>; the line shows the progress, then <em>installed</em>. Large games take several minutes. Keep RPCS3 open until it finishes.</p>
     </div></li>
     <li class="step"><div>
       <h3>Play</h3>
@@ -216,14 +218,14 @@ footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line);
     <dt>✕ ○ □ △, sticks, L/R</dt><dd>Same as on a PS3 controller</dd>
     <dt>OPTIONS</dt><dd>START</dd>
     <dt>SHARE</dt><dd>SELECT</dd>
-    <dt>Touchpad click</dt><dd>The PS3's PS button: opens rcps3's menu during a game, with settings and exit to the game list</dd>
+    <dt>Touchpad click</dt><dd>The PS3's PS button: opens RPCS3's menu during a game, with settings and exit to the game list</dd>
     <dt>PS button</dt><dd>Stays with the PS4 (home screen, closing the app)</dd>
   </dl>
 
   <h2 id="expect">What to expect</h2>
   <div class="stack" style="margin-top:14px">
     <ul>
-      <li><strong>First launch is slow, once.</strong> Each game's code is compiled the first time and saved in <span class="path">/data/rcps3/cache</span>. Big games can take 5 minutes or more. Updating rcps3 keeps this cache.</li>
+      <li><strong>First launch is slow, once.</strong> Each game's code is compiled the first time and saved in <span class="path">/data/rpcs3/cache</span>. Big games can take 5 minutes or more. Updating RPCS3 keeps this cache.</li>
       <li><strong>Every start spends 20–60 seconds</strong> preparing the game's SPU code. This is normal.</li>
       <li><strong>Speed varies a lot by game.</strong> The PS4's CPU is much slower than a PC's, so heavy games run below full speed and sound can stutter.</li>
       <li><strong>Videos inside games</strong> (cutscenes) are decoded on the CPU and may lag.</li>
@@ -232,7 +234,7 @@ footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line);
   </div>
 
   <h2 id="games">Tested games</h2>
-  <p style="margin-top:14px">Results on the developer's console with version 01.20–01.22. Other games are untested; RPCS3's own <a href="https://rpcs3.net/compatibility" rel="noopener">compatibility list</a> is a rough guide, but the PS4 is slower than the PCs it reports on.</p>
+  <p style="margin-top:14px">Results on the developer's console with version 01.20–01.23. Other games are untested; RPCS3's own <a href="https://rpcs3.net/compatibility" rel="noopener">compatibility list</a> is a rough guide, but the PS4 is slower than the PCs it reports on.</p>
   <div class="table-wrap" style="margin-top:14px">
     <table>
       <thead><tr><th>Game</th><th>ID</th><th>Status</th><th>Notes</th></tr></thead>
@@ -250,17 +252,17 @@ footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line);
     <ul>
       <li><strong>Black screen for minutes on a game's first launch</strong>: it is compiling. Give it up to 10 minutes before deciding it froze.</li>
       <li><strong>"Missing license" or the game won't boot</strong>: check that the <code>.rap</code> file is in <span class="path">exdata</span>, has its original name, and isn't empty (0 bytes).</li>
-      <li><strong>rcps3 closes by itself</strong>: it crashed. The files below say why.</li>
+      <li><strong>RPCS3 closes by itself</strong>: it crashed. The files below say why.</li>
     </ul>
     <p>To report a problem, send the developer these files from the console (whichever exist), and say which game and what you did:</p>
     <div class="table-wrap">
       <table>
         <thead><tr><th>File</th><th>What it holds</th></tr></thead>
         <tbody>
-          <tr><td class="id">/data/rcps3/boot-trace.log</td><td>rcps3's own trace: startup, memory, frame rate every 5 s</td></tr>
-          <tr><td class="id">/data/rcps3/cache/RPCS3.log</td><td>The emulator's full log of the last run</td></tr>
-          <tr><td class="id">/data/rcps3/crash.log</td><td>Written when rcps3 crashes</td></tr>
-          <tr><td class="id">/data/rcps3/hang.log</td><td>Written when the picture freezes for 10 seconds</td></tr>
+          <tr><td class="id">/data/rpcs3/boot-trace.log</td><td>The PS4 port's own trace: startup, memory, frame rate every 5 s</td></tr>
+          <tr><td class="id">/data/rpcs3/cache/RPCS3.log</td><td>The emulator's full log of the last run</td></tr>
+          <tr><td class="id">/data/rpcs3/crash.log</td><td>Written when RPCS3 crashes</td></tr>
+          <tr><td class="id">/data/rpcs3/hang.log</td><td>Written when the picture freezes for 10 seconds</td></tr>
         </tbody>
       </table>
     </div>
@@ -268,9 +270,9 @@ footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line);
 
   <h2 id="legal">Games, firmware and license</h2>
   <div class="stack" style="margin-top:14px">
-    <p>rcps3 contains no Sony software. Use your own copies of the PS3 system software and of the games you own.</p>
-    <p>rcps3 is built from <a href="https://github.com/RPCS3/rpcs3" rel="noopener">RPCS3</a>, which is free software under the GNU General Public License version&nbsp;2, together with Mesa and LLVM. The source code for this build, including all PS4 changes, is available from whoever gave you the package, as the license requires.</p>
+    <p>This package contains no Sony software. Use your own copies of the PS3 system software and of the games you own.</p>
+    <p>It is built from <a href="https://github.com/RPCS3/rpcs3" rel="noopener">RPCS3</a>, which is free software under the GNU General Public License version&nbsp;2, together with Mesa and LLVM. The source code for this build, including all PS4 changes, is available from whoever gave you the package, as the license requires.</p>
   </div>
 
-  <footer>rcps3 is an unofficial test build. It is not affiliated with Sony Interactive Entertainment or the RPCS3 team.</footer>
+  <footer>RPCS3 for PS4 is an unofficial test build. It is not affiliated with Sony Interactive Entertainment or the RPCS3 team.</footer>
 </main>

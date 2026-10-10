@@ -1,4 +1,4 @@
-// rcps3: FreeBSD C library functions the PS4's C library (OpenOrbis musl + libkernel) lacks, for
+// rpcs3: FreeBSD C library functions the PS4's C library (OpenOrbis musl + libkernel) lacks, for
 // code that takes its FreeBSD paths on the PS4.
 #include <stddef.h>
 
