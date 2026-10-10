@@ -2462,10 +2462,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..95e63a492
+index 000000000..8bfeef083
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,865 @@
+@@ -0,0 +1,884 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3007,6 +3007,24 @@ index 000000000..95e63a492
 +		ps4_trace("defaults v5: multithreaded RSX off, relaxed ZCULL sync off (accurate DFMA stays off)");
 +	}
 +
++	// PS4 defaults v6: Sleep Timers Accuracy "As Host", RPCS3's own default on Linux and macOS. The PS4
++	// (a FreeBSD kernel, precise sleeps) got the other platforms' "Usleep Only", where short sleeps
++	// are busy loops: God of War's AsyncLoad thread sleeps ~6,400 times a second and kept a core at
++	// 88% (v01.30), taking time from the threads the game (and its sound) waited for
++	void apply_defaults_v6()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v6";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.core.sleep_timers_accuracy.set(sleep_timers_accuracy_level::_as_host);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v6 written\n"));
++		ps4_trace("defaults v6: sleep timers accuracy As Host");
++	}
++
 +	void apply_defaults_v3()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v3";
@@ -3281,6 +3299,7 @@ index 000000000..95e63a492
 +	apply_defaults_v3();
 +	apply_defaults_v4();
 +	apply_defaults_v5();
++	apply_defaults_v6();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
