@@ -2462,7 +2462,7 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..904a6f20b
+index 000000000..1c1cb882e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
 @@ -0,0 +1,923 @@
@@ -3007,10 +3007,6 @@ index 000000000..904a6f20b
 +		ps4_trace("defaults v5: multithreaded RSX off, relaxed ZCULL sync off (accurate DFMA stays off)");
 +	}
 +
-+	// PS4 defaults v7: Disable Sampling Skip. When a game's sound thread delivers its next block late,
-+	// cellAudio skipped that period - a gap in the sound, the in-game stutter of God of War (v01.32,
-+	// with only 16 ms of gaps on the output side). With it on, cellAudio waits for the block and the
-+	// 100 ms buffer (time stretching) absorbs the delay
 +	// PS4 defaults v8: PPU Threads 3 (RPCS3: 2, the PS3's hardware threads). RPCS3's HLE audio
 +	// decoders ("HLE ATRAC3plus decoder", one per stream - 8 in God of War's menu) run as emulated PPU
 +	// threads, so they queued for the two PPU slots behind the game's busy threads and the menu's and
@@ -3030,6 +3026,10 @@ index 000000000..904a6f20b
 +		ps4_trace("defaults v8: PPU threads 3");
 +	}
 +
++	// PS4 defaults v7: Disable Sampling Skip. When a game's sound thread delivers its next block late,
++	// cellAudio skipped that period - a gap in the sound, the in-game stutter of God of War (v01.32,
++	// with only 16 ms of gaps on the output side). With it on, cellAudio waits for the block and the
++	// 100 ms buffer (time stretching) absorbs the delay
 +	void apply_defaults_v7()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v7";
