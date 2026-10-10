@@ -2433,10 +2433,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..209a9f715
+index 000000000..c5fcae7f1
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,822 @@
+@@ -0,0 +1,846 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2937,6 +2937,29 @@ index 000000000..209a9f715
 +	// PS4 defaults v3: the game often runs below full speed here, and the desktop's 34 ms audio buffer
 +	// ran dry (the game's FMOD: "LIBAUDIO DROPOUT", v01.12): a longer buffer, and time stretching to
 +	// slow the sound down smoothly instead of breaking up
++	// PS4 defaults v4, for speed on the Jaguar CPU:
++	// - Accurate DFMA off: the Jaguar has no FMA instruction, so each PPU fmadd/fmsub/fnmadd became a
++	//   call to the C library's software fma - game math runs on these (Devil May Cry 4's main thread
++	//   was at 95%, v01.27). Off, they are a multiply and an add (RPCS3's own advice for such CPUs)
++	// - Multithreaded RSX: part of the graphics thread's work (70-85% busy) on the idle cores
++	// - Relaxed ZCULL sync: fewer stalls waiting on GPU occlusion queries
++	// Changing DFMA changes the compiled PPU code: every game (and the firmware) compiles once again.
++	void apply_defaults_v4()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v4";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.core.use_accurate_dfma.set(false);
++		g_cfg.video.multithreaded_rsx.set(true);
++		g_cfg.video.relaxed_zcull_sync.set(true);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v4 written\n"));
++		ps4_trace("defaults v4: accurate DFMA off, multithreaded RSX on, relaxed ZCULL sync on");
++	}
++
 +	void apply_defaults_v3()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v3";
@@ -3209,6 +3232,7 @@ index 000000000..209a9f715
 +	apply_first_start_defaults();
 +	apply_defaults_v2();
 +	apply_defaults_v3();
++	apply_defaults_v4();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +

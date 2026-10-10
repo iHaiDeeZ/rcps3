@@ -517,6 +517,12 @@ void reportHeapProfile() {
     int order[8];
     int n = 0;
     const int count = __atomic_load_n(&g_siteCount, __ATOMIC_ACQUIRE);
+    int64_t total = 0;
+    for (int i = 0; i < count; i++)
+        total += g_sites[i].live_kib.load(std::memory_order_relaxed);
+    heapLog("[rpcs3] heap profile: %lld MiB live in sampled allocations, %d sites, heap total %lld MiB\n",
+            static_cast<long long>(total >> 10), count,
+            static_cast<long long>(g_heapInUse.load(std::memory_order_relaxed) >> 20));
     for (int i = 0; i < count; i++) {
         const int64_t live = g_sites[i].live_kib.load(std::memory_order_relaxed);
         if (live < 4096)
@@ -542,9 +548,34 @@ void reportHeapProfile() {
     }
 }
 
+// A thread's last, unreported change goes into the total when it ends. Without this the total drifted
+// upwards by up to 1 MiB per ended thread (frees of other threads' memory, never reported) - with
+// Devil May Cry 4's thousands of short-lived threads it read ~1 GiB while far less was in use.
+pthread_key_t g_heapDeltaKey;
+std::atomic<int> g_heapDeltaKeyState{0};  // 0 none, 1 creating, 2 ready
+__attribute__((tls_model("initial-exec"))) thread_local bool t_heapDeltaRegistered = false;
+
+void flushHeapDelta(void*) {
+    g_heapInUse.fetch_add(t_heapDelta, std::memory_order_relaxed);
+    t_heapDelta = 0;
+}
+
+void registerHeapDelta() {
+    t_heapDeltaRegistered = true;  // first: pthread_setspecific may allocate (and come back here)
+    int state = 0;
+    if (g_heapDeltaKeyState.compare_exchange_strong(state, 1)) {
+        pthread_key_create(&g_heapDeltaKey, flushHeapDelta);
+        g_heapDeltaKeyState.store(2, std::memory_order_release);
+    }
+    if (g_heapDeltaKeyState.load(std::memory_order_acquire) == 2)
+        pthread_setspecific(g_heapDeltaKey, reinterpret_cast<void*>(1));
+}
+
 void accountChunk(const void* p, int64_t sign) {
     if (!p)
         return;
+    if (!t_heapDeltaRegistered && !g_creatingHeap)
+        registerHeapDelta();
     const size_t usable = mspace_usable_size(p);
     sampleChunk(p, usable, sign);
     t_heapDelta += sign * static_cast<int64_t>(usable);
