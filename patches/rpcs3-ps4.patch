@@ -2462,10 +2462,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..0757dff39
+index 000000000..207ec99f1
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,923 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3015,6 +3015,25 @@ index 000000000..0757dff39
 +	// cellAudio skipped that period - a gap in the sound, the in-game stutter of God of War (v01.32,
 +	// with only 16 ms of gaps on the output side). With it on, cellAudio waits for the block and the
 +	// 100 ms buffer (time stretching) absorbs the delay
++	// PS4 defaults v8: PPU Threads 3 (RPCS3: 2, the PS3's hardware threads). RPCS3's HLE audio
++	// decoders ("HLE ATRAC3plus decoder", one per stream - 8 in God of War's menu) run as emulated PPU
++	// threads, so they queued for the two PPU slots behind the game's busy threads and the menu's and
++	// gameplay's sound stuttered (v01.33) - on a PS3 that decoding runs on the SPUs, never in the
++	// PPU's slots. A third slot keeps them flowing; the PS4 has idle cores for it.
++	void apply_defaults_v8()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v8";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.core.ppu_threads.set(3);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v8 written\n"));
++		ps4_trace("defaults v8: PPU threads 3");
++	}
++
 +	void apply_defaults_v7()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v7";
@@ -3319,6 +3338,7 @@ index 000000000..0757dff39
 +	apply_defaults_v5();
 +	apply_defaults_v6();
 +	apply_defaults_v7();
++	apply_defaults_v8();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
