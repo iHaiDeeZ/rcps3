@@ -4213,10 +4213,10 @@ index 000000000..06e1f2888
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..21722d3ca
+index 000000000..97c0da14e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,748 @@
 +// rpcs3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
@@ -4648,6 +4648,31 @@ index 000000000..21722d3ca
 +		return VK_SUCCESS;
 +	}
 +
++	// Waits until VideoOut has no flip pending, on the GPU (GPU-side flips) or in VideoOut itself
++	bool drain_flips(int timeout_ms, OrbisVideoOutFlipStatus& status)
++	{
++		for (int waited = 0; waited <= timeout_ms; waited += 5)
++		{
++			status = {};
++			if (sceVideoOutGetFlipStatus(s_video, &status) < 0)
++			{
++				return false;
++			}
++
++			if (status.numGpuFlipPending == 0 && status.numFlipPending == 0)
++			{
++				return true;
++			}
++
++			OrbisKernelEvent ev;
++			int got = 0;
++			OrbisKernelUseconds timeout = 5000;
++			sceKernelWaitEqueue(s_flip_queue, &ev, 1, &got, &timeout);
++		}
++
++		return false;
++	}
++
 +	VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks*)
 +	{
 +		if (!swapchain)
@@ -4657,7 +4682,30 @@ index 000000000..21722d3ca
 +
 +		std::lock_guard lock(s_mutex);
 +		device_fn<PFN_vkDeviceWaitIdle>(device, "vkDeviceWaitIdle")(device);
-+		free_swapchain(reinterpret_cast<ps4_swapchain*>(swapchain));
++
++		// Not while VideoOut still has this swapchain's flips queued or one of its images on screen:
++		// its images are freed below and the memory goes to the next device (Big Picture -> game).
++		// Freed under a pending GPU flip, the next device's very first submission never completed and
++		// the GPU hang froze the whole PS4 (v01.31). So: every flip done, the screen switched to blank
++		// (index -1), that flip done too - then the buffers are unregistered and freed.
++		const auto sc = reinterpret_cast<ps4_swapchain*>(swapchain);
++		OrbisVideoOutFlipStatus status{};
++		const bool drained = drain_flips(500, status);
++		bool blanked = false;
++
++		if (drained && status.currentBuffer >= sc->first_buffer && status.currentBuffer < sc->first_buffer + static_cast<s32>(sc->image_count))
++		{
++			const s64 arg = static_cast<s64>(s_flips_submitted + 1);
++			if (sceVideoOutSubmitFlip(s_video, -1, ORBIS_VIDEO_OUT_FLIP_VSYNC, arg) >= 0)
++			{
++				s_flips_submitted++;
++				blanked = drain_flips(500, status);
++			}
++		}
++
++		ps4_trace("vulkan: swapchain (buffers %d+) released: flips %s, screen %s", sc->first_buffer,
++			drained ? "drained" : "STILL PENDING after 500 ms", blanked ? "blanked" : "not showing it");
++		free_swapchain(sc);
 +	}
 +
 +	VKAPI_ATTR VkResult VKAPI_CALL GetSwapchainImagesKHR(VkDevice, VkSwapchainKHR swapchain, u32* count, VkImage* images)
