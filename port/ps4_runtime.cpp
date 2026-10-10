@@ -409,8 +409,25 @@ bool ownsPointer(const void* p) {
     return overflowIndex(p) >= 0;
 }
 
+// rpcs3: bytes in use in all heaps, for the performance lines (a heap that keeps growing is a leak).
+// Each thread collects its changes and adds them to the total once they pass 1 MiB either way, so
+// the threads don't fight over one counter.
+std::atomic<int64_t> g_heapInUse{0};
+__attribute__((tls_model("initial-exec"))) thread_local int64_t t_heapDelta = 0;
+
+void accountChunk(const void* p, int64_t sign) {
+    if (!p)
+        return;
+    t_heapDelta += sign * static_cast<int64_t>(mspace_usable_size(p));
+    if (t_heapDelta > static_cast<int64_t>(MB) || t_heapDelta < -static_cast<int64_t>(MB)) {
+        g_heapInUse.fetch_add(t_heapDelta, std::memory_order_relaxed);
+        t_heapDelta = 0;
+    }
+}
+
 // Frees a chunk of any heap (FOOTERS finds its heap), keeping the overflow heaps' counts
 void freeChunk(void* ptr) {
+    accountChunk(ptr, -1);
     const int i = pinChunk(ptr);
     countChunk(i, ptr, -1);
     mspace_free(getHeap(), ptr);
@@ -595,6 +612,7 @@ void* __wrap_malloc(size_t size) {
             p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); });
     if (!p)
         reportFailure("malloc", size);
+    accountChunk(p, +1);
     return p;
 }
 
@@ -627,6 +645,7 @@ void* __wrap_calloc(size_t nelem, size_t size) {
             p = overflowAlloc([&](mspace m) { return mspace_calloc(m, nelem, size); });
     if (!p)
         reportFailure("calloc", nelem * size);
+    accountChunk(p, +1);
     return p;
 }
 
@@ -650,9 +669,11 @@ void* __wrap_realloc(void* ptr, size_t size) {
     void* p = nullptr;
     if (ptr) {
         const int i = pinChunk(ptr);
+        accountChunk(ptr, -1);
         countChunk(i, ptr, -1);
         p = mspace_realloc(getHeap(), ptr, size);
         countChunk(i, p ? p : ptr, +1);
+        accountChunk(p ? p : ptr, +1);
         unpin(i);
     }
     if (!p) {
@@ -662,6 +683,8 @@ void* __wrap_realloc(void* ptr, size_t size) {
         if (!p)
             if (!p)
                 p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); });
+        if (p)
+            accountChunk(p, +1);
         if (p && ptr) {
             const size_t old_size = mspace_usable_size(ptr);
             memcpy(p, ptr, old_size < size ? old_size : size);
@@ -685,6 +708,7 @@ void* __wrap_memalign(size_t alignment, size_t size) {
             p = overflowAlloc([&](mspace m) { return mspace_memalign(m, alignment, size); });
     if (!p)
         reportFailure("memalign", size);
+    accountChunk(p, +1);
     return p;
 }
 
@@ -790,6 +814,18 @@ void* __wrap___memalign(size_t alignment, size_t size) { return __wrap_memalign(
 // for 10 s give their direct memory back
 void ps4_heap_trim(void) {
     trimOverflowHeaps();
+}
+
+// MiB in use in all heaps (within ~1 MiB per thread) and the overflow heaps mapped now
+size_t ps4_heap_in_use_mib(int* overflowHeaps) {
+    int mapped = 0;
+    const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; i++)
+        mapped += __atomic_load_n(&g_overflow[i], __ATOMIC_ACQUIRE) != nullptr;
+    if (overflowHeaps)
+        *overflowHeaps = mapped;
+    const int64_t bytes = g_heapInUse.load(std::memory_order_relaxed);
+    return bytes > 0 ? static_cast<size_t>(bytes) / MB : 0;
 }
 
 int ps4_replace_malloc_init(void) {

@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -23,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cxxabi.h>
 #include <exception>
 #include <typeinfo>
@@ -55,14 +57,38 @@ extern "C" int ps4_sigaltstack(const BsdSignalStack* stack, BsdSignalStack* old)
 // its guard page, and without another stack the handler can't run at all; the system then ends
 // the app with error CE-34878-0 and nothing in crash.log. Every thread gets one
 // (ps4_runtime.cpp: __wrap_pthread_create; the main thread: earlyInit below).
+// rpcs3: and freed when the thread ends (a pthread key destructor). Devil May Cry 4 starts a thread
+// per asynchronous read - 4,800 in 3 minutes - and the 64 KiB each kept filled the heap (v01.25).
+namespace {
+constexpr int kSsDisable = 0x4;  // FreeBSD SS_DISABLE
+pthread_key_t g_signalStackKey;
+std::atomic<int> g_signalStackKeyState{0};  // 0 none, 1 creating, 2 ready
+
+void releaseSignalStack(void* stack) {
+    const BsdSignalStack disable{nullptr, 0, kSsDisable};
+    ps4_sigaltstack(&disable, nullptr);
+    free(stack);
+}
+}  // namespace
+
 extern "C" void ps4_install_signal_stack() {
     constexpr size_t kSignalStackSize = 64 * 1024;
     void* stack = malloc(kSignalStackSize);
     if (!stack)
         return;
     const BsdSignalStack signalStack{stack, kSignalStackSize, 0};
-    if (ps4_sigaltstack(&signalStack, nullptr) != 0)
+    if (ps4_sigaltstack(&signalStack, nullptr) != 0) {
         free(stack);
+        return;
+    }
+    int state = 0;
+    if (g_signalStackKeyState.compare_exchange_strong(state, 1)) {
+        pthread_key_create(&g_signalStackKey, releaseSignalStack);
+        g_signalStackKeyState.store(2, std::memory_order_release);
+    }
+    while (g_signalStackKeyState.load(std::memory_order_acquire) != 2)
+        sched_yield();
+    pthread_setspecific(g_signalStackKey, stack);
 }
 extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason);  // ps4_sampler.cpp
 // the system's (ps4_runtime.cpp wraps pthread_create with an allocation; a crash may hold the heap)

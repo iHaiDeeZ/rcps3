@@ -2433,10 +2433,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..e2e98eade
+index 000000000..6a8264fe3
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,788 @@
+@@ -0,0 +1,790 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3049,8 +3049,10 @@ index 000000000..e2e98eade
 +				off_t direct_start = 0;
 +				ps4_available_flexible(&flexible);
 +				ps4_available_direct(0, static_cast<off_t>(ps4_direct_size()), 0x4000, &direct_start, &direct);
-+				ps4_trace("perf: %.1f frames/s, free: flexible %zu MiB, largest direct block %zu MiB | %s", (frames - last_frames) / secs,
-+					flexible >> 20, direct >> 20, threads);
++				int overflow_heaps = 0;
++				const usz heap_mib = ps4_heap_in_use_mib(&overflow_heaps);
++				ps4_trace("perf: %.1f frames/s, heap %zu MiB in use (+%d overflow), free: flexible %zu MiB, largest direct block %zu MiB | %s",
++					(frames - last_frames) / secs, heap_mib, overflow_heaps, flexible >> 20, direct >> 20, threads);
 +
 +				if (frames != last_frames)
 +				{
@@ -3767,10 +3769,10 @@ index 000000000..1a5546fd1
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..85daca55c
+index 000000000..c487eed81
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,50 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -3819,6 +3821,7 @@ index 000000000..85daca55c
 +extern "C" void ps4_sampler_start();
 +extern "C" void ps4_thread_busy_report(char* out, size_t size, int min_percent);
 +extern "C" void ps4_heap_trim(); // port/ps4_runtime.cpp: give back empty overflow heaps
++extern "C" size_t ps4_heap_in_use_mib(int* overflow_heaps); // port/ps4_runtime.cpp
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
