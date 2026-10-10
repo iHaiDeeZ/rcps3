@@ -2433,10 +2433,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..e85d2ce84
+index 000000000..e2e98eade
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,787 @@
+@@ -0,0 +1,788 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3044,6 +3044,7 @@ index 000000000..e85d2ce84
 +				const u64 frames = ps4::frames_presented();
 +				char threads[640];
 +				ps4_thread_busy_report(threads, sizeof(threads), 10);
++				ps4_heap_trim();
 +				usz flexible = 0, direct = 0;
 +				off_t direct_start = 0;
 +				ps4_available_flexible(&flexible);
@@ -3766,10 +3767,10 @@ index 000000000..1a5546fd1
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..c65e76584
+index 000000000..85daca55c
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,49 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -3817,6 +3818,7 @@ index 000000000..c65e76584
 +extern "C" void ps4_sampler_register_thread(const char* name);
 +extern "C" void ps4_sampler_start();
 +extern "C" void ps4_thread_busy_report(char* out, size_t size, int min_percent);
++extern "C" void ps4_heap_trim(); // port/ps4_runtime.cpp: give back empty overflow heaps
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
