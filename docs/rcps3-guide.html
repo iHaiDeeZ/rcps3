@@ -1,0 +1,276 @@
+<title>rcps3 Setup Guide</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column; numbered setup steps as the spine, reference tables after */
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --fg: #1b2230;
+  --muted: #5a6476;
+  --line: #dde1e8;
+  --accent: #1f5fae;
+  --accent-soft: #e5eefa;
+  --ok: #1d7a4a;
+  --warn: #9a6200;
+  --bad: #b3362f;
+  --code-bg: #eef1f5;
+  --font-display: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11151c; --surface: #171c25; --fg: #e3e7ee; --muted: #9aa4b5; --line: #2a3240;
+    --accent: #7fb0f0; --accent-soft: #1b2b42; --ok: #5cc28c; --warn: #e0a640; --bad: #f07a72;
+    --code-bg: #1f2632; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11151c; --surface: #171c25; --fg: #e3e7ee; --muted: #9aa4b5; --line: #2a3240;
+  --accent: #7fb0f0; --accent-soft: #1b2b42; --ok: #5cc28c; --warn: #e0a640; --bad: #f07a72;
+  --code-bg: #1f2632; color-scheme: dark;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.6;
+}
+.page {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding-inline: 20px;
+  padding-block: 40px 64px;
+}
+h1, h2, h3 {
+  font-family: var(--font-display);
+  line-height: 1.2;
+  text-wrap: balance;
+  margin: 0;
+}
+h1 { font-size: 2.3rem; font-weight: 800; letter-spacing: -0.01em; }
+h2 { font-size: 1.45rem; font-weight: 700; margin-top: 48px; }
+h3 { font-size: 1.05rem; font-weight: 700; }
+p { margin: 0; }
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.lede { color: var(--muted); font-size: 1.08rem; }
+.meta {
+  display: flex; flex-wrap: wrap; gap: 8px 18px;
+  font-family: var(--font-mono); font-size: 0.82rem; color: var(--muted);
+  padding-top: 6px;
+}
+.eyebrow {
+  font-family: var(--font-mono); font-size: 0.78rem; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--accent);
+}
+code, .path {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--code-bg);
+  padding: 1px 6px;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+ul { margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 6px; }
+
+/* setup steps */
+.steps { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 0; counter-reset: step; }
+.step {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 2.4rem minmax(0, 1fr);
+  gap: 0 14px;
+  padding-block: 18px;
+  border-top: 1px solid var(--line);
+}
+.step:first-child { border-top: 0; }
+.step::before {
+  content: counter(step);
+  font-family: var(--font-display); font-weight: 800; font-size: 1.15rem;
+  width: 2.2rem; height: 2.2rem; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent);
+}
+.step > div { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+
+.note {
+  border-left: 3px solid var(--warn);
+  background: var(--surface);
+  padding: 12px 16px;
+  border-radius: 0 6px 6px 0;
+  font-size: 0.95rem;
+}
+.note strong { color: var(--warn); }
+
+/* folder map */
+.tree {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px 16px;
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
+  line-height: 1.75;
+  overflow-x: auto;
+  white-space: pre;
+}
+.tree .c { color: var(--muted); }
+
+/* tables */
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 0.93rem; }
+th, td { text-align: left; padding: 10px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+thead th {
+  border-top: 0; font-family: var(--font-mono); font-size: 0.75rem; font-weight: 500;
+  letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted);
+}
+td.id { font-family: var(--font-mono); font-size: 0.85rem; white-space: nowrap; }
+.pill {
+  display: inline-block; font-family: var(--font-mono); font-size: 0.75rem; font-weight: 500;
+  padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap;
+}
+.pill.ok { color: var(--ok); }
+.pill.warn { color: var(--warn); }
+.pill.bad { color: var(--bad); }
+.pill.na { color: var(--muted); }
+
+.controls { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 18px; }
+.controls dt { font-family: var(--font-mono); font-size: 0.9rem; }
+.controls dd { margin: 0; color: var(--muted); }
+
+footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.88rem; }
+
+@media (max-width: 480px) {
+  h1 { font-size: 1.9rem; }
+  .controls { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .controls dd { margin-bottom: 8px; }
+}
+</style>
+
+<main class="page">
+  <header class="stack">
+    <span class="eyebrow">PS3 emulator for jailbroken PS4</span>
+    <h1>rcps3 Setup Guide</h1>
+    <p class="lede">rcps3 is the RPCS3 PlayStation&nbsp;3 emulator rebuilt to run as a homebrew app on a jailbroken PS4. This guide takes you from the package file to a running game. It is an early test build: some games run well, many run slowly, and some don't start.</p>
+    <div class="meta"><span>Covers version 01.22</span><span>Title ID RCPS00001</span><span>Data folder /data/rcps3</span></div>
+  </header>
+
+  <h2 id="need">What you need</h2>
+  <div class="stack" style="margin-top:14px">
+    <ul>
+      <li><strong>A jailbroken PS4 running GoldHEN</strong>, so it can install homebrew packages and run an FTP server. Only tested on one console so far.</li>
+      <li><strong>An FTP client on your PC</strong>, such as FileZilla or WinSCP, to copy files to the console.</li>
+      <li><strong>The PS3 system software file <code>PS3UPDAT.PUP</code></strong>, downloaded from Sony's PS3 system update page. It is not included in rcps3.</li>
+      <li><strong>Your own PS3 games</strong> as <code>.pkg</code> files, each with its license file (<code>.rap</code>) where the game needs one.</li>
+      <li><strong>Free space on the PS4</strong>: about twice each game's package size while installing.</li>
+    </ul>
+  </div>
+
+  <h2 id="setup">Setup</h2>
+  <ol class="steps" style="margin-top:8px">
+    <li class="step"><div>
+      <h3>Install the app</h3>
+      <p>Copy <code>rcps3-v01.22.pkg</code> to the PS4 (a USB stick, or FTP to <span class="path">/data/pkg</span>) and install it with GoldHEN's <strong>Package Installer</strong>. rcps3 then appears on the home screen.</p>
+    </div></li>
+    <li class="step"><div>
+      <h3>Start it once</h3>
+      <p>Open rcps3, then close it from the PS4 home screen. The first start creates its folder, <span class="path">/data/rcps3</span>.</p>
+    </div></li>
+    <li class="step"><div>
+      <h3>Connect over FTP</h3>
+      <p>Turn on GoldHEN's FTP server. In your FTP client connect to the console's IP address on port <code>2121</code>, with no user name or password. The IP address is under Settings → Network → View Connection Status on the PS4.</p>
+    </div></li>
+    <li class="step"><div>
+      <h3>Add the PS3 system software</h3>
+      <p>Copy <code>PS3UPDAT.PUP</code> into <span class="path">/data/rcps3/</span> and start rcps3. It installs the system software by itself, which takes a few minutes, then renames the file to <code>PS3UPDAT.PUP.installed</code>.</p>
+      <p class="note"><strong>If it says .failed:</strong> the file was damaged or incomplete. Download it again, copy it over, and rename it back to <code>PS3UPDAT.PUP</code>.</p>
+    </div></li>
+    <li class="step"><div>
+      <h3>Copy your games</h3>
+      <p>Put the game packages and their license files in these two folders:</p>
+      <div class="tree">/data/rcps3/
+├── packages/                      <span class="c">← game .pkg files go here</span>
+│   └── installed/                 <span class="c">← installed packages move here</span>
+└── dev_hdd0/home/00000001/exdata/ <span class="c">← .rap license files go here</span></div>
+      <p>Keep the license files' original names, for example <code>UP9000-NPUA80480_00-WELCOMEBACKOFFER.rap</code>. The game ID inside the name (here <code>NPUA80480</code>) is how rcps3 matches a license to its game.</p>
+    </div></li>
+    <li class="step"><div>
+      <h3>Install the games</h3>
+      <p>Start rcps3. In the menu on the left, open <strong>Packages</strong>. It lists every package in the <span class="path">packages</span> folder. Select one and press <strong>✕</strong>; the line shows the progress, then <em>installed</em>. Large games take several minutes. Keep rcps3 open until it finishes.</p>
+    </div></li>
+    <li class="step"><div>
+      <h3>Play</h3>
+      <p>Go back to <strong>Games</strong>, select the game and press ✕. The first launch of every game compiles its code for the PS4, which can take several minutes. Later launches load it from the cache and start much faster.</p>
+    </div></li>
+  </ol>
+
+  <h2 id="controls">Controls</h2>
+  <p style="margin-top:14px">A DualShock&nbsp;4 works as a PS3 controller for the signed-in user. A second signed-in controller becomes player&nbsp;2.</p>
+  <dl class="controls" style="margin-top:14px">
+    <dt>✕ ○ □ △, sticks, L/R</dt><dd>Same as on a PS3 controller</dd>
+    <dt>OPTIONS</dt><dd>START</dd>
+    <dt>SHARE</dt><dd>SELECT</dd>
+    <dt>Touchpad click</dt><dd>The PS3's PS button: opens rcps3's menu during a game, with settings and exit to the game list</dd>
+    <dt>PS button</dt><dd>Stays with the PS4 (home screen, closing the app)</dd>
+  </dl>
+
+  <h2 id="expect">What to expect</h2>
+  <div class="stack" style="margin-top:14px">
+    <ul>
+      <li><strong>First launch is slow, once.</strong> Each game's code is compiled the first time and saved in <span class="path">/data/rcps3/cache</span>. Big games can take 5 minutes or more. Updating rcps3 keeps this cache.</li>
+      <li><strong>Every start spends 20–60 seconds</strong> preparing the game's SPU code. This is normal.</li>
+      <li><strong>Speed varies a lot by game.</strong> The PS4's CPU is much slower than a PC's, so heavy games run below full speed and sound can stutter.</li>
+      <li><strong>Videos inside games</strong> (cutscenes) are decoded on the CPU and may lag.</li>
+      <li><strong>Free space:</strong> after a game installs, its package stays in <span class="path">packages/installed/</span>. Delete it over FTP to get the space back.</li>
+    </ul>
+  </div>
+
+  <h2 id="games">Tested games</h2>
+  <p style="margin-top:14px">Results on the developer's console with version 01.20–01.22. Other games are untested; RPCS3's own <a href="https://rpcs3.net/compatibility" rel="noopener">compatibility list</a> is a rough guide, but the PS4 is slower than the PCs it reports on.</p>
+  <div class="table-wrap" style="margin-top:14px">
+    <table>
+      <thead><tr><th>Game</th><th>ID</th><th>Status</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>Burn Zombie Burn!</td><td class="id">NPUB30046</td><td><span class="pill ok">Playable</span></td><td>About 30 fps, loads quickly after the first launch.</td></tr>
+        <tr><td>God of War: Ghost of Sparta</td><td class="id">NPUA80636</td><td><span class="pill ok">Playable</span></td><td>About 58 fps in gameplay; cutscenes lag and their sound stutters.</td></tr>
+        <tr><td>Feeding Frenzy 2</td><td class="id">NPUA30006</td><td><span class="pill warn">Testing</span></td><td>Very long first compile; ran out of memory before 01.22.</td></tr>
+        <tr><td>inFAMOUS</td><td class="id">NPUA80480</td><td><span class="pill bad">Hangs</span></td><td>Stays on a black screen after starting.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="problems">When something goes wrong</h2>
+  <div class="stack" style="margin-top:14px">
+    <ul>
+      <li><strong>Black screen for minutes on a game's first launch</strong>: it is compiling. Give it up to 10 minutes before deciding it froze.</li>
+      <li><strong>"Missing license" or the game won't boot</strong>: check that the <code>.rap</code> file is in <span class="path">exdata</span>, has its original name, and isn't empty (0 bytes).</li>
+      <li><strong>rcps3 closes by itself</strong>: it crashed. The files below say why.</li>
+    </ul>
+    <p>To report a problem, send the developer these files from the console (whichever exist), and say which game and what you did:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>File</th><th>What it holds</th></tr></thead>
+        <tbody>
+          <tr><td class="id">/data/rcps3/boot-trace.log</td><td>rcps3's own trace: startup, memory, frame rate every 5 s</td></tr>
+          <tr><td class="id">/data/rcps3/cache/RPCS3.log</td><td>The emulator's full log of the last run</td></tr>
+          <tr><td class="id">/data/rcps3/crash.log</td><td>Written when rcps3 crashes</td></tr>
+          <tr><td class="id">/data/rcps3/hang.log</td><td>Written when the picture freezes for 10 seconds</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <h2 id="legal">Games, firmware and license</h2>
+  <div class="stack" style="margin-top:14px">
+    <p>rcps3 contains no Sony software. Use your own copies of the PS3 system software and of the games you own.</p>
+    <p>rcps3 is built from <a href="https://github.com/RPCS3/rpcs3" rel="noopener">RPCS3</a>, which is free software under the GNU General Public License version&nbsp;2, together with Mesa and LLVM. The source code for this build, including all PS4 changes, is available from whoever gave you the package, as the license requires.</p>
+  </div>
+
+  <footer>rcps3 is an unofficial test build. It is not affiliated with Sony Interactive Entertainment or the RPCS3 team.</footer>
+</main>
