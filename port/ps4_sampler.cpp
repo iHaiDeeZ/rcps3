@@ -339,6 +339,36 @@ struct WatchedThread {
 };
 WatchedThread g_watched[kMaxWatched];
 std::atomic<int> g_watched_count{0};
+// Self-reported CPU time per slot (ps4_thread_cpu_tick, below)
+std::atomic<uint64_t> g_watched_cpu_ns[kMaxWatched];
+
+// rpcs3: a slot is cleared when its thread exits (a pthread key destructor) and reused by the next
+// thread. RPCS3 starts a thread per compiled module - hundreds - and the 96 slots were full long
+// before the game's own threads started; the busy report also signals every watched thread, which
+// must never reach one that is gone. The generation tells the report a slot has a new thread.
+std::atomic<uint32_t> g_watched_gen[kMaxWatched];
+pthread_key_t g_unwatch_key;
+std::atomic<int> g_unwatch_key_state{0};  // 0 none, 1 creating, 2 ready
+
+void unwatchThread(void* value) {
+    const int i = static_cast<int>(reinterpret_cast<uintptr_t>(value)) - 1;
+    if (i < 0 || i >= kMaxWatched)
+        return;
+    g_watched_cpu_ns[i].store(0, std::memory_order_relaxed);
+    g_watched_gen[i].fetch_add(1, std::memory_order_release);
+    g_watched[i].thread.store(pthread_t{}, std::memory_order_release);
+}
+
+void setUnwatchOnExit(int index) {
+    int state = 0;
+    if (g_unwatch_key_state.compare_exchange_strong(state, 1)) {
+        pthread_key_create(&g_unwatch_key, unwatchThread);
+        g_unwatch_key_state.store(2, std::memory_order_release);
+    }
+    while (g_unwatch_key_state.load(std::memory_order_acquire) != 2)
+        sched_yield();
+    pthread_setspecific(g_unwatch_key, reinterpret_cast<void*>(static_cast<uintptr_t>(index) + 1));
+}
 
 void dumpHandler(int, siginfo_t*, void* context) {
     const pthread_t self = pthread_self();
@@ -427,9 +457,20 @@ extern "C" void ps4_watch_thread(const char* name) {
             return;
         }
     }
-    const int index = g_watched_count.fetch_add(1);
-    if (index >= kMaxWatched)
-        return;
+    // A slot an exited thread left, else a new one
+    int index = -1;
+    for (int i = 0; i < std::min(g_watched_count.load(), kMaxWatched) && index < 0; i++) {
+        pthread_t empty{};
+        if (g_watched_gen[i].load(std::memory_order_acquire) != 0 &&
+            g_watched[i].thread.compare_exchange_strong(empty, self))
+            index = i;
+    }
+    if (index < 0) {
+        index = g_watched_count.fetch_add(1);
+        if (index >= kMaxWatched)
+            return;
+    }
+    setUnwatchOnExit(index);
     snprintf(g_watched[index].name, sizeof(g_watched[index].name), "%s", name ? name : "?");
     // Up to and including this function's own return address (frame + 16): threads that register
     // first thing (e.g. the analytics reporter) sit within 256 bytes of their stack's top, and a
@@ -482,6 +523,8 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
     for (int i = 0; i < count; i++) {
         WatchedThread& t = g_watched[i];
         t.done.store(0);
+        if (t.thread.load() == pthread_t{})
+            continue;  // exited (slot free)
         if (pthread_kill(t.thread.load(), kSigDump) != 0) {
             snprintf(line, sizeof(line), "-- %s: signal failed (thread gone?)\n", t.name);
             writeLine(fd, line);
@@ -570,7 +613,64 @@ extern "C" double ps4_thread_cpu_seconds(int slot) {
 // busy threads report their own: ps4_thread_cpu_tick() in their loops stores the thread's CPU
 // time in its watched slot, at most every ~10 ms (rdtsc check; the clock read is a system call).
 namespace {
-std::atomic<uint64_t> g_watched_cpu_ns[kMaxWatched];
+// rpcs3: RPCS3's threads never call ps4_thread_cpu_tick, so the busy report was always empty. The
+// report asks them instead: SIGUSR2 makes the signalled thread read its own CPU clock into its slot.
+constexpr int kSigCpu = 31;  // SIGUSR2 (FreeBSD)
+std::atomic<uint64_t> g_signal_cpu_ns[kMaxWatched];
+std::atomic<int> g_signal_cpu_done[kMaxWatched];
+
+void cpuHandler(int, siginfo_t*, void*) {
+    const pthread_t self = pthread_self();
+    const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    for (int i = 0; i < count; i++) {
+        if (g_watched[i].thread.load(std::memory_order_relaxed) != self)
+            continue;
+        timespec ts;
+        if (clock_gettime(kThreadCpuClock, &ts) == 0)
+            g_signal_cpu_ns[i].store(static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + ts.tv_nsec,
+                                     std::memory_order_relaxed);
+        g_signal_cpu_done[i].store(1, std::memory_order_release);
+        return;
+    }
+}
+
+void installCpuHandler() {
+    static std::atomic<bool> installed{false};
+    if (installed.exchange(true))
+        return;
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    void (*handler)(int, siginfo_t*, void*) = cpuHandler;
+    memcpy(&action, &handler, sizeof(handler));
+    action.sa_flags = kSaSiginfo | kSaRestart;  // interrupted waits resume
+    sigemptyset(&action.sa_mask);
+    sigaction(kSigCpu, &action, nullptr);
+}
+
+// The CPU clocks of the watched threads that don't report their own: signal them all, then give
+// them up to 20 ms to answer (a thread that doesn't is left out of this report)
+void querySignalledCpu(int count, bool* asked) {
+    installCpuHandler();
+    for (int i = 0; i < count; i++) {
+        asked[i] = false;
+        if (g_watched_cpu_ns[i].load(std::memory_order_relaxed) != 0)
+            continue;
+        const pthread_t thread = g_watched[i].thread.load(std::memory_order_acquire);
+        if (thread == pthread_t{})
+            continue;  // exited (slot free)
+        g_signal_cpu_done[i].store(0, std::memory_order_relaxed);
+        asked[i] = pthread_kill(thread, kSigCpu) == 0;
+    }
+    const timespec pause = {0, 1000000};
+    for (int w = 0; w < 20; w++) {
+        bool all = true;
+        for (int i = 0; i < count && all; i++)
+            all = !asked[i] || g_signal_cpu_done[i].load(std::memory_order_acquire);
+        if (all)
+            break;
+        nanosleep(&pause, nullptr);
+    }
+}
 }  // namespace
 
 extern "C" void ps4_thread_cpu_tick() {
@@ -609,9 +709,21 @@ extern "C" void ps4_thread_busy_report(char* out, size_t size, int min_percent) 
     s_prev_wall = wall;
     int percents[kMaxWatched];
     const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    bool asked[kMaxWatched];
+    querySignalledCpu(count, asked);
+    static uint32_t s_prev_gen[kMaxWatched];
     for (int i = 0; i < count; i++) {
         percents[i] = -1;
+        // a new thread in this slot: its first reading is the baseline
+        if (const uint32_t gen = g_watched_gen[i].load(std::memory_order_acquire); gen != s_prev_gen[i]) {
+            s_prev_gen[i] = gen;
+            s_prev_cpu[i] = 0;
+        }
+        if (g_watched[i].thread.load(std::memory_order_acquire) == pthread_t{})
+            continue;
         uint64_t ns = g_watched_cpu_ns[i].load(std::memory_order_relaxed);
+        if (ns == 0 && asked[i] && g_signal_cpu_done[i].load(std::memory_order_acquire))
+            ns = g_signal_cpu_ns[i].load(std::memory_order_relaxed);
         if (ns == 0) {
             clockid_t clock;
             timespec cpu;
