@@ -2840,10 +2840,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..e07598388
+index 000000000..d5dc3112f
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1068 @@
+@@ -0,0 +1,1070 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3673,7 +3673,9 @@ index 000000000..e07598388
 +					wait_total / 20, wait_max, sleep_total / 20);
 +			}
 +
-+			// the high-resolution timer: used for short guest sleeps if a 200 us one takes under 600 us
++			// the high-resolution timer: measured (and logged) only. It worked (200 us -> ~230 us), but
++			// DMC4 then just polled more often (2,100 -> up to 7,600 sleeps/s), its main thread took twice
++			// the CPU and the frame rate didn't change (v01.52): not used.
 +			u64 hr_total = 0;
 +			bool hr_ok = true;
 +			for (int i = 0; i < 20 && hr_ok; i++)
@@ -3683,7 +3685,7 @@ index 000000000..e07598388
 +				hr_total += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 +			}
 +
-+			const bool use = hr_ok && hr_total / 20 < 600;
++			const bool use = false;
 +			g_hr_sleep_state = use ? 1 : 2;
 +			ps4_trace("sleep accuracy: high-resolution timer %s, asked 200 us -> %llu us on average: %s", hr_ok ? "works" : "FAILED",
 +				hr_total / 20, use ? "used for guest sleeps under 2 ms" : "not used");
