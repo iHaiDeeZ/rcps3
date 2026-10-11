@@ -773,6 +773,48 @@ index 018e9d11b..4e645fb00 100644
      set(THREADS_PREFER_PTHREAD_FLAG ON)
  endif()
  find_package(Threads REQUIRED)
+diff --git a/rpcs3/Emu/Cell/Modules/cellAudio.cpp b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
+index 2d857debd..9ecab9ab9 100644
+--- a/rpcs3/Emu/Cell/Modules/cellAudio.cpp
++++ b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
+@@ -1076,6 +1076,37 @@ void cell_audio_thread::operator()()
+ 				}
+ 			}
+ 
++#ifdef __ORBIS__
++			// PS4 (rpcs3): how the buffer and time stretching behave, every 10 s - God of War's sound
++			// stuttered with the output side never starved (v01.34): stretching switching speed?
++			{
++				static u64 s_stats_start = 0, s_periods = 0, s_changes = 0, s_low_periods = 0;
++				static f32 s_min_ratio = 1.0f, s_last_ratio = 1.0f, s_min_fill = 10.0f;
++				const f32 ratio = ringbuffer->get_frequency_ratio();
++				const f32 fill = enqueued_playtime / desired_duration_adjusted;
++				s_periods++;
++				s_changes += ratio != s_last_ratio;
++				s_last_ratio = ratio;
++				s_min_ratio = std::min(s_min_ratio, ratio);
++				s_min_fill = std::min(s_min_fill, fill);
++				s_low_periods += fill < 0.75f;
++
++				if (!s_stats_start)
++				{
++					s_stats_start = timestamp;
++				}
++				else if (timestamp - s_stats_start >= 10'000'000)
++				{
++					cellAudio.warning("PS4 stats: %u periods, buffer under 75%% of target in %u, lowest %.0f%%; speed changed %u times, slowest %.2f",
++						s_periods, s_low_periods, s_min_fill * 100, s_changes, s_min_ratio);
++					s_stats_start = timestamp;
++					s_periods = s_changes = s_low_periods = 0;
++					s_min_ratio = s_last_ratio = ratio;
++					s_min_fill = 10.0f;
++				}
++			}
++#endif
++
+ 			//  1.0 means exactly as desired
+ 			// <1.0 means not as full as desired
+ 			// >1.0 means more full than desired
 diff --git a/rpcs3/Emu/Cell/Modules/cellMic.h b/rpcs3/Emu/Cell/Modules/cellMic.h
 index 5f9eb7954..f6e3a4048 100644
 --- a/rpcs3/Emu/Cell/Modules/cellMic.h
@@ -2462,10 +2504,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..1c1cb882e
+index 000000000..214b9f187
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,923 @@
+@@ -0,0 +1,942 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3007,6 +3049,24 @@ index 000000000..1c1cb882e
 +		ps4_trace("defaults v5: multithreaded RSX off, relaxed ZCULL sync off (accurate DFMA stays off)");
 +	}
 +
++	// PS4 defaults v9: time stretching off (on since v3). God of War's sound kept stuttering with the
++	// output side never starved and no audio thread above 10% (v01.34): the stretching itself (speed
++	// changes through SoundTouch whenever the buffer dips under 75%) is the suspect. cellAudio logs
++	// "PS4 stats" every 10 s to show what the buffer does without it.
++	void apply_defaults_v9()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v9";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.audio.enable_time_stretching.set(false);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v9 written\n"));
++		ps4_trace("defaults v9: time stretching off");
++	}
++
 +	// PS4 defaults v8: PPU Threads 3 (RPCS3: 2, the PS3's hardware threads). RPCS3's HLE audio
 +	// decoders ("HLE ATRAC3plus decoder", one per stream - 8 in God of War's menu) run as emulated PPU
 +	// threads, so they queued for the two PPU slots behind the game's busy threads and the menu's and
@@ -3339,6 +3399,7 @@ index 000000000..1c1cb882e
 +	apply_defaults_v6();
 +	apply_defaults_v7();
 +	apply_defaults_v8();
++	apply_defaults_v9();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
