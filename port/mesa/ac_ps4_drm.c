@@ -1295,7 +1295,9 @@ ps4_check_tail(ac_drm_device *dev, struct amdgpu_bo *b, const char *when)
            last, sample);
 }
 
-/* All live buffers' tails (every 256 submissions; dev->lock held). */
+/* All live buffers' tails (dev->lock held), for hang and fault reports. No longer every 256
+ * submissions: the tails of VRAM buffers are write-combined, uncached for the CPU, and that took
+ * ~4% of RSX's thread in DMC4 (v01.49). Tails are still checked when a buffer is unmapped. */
 static void
 ps4_scan_tails(ac_drm_device *dev)
 {
@@ -2198,8 +2200,6 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
       return -EINVAL;
    }
 
-   if (seq % 256 == 0)
-      ps4_scan_tails(dev);
    ps4_run_deferred(dev);
 
    if (signal_chunk) {
@@ -2221,12 +2221,50 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
  * submitted so far (sceGnmSubmitAndFlipCommandBuffers: the flip happens when the GPU gets there).
  * `arg` comes back in sceVideoOutGetFlipStatus().flipArg once the flip is done. */
 int ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg);
+
+/* Where presenting spends its time, every 10 s in boot-trace.log: the flip call, SubmitDone, the
+ * GPU's busy share (end-of-pipe timestamps) and how many submissions it was behind at each flip.
+ * (DMC4 v01.49: RSX blocked ~7 ms per frame in here while the GPU looked idle at submits.) */
+static struct {
+   int64_t since_ns, flip_ns, done_ns, slot_ns;
+   uint64_t flips, backlog, busy0, span0;
+} s_flip_stats;
+
+static void
+ps4_flip_stats_report(int64_t now)
+{
+   if (!s_flip_stats.since_ns) {
+      s_flip_stats.since_ns = now;
+      return;
+   }
+   const int64_t span = now - s_flip_stats.since_ns;
+   if (span < 10000000000ll)
+      return;
+   uint64_t busy, gspan;
+   ac_ps4_get_gpu_busy(&busy, &gspan);
+   const uint64_t db = busy - s_flip_stats.busy0, ds = gspan - s_flip_stats.span0;
+   const double n = s_flip_stats.flips ? (double)s_flip_stats.flips : 1.0;
+   char line[240];
+   snprintf(line, sizeof(line),
+            "flips: %.1f/s; per flip: SubmitAndFlip %.2f ms, SubmitDone %.2f ms, slot wait %.2f ms, "
+            "GPU %.1f submissions behind; GPU busy %.0f%%",
+            s_flip_stats.flips * 1e9 / span, s_flip_stats.flip_ns / 1e6 / n, s_flip_stats.done_ns / 1e6 / n,
+            s_flip_stats.slot_ns / 1e6 / n, s_flip_stats.backlog / n, ds ? db * 100.0 / ds : 0.0);
+   ps4_boot_trace(line);
+   s_flip_stats.since_ns = now;
+   s_flip_stats.flips = s_flip_stats.backlog = 0;
+   s_flip_stats.flip_ns = s_flip_stats.done_ns = s_flip_stats.slot_ns = 0;
+   s_flip_stats.busy0 = busy;
+   s_flip_stats.span0 = gspan;
+}
+
 int
 ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg)
 {
    ac_drm_device *dev = ps4_fault_dev;
    if (!dev || !dev->submit_and_flip || !dev->flip_ibs)
       return -1;
+   const int64_t t_start = os_time_get_nano();
    enum { FLIP_IB_DW = 128 };
    STATIC_ASSERT(ARRAY_SIZE(dev->flip_seq) * FLIP_IB_DW * 4 <= PS4_PAGE);
 
@@ -2244,6 +2282,7 @@ ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg)
       ps4_wait_seq(dev, wait, INT64_MAX);
       simple_mtx_lock(&dev->lock);
    }
+   s_flip_stats.backlog += dev->last_seq - ps4_completed(dev);
    const uint64_t seq = ++dev->last_seq;
    uint32_t *ib = dev->flip_ibs + slot * FLIP_IB_DW, *cs = ib;
    cs = ps4_emit_eop(cs, (uintptr_t)dev->fence, seq, dev->eop_queue != NULL);
@@ -2258,8 +2297,15 @@ ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg)
    uint32_t dcb_size[1] = {(uint32_t)(cs - ib) * 4};
    void *ccb[1] = {NULL};
    uint32_t ccb_size[1] = {0};
+   const int64_t t_flip = os_time_get_nano();
    const int r = dev->submit_and_flip(1, dcb, dcb_size, ccb, ccb_size, video, buffer, mode, arg);
+   const int64_t t_flipped = os_time_get_nano();
    dev->submit_done();
+   const int64_t t_done = os_time_get_nano();
+   s_flip_stats.slot_ns += t_flip - t_start;
+   s_flip_stats.flip_ns += t_flipped - t_flip;
+   s_flip_stats.done_ns += t_done - t_flipped;
+   s_flip_stats.flips++;
    if (r) {
       dev->last_seq--;
       static unsigned logged;
@@ -2276,6 +2322,7 @@ ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg)
       ps4_run_deferred(dev);
    }
    simple_mtx_unlock(&dev->lock);
+   ps4_flip_stats_report(t_done);
    return r;
 }
 

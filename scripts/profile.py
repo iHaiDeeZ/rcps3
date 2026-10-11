@@ -39,7 +39,17 @@ threads = collections.OrderedDict()  # name -> Counter of keys, total samples
 waits = collections.OrderedDict()    # name -> Counter of call chains (samples in system libraries)
 current = None
 wait_thread = None
+# PROFILE_WINDOW=from-to (seconds): only the samples taken then
+import os
+window = [float(x) for x in os.environ.get("PROFILE_WINDOW", "0-1e9").split("-")]
+in_window = True
 for line in open(log, errors="replace"):
+    m = re.match(r"== ([\d.]+) s, ", line)
+    if m:
+        in_window = window[0] <= float(m.group(1)) <= window[1]
+    if not in_window:
+        current = wait_thread = None
+        continue
     m = re.match(r"-- waits of (.+?): (\d+) samples", line)
     if m:
         wait_thread = m.group(1)
