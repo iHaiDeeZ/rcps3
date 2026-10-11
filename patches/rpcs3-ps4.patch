@@ -1725,10 +1725,10 @@ index 6d9e4e939..bb8c3f577 100644
  		return std::make_shared<xinput_pad_handler>();
 diff --git a/rpcs3/ps4/CMakeLists.txt b/rpcs3/ps4/CMakeLists.txt
 new file mode 100644
-index 000000000..6675f673a
+index 000000000..539cbc4b4
 --- /dev/null
 +++ b/rpcs3/ps4/CMakeLists.txt
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +# rpcs3: RPCS3 on PS4 homebrew. Built with the rpcs3 toolchain (toolchain/ps4-rpcs3.cmake,
 +# ps4-love-style.cmake: PS4_RUNTIME_SOURCES, ps4_link_mesa, ps4_add_eboot).
 +
@@ -1748,6 +1748,7 @@ index 000000000..6675f673a
 +    ps4_firmware.cpp
 +    ps4_gs_frame.cpp
 +    ps4_pad_handler.cpp
++    ps4_save_dialog.cpp
 +    ps4_stubs.cpp
 +    ps4_terminate.cpp
 +    ps4_tls_init.c
@@ -2576,10 +2577,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..214b9f187
+index 000000000..f51ee7abb
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,942 @@
+@@ -0,0 +1,978 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2591,6 +2592,7 @@ index 000000000..214b9f187
 +#include "ps4_platform.h"
 +#include "ps4_gs_frame.h"
 +#include "ps4_audio_backend.h"
++#include "ps4_save_dialog.h"
 +
 +#include "rpcs3qt/localized_emu.h"
 +
@@ -2965,7 +2967,7 @@ index 000000000..214b9f187
 +		// Native (RSX overlay) dialogs: RPCS3 draws them itself when these return nothing
 +		g_emu_callbacks.get_msg_dialog                 = []() -> std::shared_ptr<MsgDialogBase> { return {}; };
 +		g_emu_callbacks.get_osk_dialog                 = []() -> std::shared_ptr<OskDialogBase> { return {}; };
-+		g_emu_callbacks.get_save_dialog                = []() -> std::unique_ptr<SaveDialogBase> { return {}; };
++		g_emu_callbacks.get_save_dialog                = []() -> std::unique_ptr<SaveDialogBase> { return std::make_unique<ps4_save_dialog>(); };
 +		g_emu_callbacks.get_sendmessage_dialog         = []() -> std::shared_ptr<SendMessageDialogBase> { return {}; };
 +		g_emu_callbacks.get_recvmessage_dialog         = []() -> std::shared_ptr<RecvMessageDialogBase> { return {}; };
 +		g_emu_callbacks.get_trophy_notification_dialog = []() -> std::unique_ptr<TrophyNotificationBase> { return {}; };
@@ -3308,6 +3310,40 @@ index 000000000..214b9f187
 +
 +	// Every 5 s a line in boot-trace.log: frames presented, free memory, and each named thread at
 +	// 10% or more
++	// How late the PS4 wakes a sleeping thread: RPCS3's timed wait (thread_ctrl::wait_for, what a
++	// game's sys_timer_usleep uses with Sleep Timers Accuracy "As Host") and a plain sleep, for a few
++	// requested lengths. God of War's main thread spends most of its waiting in short usleeps (v01.39)
++	void measure_sleep_accuracy()
++	{
++		// A named_thread: thread_ctrl::wait_for needs RPCS3's thread object (never destroyed: it ends
++		// by itself after a few seconds)
++		new named_thread<std::function<void()>>("Sleep Accuracy", []
++		{
++			std::this_thread::sleep_for(std::chrono::seconds(3));
++
++			for (const u64 us : {50ull, 200ull, 1000ull, 5000ull})
++			{
++				u64 wait_total = 0, sleep_total = 0, wait_max = 0;
++
++				for (int i = 0; i < 20; i++)
++				{
++					auto t0 = std::chrono::steady_clock::now();
++					thread_ctrl::wait_for(us);
++					const u64 w = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
++					wait_total += w;
++					wait_max = std::max(wait_max, w);
++
++					t0 = std::chrono::steady_clock::now();
++					std::this_thread::sleep_for(std::chrono::microseconds(us));
++					sleep_total += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
++				}
++
++				ps4_trace("sleep accuracy: asked %llu us -> timed wait %llu us on average (max %llu), plain sleep %llu us", us,
++					wait_total / 20, wait_max, sleep_total / 20);
++			}
++		});
++	}
++
 +	void start_perf_monitor()
 +	{
 +		std::thread([]
@@ -3480,6 +3516,7 @@ index 000000000..214b9f187
 +	// (installing them all at start showed nothing on screen for minutes - God of War's crashed it, v01.19)
 +
 +	start_perf_monitor();
++	measure_sleep_accuracy();
 +
 +	// What to run: a game from launch.txt, else Big Picture mode (the game list)
 +	if (const std::string target = take_launch_target(); !target.empty())
@@ -4118,6 +4155,83 @@ index 000000000..c487eed81
 +extern "C" void ps4_heap_trim(); // port/ps4_runtime.cpp: give back empty overflow heaps
 +extern "C" size_t ps4_heap_in_use_mib(int* overflow_heaps); // port/ps4_runtime.cpp
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
+diff --git a/rpcs3/ps4/ps4_save_dialog.cpp b/rpcs3/ps4/ps4_save_dialog.cpp
+new file mode 100644
+index 000000000..4b869c766
+--- /dev/null
++++ b/rpcs3/ps4/ps4_save_dialog.cpp
+@@ -0,0 +1,54 @@
++// rpcs3: the save data list for games (cellSaveDataListLoad2 / ListSave2 / ListDelete...) on the PS4.
++// The desktop's save_data_dialog (rpcs3qt/save_data_dialog.cpp) shows RPCS3's native overlay list,
++// falling back to a Qt window; without any dialog RPCS3 answers "cancelled", so God of War could
++// neither load nor save (v01.39). This is the desktop's native-overlay part, without the Qt fallback.
++#include "stdafx.h"
++#include "ps4_save_dialog.h"
++
++#include "Emu/Cell/Modules/cellSysutil.h"
++#include "Emu/RSX/Overlays/overlay_manager.h"
++#include "Emu/RSX/Overlays/overlay_save_dialog.h"
++
++LOG_CHANNEL(cellSaveData);
++
++s32 ps4_save_dialog::ShowSaveDataList(const std::string& base_dir, std::vector<SaveDataEntry>& save_entries, s32 focused, u32 op,
++	vm::ptr<CellSaveDataListSet> listSet, bool enable_overlay)
++{
++	cellSaveData.notice("ShowSaveDataList(save_entries=%d, focused=%d, op=0x%x, listSet=*0x%x, enable_overlay=%d)", save_entries.size(),
++		focused, op, listSet, enable_overlay);
++
++	const bool use_end = sysutil_send_system_cmd(CELL_SYSUTIL_DRAWING_BEGIN, 0) >= 0;
++
++	if (!use_end)
++	{
++		cellSaveData.error("ShowSaveDataList(): Not able to notify DRAWING_BEGIN callback because one has already been sent!");
++	}
++
++	s32 result = -2; // cancelled, if no list can be shown
++
++	if (auto manager = g_fxo->try_get<rsx::overlays::display_manager>())
++	{
++		result = manager->create<rsx::overlays::save_dialog>()->show(base_dir, save_entries, focused, op, listSet, enable_overlay);
++
++		if (result == rsx::overlays::user_interface::selection_code::error)
++		{
++			cellSaveData.error("ShowSaveDataList: the native save data list failed");
++			result = -2;
++		}
++		else
++		{
++			cellSaveData.notice("ShowSaveDataList: selection %d", result);
++		}
++	}
++	else
++	{
++		cellSaveData.error("ShowSaveDataList: no overlay manager");
++	}
++
++	if (use_end)
++	{
++		sysutil_send_system_cmd(CELL_SYSUTIL_DRAWING_END, 0);
++	}
++
++	return result;
++}
+diff --git a/rpcs3/ps4/ps4_save_dialog.h b/rpcs3/ps4/ps4_save_dialog.h
+new file mode 100644
+index 000000000..fa2ff4998
+--- /dev/null
++++ b/rpcs3/ps4/ps4_save_dialog.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include "Emu/Cell/Modules/cellSaveData.h"
++
++// rpcs3: games' save data lists, in RPCS3's native overlay (ps4_save_dialog.cpp)
++class ps4_save_dialog final : public SaveDialogBase
++{
++public:
++	s32 ShowSaveDataList(const std::string& base_dir, std::vector<SaveDataEntry>& save_entries, s32 focused, u32 op,
++		vm::ptr<CellSaveDataListSet> listSet, bool enable_overlay) override;
++};
 diff --git a/rpcs3/ps4/ps4_stubs.cpp b/rpcs3/ps4/ps4_stubs.cpp
 new file mode 100644
 index 000000000..65cc4a4eb
