@@ -294,7 +294,7 @@ index 962f347bf..8ee964fc7 100644
  #if 0
  	static const struct tmp_perf_map
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..098c64adb 100644
+index 322333c11..c70628f1c 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,20 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -450,7 +450,7 @@ index 322333c11..098c64adb 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -2846,8 +2920,54 @@ void thread_base::initialize(void (*error_cb)())
+@@ -2846,8 +2920,56 @@ void thread_base::initialize(void (*error_cb)())
  	set_name(thread_ctrl::get_name_cached());
  }
  
@@ -492,7 +492,9 @@ index 322333c11..098c64adb 100644
 +	// The sampling profiler (port/ps4_sampler.cpp, on with /data/rpcs3/profile.txt): the graphics
 +	// thread and the game's main PPU thread, the two that set the frame rate (God of War: 75-85%
 +	// and 50-95%). Its thread table keeps the name pointer: a copy that lives on.
-+	if (name == "rsx::thread" || name.starts_with("PPU[0x1000000]"))
++	// The emulated SPUs too (the first ones to start; the profiler keeps 12 threads): God of War's
++	// main thread mostly sleeps polling - for SPU jobs? (v01.38)
++	if (name == "rsx::thread" || name.starts_with("PPU[0x1000000]") || name.starts_with("SPU["))
 +	{
 +		static thread_local bool s_registered = false;
 +		if (!s_registered)
@@ -505,7 +507,7 @@ index 322333c11..098c64adb 100644
  #ifdef _WIN32
  	if (SetThreadDescriptionImport)
  	{
-@@ -3267,6 +3387,14 @@ thread_base::~thread_base() noexcept
+@@ -3267,6 +3389,14 @@ thread_base::~thread_base() noexcept
  		pthread_join(reinterpret_cast<pthread_t>(m_thread.load()), nullptr);
  #endif
  	}
@@ -520,7 +522,7 @@ index 322333c11..098c64adb 100644
  }
  
  bool thread_base::join(bool dtor) const
-@@ -3429,6 +3557,14 @@ void thread_base::exec()
+@@ -3429,6 +3559,14 @@ void thread_base::exec()
  
  void thread_ctrl::set_name(std::string name)
  {
@@ -535,7 +537,7 @@ index 322333c11..098c64adb 100644
  	ensure(g_tls_this_thread);
  	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
  	g_tls_this_thread->set_name(std::move(name));
-@@ -3843,6 +3979,15 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3843,6 +3981,15 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -551,7 +553,7 @@ index 322333c11..098c64adb 100644
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +4019,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +4021,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -561,7 +563,7 @@ index 322333c11..098c64adb 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +4048,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +4050,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -579,7 +581,7 @@ index 322333c11..098c64adb 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4111,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4113,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -595,7 +597,7 @@ index 322333c11..098c64adb 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4173,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4175,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
