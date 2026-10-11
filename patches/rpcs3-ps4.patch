@@ -1551,6 +1551,26 @@ index c1db90ad0..2bb2c693f 100644
  	{
  		switch (status)
  		{
+diff --git a/rpcs3/Emu/RSX/VK/vkutils/descriptors.h b/rpcs3/Emu/RSX/VK/vkutils/descriptors.h
+index e169caaa4..fdeae0d86 100644
+--- a/rpcs3/Emu/RSX/VK/vkutils/descriptors.h
++++ b/rpcs3/Emu/RSX/VK/vkutils/descriptors.h
+@@ -95,7 +95,15 @@ namespace vk
+ 
+ 	class descriptor_set
+ 	{
++#ifdef __ORBIS__
++		// PS4 (rpcs3): every shader program owns one of these and reserves its pools on first use -
++		// 16,448 entries were ~0.9 MiB per program, and DMC4 kept compiling programs until the heap ran
++		// out (~3 MiB/s, RSX "Verification failed" at ~9 min, v01.45 heap profile). 1,024 is ~58 KiB;
++		// queued writes just flush sooner.
++		static constexpr size_t max_cache_size = 1024;
++#else
+ 		static constexpr size_t max_cache_size = 16384;
++#endif
+ 		static constexpr size_t max_overflow_size = 64;
+ 		static constexpr size_t m_pool_size = max_cache_size + max_overflow_size;
+ 
 diff --git a/rpcs3/Emu/RSX/VK/vkutils/instance.cpp b/rpcs3/Emu/RSX/VK/vkutils/instance.cpp
 index e59c24948..5c43bce80 100644
 --- a/rpcs3/Emu/RSX/VK/vkutils/instance.cpp
