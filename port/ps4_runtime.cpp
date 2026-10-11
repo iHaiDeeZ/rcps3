@@ -275,8 +275,11 @@ inline mspace getHeap() {
 // minutes in, then a frozen exit). Each heap counts the bytes its live chunks hold; one that is
 // empty for a while is unmapped and its direct memory released (ps4_heap_trim, every 5 s).
 // Allocations and frees pin the heap they use, so it is never unmapped under them.
-constexpr int MAX_OVERFLOW = 4;
-constexpr size_t DIRECT_RESERVE = 384 * MB;
+// rpcs3: 6 heaps, 192 MiB kept back: booting the PS3 system menu (vsh.self) compiles the whole
+// firmware and one burst took two more heaps in 2 s, then the 384 MiB reserve stopped a fourth
+// and LLVM aborted (v01.42). No game runs while the firmware compiles.
+constexpr int MAX_OVERFLOW = 6;
+constexpr size_t DIRECT_RESERVE = 192 * MB;
 mspace g_overflow[MAX_OVERFLOW] = {};  // nullptr: slot free (never used, or released)
 uintptr_t g_overflowBase[MAX_OVERFLOW] = {};
 size_t g_overflowSize[MAX_OVERFLOW] = {};
@@ -422,8 +425,9 @@ __attribute__((tls_model("initial-exec"))) thread_local int64_t t_heapDelta = 0;
 constexpr int64_t kSampleBytes = 256 * 1024;
 constexpr int kSamplePcs = 8;
 constexpr int kLiveSlots = 1 << 15;
-constexpr int kMaxSites = 16384;  // was 2048: full long before a leak's sites appeared (DMC4)
-constexpr int kSiteSlots = 32768;  // hash index into g_sites
+constexpr int kMaxSites = 32768;  // was 2048, then 16384: both full long before a leak's sites appeared (DMC4)
+constexpr int kSiteSlots = 65536;  // hash index into g_sites
+constexpr int kSiteKeyPcs = 4;     // a site is its first 4 addresses (the deeper ones were often stale stack values)
 constexpr uintptr_t kTombstone = 1;
 struct LiveSample {
     std::atomic<uintptr_t> ptr;
@@ -461,7 +465,7 @@ void recordSample(const void* p, uint32_t weight_kib) {
     // the site: found through a hash of its addresses (a linear search of 16,384 sites per sample
     // was too slow)
     uint64_t hash = 0xcbf29ce484222325ull;
-    for (int k = 0; k < kSamplePcs; k++)
+    for (int k = 0; k < kSiteKeyPcs; k++)
         hash = (hash ^ pcs[k]) * 0x100000001b3ull;
     int site = -1;
     for (uint32_t probe = 0, h = static_cast<uint32_t>(hash >> 40) & (kSiteSlots - 1); probe < kSiteSlots;
@@ -475,7 +479,7 @@ void recordSample(const void* p, uint32_t weight_kib) {
             }
             break;
         }
-        if (memcmp(g_sites[index].pcs, pcs, sizeof(pcs)) == 0) {
+        if (memcmp(g_sites[index].pcs, pcs, sizeof(pcs[0]) * kSiteKeyPcs) == 0) {
             site = index;
             break;
         }

@@ -1157,25 +1157,10 @@ index c7346061a..77eb095d0 100644
  
  		if (getifaddrs(&ifap) == 0)
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
-index 100d27d98..ebeff8ff8 100644
+index 100d27d98..8cd992e45 100644
 --- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
 +++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
-@@ -112,8 +112,14 @@ namespace rsx
- 				// Parse directories
- 				m_game_enumeration.parse_directories();
- 
-+#ifndef __ORBIS__
- 				// Add VFS entry
- 				m_game_enumeration.add_vfs_entry();
-+#else
-+				// PS4 (rpcs3): no PS3 system menu (vsh.self) tile - booting it compiles the whole firmware,
-+				// ~25 minutes and more memory than the PS4 has (it aborted, v01.42), and it was picked by
-+				// mistake instead of a game
-+#endif
- 
- 				// Remove duplicate entries
- 				m_game_enumeration.remove_duplicates();
-@@ -388,6 +394,16 @@ namespace rsx
+@@ -388,6 +388,16 @@ namespace rsx
  		{
  			std::lock_guard lock(m_mutex);
  
