@@ -907,6 +907,46 @@ index d6471ab00..d185d0b7d 100644
  		AVDictionary* opts = nullptr;
  
  		std::lock_guard lock(g_mutex_avcodec_open2);
+diff --git a/rpcs3/Emu/Cell/lv2/lv2.cpp b/rpcs3/Emu/Cell/lv2/lv2.cpp
+index 0308fb5d1..729d646d1 100644
+--- a/rpcs3/Emu/Cell/lv2/lv2.cpp
++++ b/rpcs3/Emu/Cell/lv2/lv2.cpp
+@@ -2232,6 +2232,27 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
+ #endif
+ 		// TODO: Tune for other non windows operating sytems
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): the kernel wakes sleepers on a 1 ms tick - a 50 or 200 us sleep took 1,000 us
++		// (measured, v01.40). Games polling with short usleeps (God of War's main thread, between
++		// frames) lost a millisecond each time, missed screen refreshes and their sound stuttered.
++		// Sleep only to ~1.5 ms before the deadline; the rest is yielded away, precisely.
++		if (is_usleep || g_cfg.core.sleep_timers_accuracy == sleep_timers_accuracy_level::_all_timers)
++		{
++			if (remaining > 2500)
++			{
++				wait_for(remaining - 1500);
++			}
++			else
++			{
++				std::this_thread::yield();
++			}
++		}
++		else
++		{
++			wait_for(remaining);
++		}
++#else
+ 		if (g_cfg.core.sleep_timers_accuracy < (is_usleep ? sleep_timers_accuracy_level::_usleep : sleep_timers_accuracy_level::_all_timers))
+ 		{
+ 			wait_for(remaining);
+@@ -2270,6 +2291,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
+ 				std::this_thread::yield();
+ 			}
+ 		}
++#endif
+ 
+ 		passed = get_system_time() - start_time;
+ 	}
 diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
 index 10ac8aa83..dd24f1e06 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
