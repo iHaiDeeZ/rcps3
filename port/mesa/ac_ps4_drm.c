@@ -2220,6 +2220,33 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
 /* Present without the CPU waiting: queues a flip of VideoOut buffer `buffer` behind everything
  * submitted so far (sceGnmSubmitAndFlipCommandBuffers: the flip happens when the GPU gets there).
  * `arg` comes back in sceVideoOutGetFlipStatus().flipArg once the flip is done. */
+/* For a flip made by the CPU once the GPU is done (rpcs3's flip thread, ps4_vulkan.cpp): the
+ * sequence number of everything submitted so far, and a wait for it. sceGnmSubmitAndFlip blocked
+ * the caller until the GPU had finished the frame (~6 ms a frame in DMC4 gameplay, v01.50: the GPU
+ * busy 20%, RSX's thread waiting instead of preparing the next frame). */
+uint64_t ac_ps4_submitted_seq(void);
+uint64_t
+ac_ps4_submitted_seq(void)
+{
+   ac_drm_device *dev = ps4_fault_dev;
+   if (!dev)
+      return 0;
+   simple_mtx_lock(&dev->lock);
+   const uint64_t seq = dev->last_seq;
+   simple_mtx_unlock(&dev->lock);
+   return seq;
+}
+
+int ac_ps4_wait_seq(uint64_t seq);
+int
+ac_ps4_wait_seq(uint64_t seq)
+{
+   ac_drm_device *dev = ps4_fault_dev;
+   if (!dev)
+      return -1;
+   return ps4_wait_seq(dev, seq, INT64_MAX) ? 0 : -1;
+}
+
 int ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg);
 
 /* Where presenting spends its time, every 10 s in boot-trace.log: the flip call, SubmitDone, the

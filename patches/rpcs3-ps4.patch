@@ -4571,10 +4571,10 @@ index 000000000..06e1f2888
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..97c0da14e
+index 000000000..839299543
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
-@@ -0,0 +1,748 @@
+@@ -0,0 +1,867 @@
 +// rpcs3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
@@ -4595,9 +4595,13 @@ index 000000000..97c0da14e
 +#include <orbis/libkernel.h>
 +
 +#include <algorithm>
++#include <atomic>
 +#include <chrono>
++#include <condition_variable>
 +#include <cstring>
++#include <deque>
 +#include <mutex>
++#include <thread>
 +#include <vector>
 +
 +LOG_CHANNEL(ps4_vk_log, "PS4VK");
@@ -4606,6 +4610,9 @@ index 000000000..97c0da14e
 +extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_common_GetDeviceProcAddr(VkDevice device, const char* name);
 +// port/mesa/ac_ps4_drm.c: queues a VideoOut flip behind the submitted GPU work (GPU-side flip)
 +extern "C" int ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg);
++// port/mesa/ac_ps4_drm.c: the sequence number of all GPU work submitted so far, and a wait for it
++extern "C" uint64_t ac_ps4_submitted_seq(void);
++extern "C" int ac_ps4_wait_seq(uint64_t seq);
 +
 +namespace
 +{
@@ -4642,6 +4649,8 @@ index 000000000..97c0da14e
 +	// (Big Picture -> game -> back to Big Picture) found its index range taken - 0x80290010 - and the
 +	// app crashed (v01.17)
 +	std::vector<int> s_stale_buffer_sets;
++
++	void wait_flips_queued();
 +
 +	void release_stale_buffer_sets()
 +	{
@@ -5040,6 +5049,7 @@ index 000000000..97c0da14e
 +
 +		std::lock_guard lock(s_mutex);
 +		device_fn<PFN_vkDeviceWaitIdle>(device, "vkDeviceWaitIdle")(device);
++		wait_flips_queued();
 +
 +		// Not while VideoOut still has this swapchain's flips queued or one of its images on screen:
 +		// its images are freed below and the memory goes to the next device (Big Picture -> game).
@@ -5079,6 +5089,105 @@ index 000000000..97c0da14e
 +		std::memcpy(images, sc->images, n * sizeof(VkImage));
 +		*count = n;
 +		return n < sc->image_count ? VK_INCOMPLETE : VK_SUCCESS;
++	}
++
++	// The flip thread. sceGnmSubmitAndFlipCommandBuffers (a GPU-side flip queued behind the frame)
++	// blocked its caller until the GPU had finished the frame: in DMC4 gameplay RSX's thread lost
++	// ~6 ms of every ~28 ms frame there while the GPU was busy only ~20% of the time (v01.50) - the
++	// CPU and GPU took turns. Now presenting only queues the flip: this thread waits for the frame's
++	// GPU work (its submission number) and then flips on the CPU (sceVideoOutSubmitFlip, which
++	// doesn't wait). Flips stay in order; the image reuse wait (wait_image_off_screen) counts them
++	// as they complete, as before.
++	struct flip_request
++	{
++		u64 seq;
++		u32 buffer;
++		u32 mode;
++		s64 arg;
++	};
++
++	std::mutex s_flip_mutex;
++	std::condition_variable s_flip_cv;
++	std::condition_variable s_flip_idle_cv;
++	std::deque<flip_request> s_flip_requests;
++	bool s_flip_busy = false;
++	bool s_flip_thread_started = false;
++	std::atomic<u64> s_flip_gpu_wait_ns{0};
++	std::atomic<u32> s_flips_refused{0};
++
++	[[noreturn]] void flip_thread_loop()
++	{
++		// mostly asleep; above the emulation's threads so a finished frame goes on screen at once
++		using set_prio_fn = s32 (*)(OrbisPthread, int);
++		reinterpret_cast<set_prio_fn>(&scePthreadSetprio)(scePthreadSelf(), 450);
++
++		std::unique_lock lock(s_flip_mutex);
++		while (true)
++		{
++			s_flip_cv.wait(lock, [] { return !s_flip_requests.empty(); });
++			const flip_request request = s_flip_requests.front();
++			s_flip_requests.pop_front();
++			s_flip_busy = true;
++			lock.unlock();
++
++			const auto t0 = std::chrono::steady_clock::now();
++			ac_ps4_wait_seq(request.seq);
++			s_flip_gpu_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++
++			// VideoOut refuses a flip while its queue is full: wait for a flip to finish and retry
++			int r = -1;
++			for (int tries = 0; tries < 20; tries++)
++			{
++				r = sceVideoOutSubmitFlip(s_video, static_cast<int>(request.buffer), request.mode, request.arg);
++				if (r >= 0)
++				{
++					break;
++				}
++
++				OrbisKernelEvent ev;
++				int got = 0;
++				OrbisKernelUseconds timeout = 2000;
++				sceKernelWaitEqueue(s_flip_queue, &ev, 1, &got, &timeout);
++			}
++
++			if (r < 0)
++			{
++				static u32 logged = 0;
++				if (logged++ < 8)
++				{
++					ps4_vk_log.error("flip of buffer %u failed: 0x%x", request.buffer, r);
++				}
++
++				s_flips_refused++;
++			}
++
++			lock.lock();
++			s_flip_busy = false;
++			if (s_flip_requests.empty())
++			{
++				s_flip_idle_cv.notify_all();
++			}
++		}
++	}
++
++	void queue_flip(const flip_request& request)
++	{
++		std::lock_guard lock(s_flip_mutex);
++		if (!s_flip_thread_started)
++		{
++			s_flip_thread_started = true;
++			std::thread(flip_thread_loop).detach();
++		}
++
++		s_flip_requests.push_back(request);
++		s_flip_cv.notify_one();
++	}
++
++	// Every queued flip handed to VideoOut
++	void wait_flips_queued()
++	{
++		std::unique_lock lock(s_flip_mutex);
++		s_flip_idle_cv.wait(lock, [] { return s_flip_requests.empty() && !s_flip_busy; });
 +	}
 +
 +	// present statistics, logged every 10 s
@@ -5142,9 +5251,11 @@ index 000000000..97c0da14e
 +			return;
 +		}
 +
-+		ps4_vk_log.notice("%.1f flips/s, acquire waits %.0f ms/s, %u timeouts, flipArg %lld of %llu submitted",
++		ps4_vk_log.notice("%.1f flips/s, acquire waits %.0f ms/s, %u timeouts, flipArg %lld of %llu submitted; flip thread waited %.2f ms "
++			"per flip for the GPU, %u flips refused",
 +			s_stats.flips / secs, s_stats.wait_ns / 1e6 / secs, s_stats.timeouts, static_cast<long long>(s_stats.last_flip_arg),
-+			static_cast<unsigned long long>(s_flips_submitted));
++			static_cast<unsigned long long>(s_flips_submitted),
++			s_stats.flips ? s_flip_gpu_wait_ns.exchange(0) / 1e6 / s_stats.flips : 0.0, s_flips_refused.exchange(0));
 +		s_stats.start = now;
 +		s_stats.flips = 0;
 +		s_stats.wait_ns = 0;
@@ -5207,8 +5318,16 @@ index 000000000..97c0da14e
 +				}
 +			}
 +
-+			// the flip goes to the GPU behind the frame's commands: no CPU wait for the GPU or vblank
-+			int r = ac_ps4_submit_flip(s_video, buffer, sc->flip_mode, arg);
++			// the flip thread flips once the GPU has done everything submitted so far (the frame):
++			// no wait here (see flip_thread_loop)
++			const u64 seq = ac_ps4_submitted_seq();
++			int r = -1;
++			if (seq)
++			{
++				queue_flip({seq, buffer, sc->flip_mode, arg});
++				r = 0;
++			}
++
 +			const bool gpu_flip = r == 0;
 +			if (!gpu_flip)
 +			{
@@ -5229,7 +5348,7 @@ index 000000000..97c0da14e
 +				if (s_flips_submitted <= 3)
 +				{
 +					ps4_trace("vulkan: flip %llu of buffer %u (%s)", static_cast<unsigned long long>(s_flips_submitted), buffer,
-+						gpu_flip ? "GPU-side" : "CPU wait");
++						gpu_flip ? "flip thread" : "CPU wait");
 +				}
 +			}
 +
