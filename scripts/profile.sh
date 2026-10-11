@@ -12,4 +12,5 @@ OUT="$PS4_BUILD_ROOT/logs"
 mkdir -p "$OUT"
 curl -s --max-time 60 -o "$OUT/samples.log" "$HOST/data/rpcs3/samples.log"
 echo "== profile from $(basename "$ELF")"
-python3 "$HERE/profile.py" "$OUT/samples.log" "$ELF" "${2:-25}"
+curl -s --max-time 120 -o "$OUT/jit.map" "$HOST/data/rpcs3/jit.map" || true
+python3 "$HERE/profile.py" "$OUT/samples.log" "$ELF" "${2:-25}" "$OUT/jit.map"

@@ -1,7 +1,9 @@
 # Reads the profiler's samples.log (port/ps4_sampler.cpp; Crema: Diagnostics > Profiler) and
 # prints, per sampled thread, where its time went over the whole run: eboot functions (named by
 # llvm-symbolizer from the build's ELF), translated game code ("JIT") and system libraries.
-#   python3 profile.py samples.log app.elf [top]
+#   python3 profile.py samples.log app.elf [top] [jit.map]
+# rpcs3: jit.map (written while profiling: "address size name" per compiled function) names the
+# translated game code - PPU functions by their PS3 address (__0x...).
 import collections
 import re
 import subprocess
@@ -9,6 +11,29 @@ import sys
 
 log, elf = sys.argv[1], sys.argv[2]
 top = int(sys.argv[3]) if len(sys.argv) > 3 else 25
+
+jit_funcs = []  # (start, end, name), sorted
+if len(sys.argv) > 4:
+    import bisect
+    for line in open(sys.argv[4], errors="replace"):
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            try:
+                start, size = int(parts[0], 16), int(parts[1], 16)
+            except ValueError:
+                continue
+            jit_funcs.append((start, start + size, parts[2].strip()))
+    jit_funcs.sort()
+    jit_starts = [f[0] for f in jit_funcs]
+
+def jit_name(address):
+    if not jit_funcs:
+        return "[translated game code]"
+    a = int(address, 16)
+    i = bisect.bisect_right(jit_starts, a) - 1
+    if i >= 0 and a < jit_funcs[i][1]:
+        return "jit " + jit_funcs[i][2]
+    return "[translated game code, unnamed]"
 
 threads = collections.OrderedDict()  # name -> Counter of keys, total samples
 current = None
@@ -39,7 +64,7 @@ if addresses:
 for name, (counter, total) in threads.items():
     functions = collections.Counter()
     for (kind, address), percent in counter.items():
-        key = names.get(address, "??") if kind == "elf" else ("[translated game code]" if kind == "jit" else "[system library]")
+        key = names.get(address, "??") if kind == "elf" else (jit_name(address) if kind == "jit" else "[system library]")
         functions[re.sub(r"\(.*", "", key)[:110]] += percent
     weight = sum(functions.values())
     print("== %s: %d samples" % (name, total))
