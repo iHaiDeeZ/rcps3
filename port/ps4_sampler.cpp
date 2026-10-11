@@ -52,6 +52,9 @@ constexpr int kMaxWaitStacks = 8192;
 struct ThreadSamples {
     std::atomic<pthread_t> thread{};
     const char* name = nullptr;
+    // its stack: the scan stays inside it (0: unknown, current page only). A slot whose thread
+    // ended can match a new thread with the same pthread_t: then rsp is outside and nothing is read.
+    uintptr_t stack_start = 0, stack_end = 0;
     uint64_t samples[kMaxSamples];
     std::atomic<int> count{0};
     uint64_t wait_stacks[kMaxWaitStacks][kWaitPcs];
@@ -84,8 +87,13 @@ void profHandler(int, siginfo_t*, void* context) {
                 if (w < kMaxWaitStacks) {
                     const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
                     const auto* stack = reinterpret_cast<const uint64_t*>(regs[kRspIndex]);
+                    // not past the stack's end: reading there crashed rpcs3 as DMC4 stopped (v01.51)
+                    const uintptr_t rsp = regs[kRspIndex];
+                    const uintptr_t end = t.stack_end ? t.stack_end : (rsp | 0xfff) + 1;
+                    const bool inside = !t.stack_end || (rsp >= t.stack_start && rsp < t.stack_end);
+                    const int words = inside && end > rsp ? static_cast<int>(std::min<uintptr_t>(256, (end - rsp) / 8)) : 0;
                     int found = 0;
-                    for (int k = 0; k < 256 && found < kWaitPcs; k++) {
+                    for (int k = 0; k < words && found < kWaitPcs; k++) {
                         if (stack[k] >= text && stack[k] < text + kTextWindow)
                             t.wait_stacks[w][found++] = stack[k] - text;
                     }
@@ -818,6 +826,15 @@ extern "C" void ps4_sampler_register_thread(const char* name) {
     if (index >= kMaxThreads)
         return;
     g_threads[index].name = name;
+    void* stack_addr = nullptr;
+    size_t stack_size = 0;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    if (pthread_attr_get_np(pthread_self(), &attr) == 0)
+        pthread_attr_getstack(&attr, &stack_addr, &stack_size);
+    pthread_attr_destroy(&attr);
+    g_threads[index].stack_start = reinterpret_cast<uintptr_t>(stack_addr);
+    g_threads[index].stack_end = stack_size ? reinterpret_cast<uintptr_t>(stack_addr) + stack_size : 0;
     g_threads[index].thread.store(pthread_self());
     g_thread_count.store(index + 1, std::memory_order_release);
 }
