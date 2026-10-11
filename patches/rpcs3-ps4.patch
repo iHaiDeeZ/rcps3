@@ -907,6 +907,25 @@ index d6471ab00..d185d0b7d 100644
  		AVDictionary* opts = nullptr;
  
  		std::lock_guard lock(g_mutex_avcodec_open2);
+diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
+index c444e5e98..9637a672f 100644
+--- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
++++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
+@@ -8595,6 +8595,14 @@ public:
+ 			return eval(fmuladd(a, b, c, true));
+ 		}
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): Jaguar has no FMA. The exact path below is 6 instructions on 256-bit doubles
++		// (two uops each) per SPU FMA; DMC4's audio mixer SPU ("_Multistream", 99% busy, voices
++		// dropped) is full of them (v01.46 profile). A float multiply and add differs only in the
++		// last bit, as PPU FMAs already do with accurate DFMA off.
++		return eval(a * b + c);
++#endif
++
+ 		// Convert to doubles
+ 		const auto xa = fpcast<f64[4]>(a);
+ 		const auto xb = fpcast<f64[4]>(b);
 diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
 index 10ac8aa83..dd24f1e06 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp

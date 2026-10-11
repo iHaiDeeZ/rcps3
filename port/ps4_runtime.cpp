@@ -446,6 +446,34 @@ int g_siteCount = 0;
 std::atomic_flag g_siteLock = ATOMIC_FLAG_INIT;
 __attribute__((tls_model("initial-exec"))) thread_local int64_t t_sampleCountdown = kSampleBytes;
 __attribute__((tls_model("initial-exec"))) thread_local bool t_inSampler = false;
+__attribute__((tls_model("initial-exec"))) thread_local uintptr_t t_stackEnd = 0;
+
+// The end of this thread's stack: the scan below stops there. Reading 6 KiB past the frame crashed
+// a thread that sat near the top of its stack (PPU Syscall Usage Thread, DMC4, v01.46).
+uintptr_t stackEnd() {
+    if (!t_stackEnd) {
+        void* addr = nullptr;
+        size_t size = 0;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        if (pthread_attr_get_np(pthread_self(), &attr) == 0)
+            pthread_attr_getstack(&attr, &addr, &size);
+        pthread_attr_destroy(&attr);
+        // unknown: only the current page is surely mapped
+        t_stackEnd = size ? reinterpret_cast<uintptr_t>(addr) + size
+                          : (reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) | 0xfff) + 1;
+    }
+    return t_stackEnd;
+}
+
+// How many words from `stack` up are inside this thread's stack, at most `limit`
+int stackWords(const uintptr_t* stack, int limit) {
+    const uintptr_t end = stackEnd(), from = reinterpret_cast<uintptr_t>(stack);
+    if (end <= from)
+        return 0;
+    const uintptr_t words = (end - from) / sizeof(uintptr_t);
+    return words < static_cast<uintptr_t>(limit) ? static_cast<int>(words) : limit;
+}
 
 uint32_t liveHash(uintptr_t p) {
     return static_cast<uint32_t>((p >> 4) * 0x9E3779B97F4A7C15ull >> 49) & (kLiveSlots - 1);
@@ -456,8 +484,9 @@ void recordSample(const void* p, uint32_t weight_kib) {
     uint64_t pcs[kSamplePcs] = {};
     const uintptr_t base = reinterpret_cast<uintptr_t>(__text_start);
     const auto* stack = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+    const int words = stackWords(stack, 768);
     int found = 0;
-    for (int i = 0; i < 768 && found < kSamplePcs; i++)
+    for (int i = 0; i < words && found < kSamplePcs; i++)
         if (stack[i] >= base && stack[i] < base + 0x8000000)
             pcs[found++] = stack[i] - base;
     while (g_siteLock.test_and_set(std::memory_order_acquire))
