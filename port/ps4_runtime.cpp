@@ -603,10 +603,15 @@ void reportHeapProfile() {
 pthread_key_t g_heapDeltaKey;
 std::atomic<int> g_heapDeltaKeyState{0};  // 0 none, 1 creating, 2 ready
 __attribute__((tls_model("initial-exec"))) thread_local bool t_heapDeltaRegistered = false;
+// Set once the exit flush has run: frees made after it (later thread-exit destructors) go straight
+// into the total. Kept in the delta they were lost, and the total climbed ~0.5 MiB/s in DMC4's
+// gameplay (hundreds of short-lived sound stream threads) while sampled memory stayed flat (v01.47).
+__attribute__((tls_model("initial-exec"))) thread_local bool t_heapDeltaFlushed = false;
 
 void flushHeapDelta(void*) {
     g_heapInUse.fetch_add(t_heapDelta, std::memory_order_relaxed);
     t_heapDelta = 0;
+    t_heapDeltaFlushed = true;
 }
 
 void registerHeapDelta() {
@@ -628,7 +633,7 @@ void accountChunk(const void* p, int64_t sign) {
     const size_t usable = mspace_usable_size(p);
     sampleChunk(p, usable, sign);
     t_heapDelta += sign * static_cast<int64_t>(usable);
-    if (t_heapDelta > static_cast<int64_t>(MB) || t_heapDelta < -static_cast<int64_t>(MB)) {
+    if (t_heapDeltaFlushed || t_heapDelta > static_cast<int64_t>(MB) || t_heapDelta < -static_cast<int64_t>(MB)) {
         g_heapInUse.fetch_add(t_heapDelta, std::memory_order_relaxed);
         t_heapDelta = 0;
     }
