@@ -43,11 +43,19 @@ constexpr uintptr_t kTextWindow = 0x8000000;  // rpcs3: its code is 67 MiB
 constexpr int kMaxThreads = 5;  // Crema: the GPU thread, the 3 emulated cores, the recompiler
 constexpr int kMaxSamples = 16384;  // per thread and window (10 s at 1 kHz fits)
 
+// rpcs3: for samples inside a system library (a wait, a sleep), the first eboot code addresses on
+// the stack too - who is waiting, and for what. RPCS3's busy threads spent most samples in
+// libkernel's _umtx_op (God of War, v01.37), which alone says nothing.
+constexpr int kWaitPcs = 4;
+constexpr int kMaxWaitStacks = 8192;
+
 struct ThreadSamples {
     std::atomic<pthread_t> thread{};
     const char* name = nullptr;
     uint64_t samples[kMaxSamples];
     std::atomic<int> count{0};
+    uint64_t wait_stacks[kMaxWaitStacks][kWaitPcs];
+    std::atomic<int> wait_count{0};
 };
 
 ThreadSamples g_threads[kMaxThreads];
@@ -68,8 +76,24 @@ void profHandler(int, siginfo_t*, void* context) {
             // top of samples.log maps it to a module offset, which the decrypted modules' symbol
             // tables name. (Blaming "the first eboot address on the stack" picked up stale
             // values and named the wrong callers.)
-            if (sample >= kSystemLibs && sample < 2 * kSystemLibs)
+            if (sample >= kSystemLibs && sample < 2 * kSystemLibs) {
                 sample |= kCallerTag;
+                // rpcs3: and who called into the system library (eboot addresses on the stack,
+                // nearest first, relative to .text; may include stale values)
+                const int w = t.wait_count.load(std::memory_order_relaxed);
+                if (w < kMaxWaitStacks) {
+                    const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
+                    const auto* stack = reinterpret_cast<const uint64_t*>(regs[kRspIndex]);
+                    int found = 0;
+                    for (int k = 0; k < 256 && found < kWaitPcs; k++) {
+                        if (stack[k] >= text && stack[k] < text + kTextWindow)
+                            t.wait_stacks[w][found++] = stack[k] - text;
+                    }
+                    for (; found < kWaitPcs; found++)
+                        t.wait_stacks[w][found] = 0;
+                    t.wait_count.store(w + 1, std::memory_order_release);
+                }
+            }
             t.samples[n] = sample;
             t.count.store(n + 1, std::memory_order_release);
         }
@@ -89,6 +113,41 @@ void writeLine(int fd, const char* text) {
 }
 
 void noteHotJit(uint64_t address, int count);
+
+// rpcs3: the window's samples inside system libraries, grouped by the eboot call chain that led
+// there: "  P% wait A B C D" (percent of those samples; addresses relative to .text)
+void reportWaits(int fd, ThreadSamples& t) {
+    struct Chain { uint64_t pcs[kWaitPcs]; };
+    static Chain chains[kMaxWaitStacks];
+    const int n = std::min(t.wait_count.load(std::memory_order_acquire), kMaxWaitStacks);
+    memcpy(chains, t.wait_stacks, sizeof(Chain) * n);
+    t.wait_count.store(0, std::memory_order_release);
+    if (n == 0)
+        return;
+    auto less = [](const Chain& a, const Chain& b) { return memcmp(a.pcs, b.pcs, sizeof(a.pcs)) < 0; };
+    std::sort(chains, chains + n, less);
+    struct Entry { int first; int count; };
+    static Entry entries[kMaxWaitStacks];
+    int unique = 0;
+    for (int i = 0; i < n;) {
+        int j = i;
+        while (j < n && memcmp(chains[j].pcs, chains[i].pcs, sizeof(chains[i].pcs)) == 0)
+            j++;
+        entries[unique++] = {i, j - i};
+        i = j;
+    }
+    std::sort(entries, entries + unique, [](const Entry& a, const Entry& b) { return a.count > b.count; });
+    char line[256];
+    snprintf(line, sizeof(line), "-- waits of %s: %d samples\n", t.name, n);
+    writeLine(fd, line);
+    for (int i = 0; i < unique && i < 20 && entries[i].count >= 2; i++) {
+        const uint64_t* pcs = chains[entries[i].first].pcs;
+        snprintf(line, sizeof(line), "  %5.1f%% wait 0x%llx 0x%llx 0x%llx 0x%llx\n", 100.0 * entries[i].count / n,
+                 static_cast<unsigned long long>(pcs[0]), static_cast<unsigned long long>(pcs[1]),
+                 static_cast<unsigned long long>(pcs[2]), static_cast<unsigned long long>(pcs[3]));
+        writeLine(fd, line);
+    }
+}
 
 // Aggregates one thread's window: sorts the samples in place and prints the top entries.
 void report(int fd, ThreadSamples& t, double window_start) {
@@ -291,8 +350,10 @@ void* samplerThread(void*) {
             pthread_kill(g_threads[i].thread.load(std::memory_order_relaxed), kSigProf);
         if (now() - window_start >= 10.0) {
             writeModuleList(fd);
-            for (int i = 0; i < threads; i++)
+            for (int i = 0; i < threads; i++) {
                 report(fd, g_threads[i], window_start - start);
+                reportWaits(fd, g_threads[i]);
+            }
             window_start = now();
             if (window_start - last_dump >= 60.0) {
                 dumpJitCode();

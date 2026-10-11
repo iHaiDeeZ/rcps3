@@ -36,8 +36,20 @@ def jit_name(address):
     return "[translated game code, unnamed]"
 
 threads = collections.OrderedDict()  # name -> Counter of keys, total samples
+waits = collections.OrderedDict()    # name -> Counter of call chains (samples in system libraries)
 current = None
+wait_thread = None
 for line in open(log, errors="replace"):
+    m = re.match(r"-- waits of (.+?): (\d+) samples", line)
+    if m:
+        wait_thread = m.group(1)
+        wait_total = int(m.group(2))
+        waits.setdefault(wait_thread, collections.Counter())
+        continue
+    m = re.match(r"\s+([\d.]+)% wait (.+)", line)
+    if m and wait_thread:
+        waits[wait_thread][tuple(m.group(2).split())] += float(m.group(1)) * wait_total / 100.0
+        continue
     m = re.match(r"== ([\d.]+) s, (.+?): (\d+) samples", line)
     if m:
         current = m.group(2)
@@ -52,7 +64,8 @@ for line in open(log, errors="replace"):
         threads[current][0][(kind, address)] += float(m.group(1))
 
 # name every eboot address once
-addresses = sorted({a for t in threads.values() for (k, a) in t[0] if k == "elf"})
+addresses = sorted({a for t in threads.values() for (k, a) in t[0] if k == "elf"} |
+                   {a for c in waits.values() for chain in c for a in chain if a != "0x0"})
 names = {}
 if addresses:
     out = subprocess.run(["llvm-symbolizer-21", "--obj=" + elf, "--functions=linkage", "--demangle", "--no-inlines"],
@@ -70,4 +83,14 @@ for name, (counter, total) in threads.items():
     print("== %s: %d samples" % (name, total))
     for function, percent in functions.most_common(top):
         print("  %5.1f%%  %s" % (100.0 * percent / weight, function))
+    print()
+
+for name, chains in waits.items():
+    total = sum(chains.values())
+    if not total:
+        continue
+    print("== %s: what its waits / sleeps were called from (%d samples)" % (name, total))
+    for chain, count in chains.most_common(top):
+        named = [re.sub(r"\(.*", "", names.get(a, "??"))[:60] for a in chain if a != "0x0"]
+        print("  %5.1f%%  %s" % (100.0 * count / total, "  <-  ".join(named)))
     print()
