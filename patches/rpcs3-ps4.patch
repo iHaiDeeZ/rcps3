@@ -1435,6 +1435,25 @@ index 000000000..bd5057c8e
 +		};
 +	}
 +}
+diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
+index cae668571..700c9ce1f 100644
+--- a/rpcs3/Emu/RSX/RSXThread.cpp
++++ b/rpcs3/Emu/RSX/RSXThread.cpp
+@@ -1254,7 +1254,14 @@ namespace rsx
+ 		} join_vblank_obj{};
+ 
+ 		// Raise priority above other threads
++#ifndef __ORBIS__
+ 		thread_ctrl::scoped_priority high_prio(+1);
++#else
++		// PS4 (rpcs3): normal priority. The PS4 schedules strictly by priority, so the graphics thread
++		// (75-90% busy in God of War) above the emulated SPUs always won a core - the SPU jobs mixing
++		// the game's sound waited behind it and the game's audio stuttered while the audio chain itself
++		// never ran dry (v01.35). Equal priority: they take turns; frames may come a little later.
++#endif
+ 
+ 		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
+ 		{
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
 index c1db90ad0..2bb2c693f 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
