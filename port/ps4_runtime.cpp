@@ -422,7 +422,8 @@ __attribute__((tls_model("initial-exec"))) thread_local int64_t t_heapDelta = 0;
 constexpr int64_t kSampleBytes = 256 * 1024;
 constexpr int kSamplePcs = 8;
 constexpr int kLiveSlots = 1 << 15;
-constexpr int kMaxSites = 2048;
+constexpr int kMaxSites = 16384;  // was 2048: full long before a leak's sites appeared (DMC4)
+constexpr int kSiteSlots = 32768;  // hash index into g_sites
 constexpr uintptr_t kTombstone = 1;
 struct LiveSample {
     std::atomic<uintptr_t> ptr;
@@ -436,6 +437,7 @@ struct Site {
 };
 LiveSample g_live[kLiveSlots];
 Site g_sites[kMaxSites];
+int g_siteIndex[kSiteSlots];  // site + 1, 0 = empty
 int g_siteCount = 0;
 std::atomic_flag g_siteLock = ATOMIC_FLAG_INIT;
 __attribute__((tls_model("initial-exec"))) thread_local int64_t t_sampleCountdown = kSampleBytes;
@@ -456,13 +458,27 @@ void recordSample(const void* p, uint32_t weight_kib) {
             pcs[found++] = stack[i] - base;
     while (g_siteLock.test_and_set(std::memory_order_acquire))
         sched_yield();
+    // the site: found through a hash of its addresses (a linear search of 16,384 sites per sample
+    // was too slow)
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (int k = 0; k < kSamplePcs; k++)
+        hash = (hash ^ pcs[k]) * 0x100000001b3ull;
     int site = -1;
-    for (int i = 0; i < g_siteCount && site < 0; i++)
-        if (memcmp(g_sites[i].pcs, pcs, sizeof(pcs)) == 0)
-            site = i;
-    if (site < 0 && g_siteCount < kMaxSites) {
-        site = g_siteCount++;
-        memcpy(g_sites[site].pcs, pcs, sizeof(pcs));
+    for (uint32_t probe = 0, h = static_cast<uint32_t>(hash >> 40) & (kSiteSlots - 1); probe < kSiteSlots;
+         probe++, h = (h + 1) & (kSiteSlots - 1)) {
+        const int index = g_siteIndex[h] - 1;
+        if (index < 0) {
+            if (g_siteCount < kMaxSites) {
+                site = g_siteCount++;
+                memcpy(g_sites[site].pcs, pcs, sizeof(pcs));
+                g_siteIndex[h] = site + 1;
+            }
+            break;
+        }
+        if (memcmp(g_sites[index].pcs, pcs, sizeof(pcs)) == 0) {
+            site = index;
+            break;
+        }
     }
     g_siteLock.clear(std::memory_order_release);
     if (site < 0)
