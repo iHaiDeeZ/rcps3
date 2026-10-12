@@ -20,6 +20,8 @@ mkdir -p "$STAGE/sce_sys"
 cp "$EBOOT" "$STAGE/eboot.bin"
 cp "$HERE/../sce_sys/icon0.png" "$STAGE/sce_sys/"
 echo "$VERSION" > "$STAGE/version.txt"
+# RPCS3's per-game recommended settings (scripts/make-config-db.py), applied at boot as on desktop
+cp "$HERE/../assets/config_database.txt" "$STAGE/config_database.txt"
 # RPCS3's native UI images (button glyphs, spinner, fades): looked up in /app0/Icons/ui
 mkdir -p "$STAGE/Icons"
 cp -r "$PS4_BUILD_ROOT/src/rpcs3/bin/Icons/ui" "$STAGE/Icons/"

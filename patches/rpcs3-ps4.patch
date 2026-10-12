@@ -2843,10 +2843,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..d5dc3112f
+index 000000000..459311010
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1070 @@
+@@ -0,0 +1,1138 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2934,7 +2934,16 @@ index 000000000..d5dc3112f
 +// measured at startup (measure_sleep_accuracy), and used by guest usleeps under 2 ms (lv2.cpp) only
 +// if it is clearly better. (Spinning out the rest of the sleep instead, v01.41, cost CPU for nothing.)
 +extern "C" int32_t ps4_add_hr_timer_event(OrbisKernelEqueue, int32_t, OrbisKernelTimespec*, void*) __asm__("sceKernelAddHRTimerEvent");
-+std::atomic<int> g_hr_sleep_state{0}; // 0 not measured yet, 1 in use, 2 no better than a plain sleep
++std::atomic<int> g_hr_sleep_state{0}; // 1: in use (precise, and wanted by the running game)
++std::atomic<bool> g_hr_sleep_precise{false}; // measured at startup
++std::atomic<bool> g_hr_sleep_wanted{false};  // /data/rpcs3/precise-sleep-<title ID> exists
++
++// Per game: DMC4 only polled more with precise sleeps (v01.52, worse), but TTT2's main thread sleeps
++// ~65% of a fight in ~1,000 short usleeps a second while RSX waits for work (v01.54).
++void update_hr_sleep_state()
++{
++	g_hr_sleep_state = g_hr_sleep_precise && g_hr_sleep_wanted ? 1 : 2;
++}
 +std::atomic<u64> g_hr_sleeps{0}, g_hr_sleep_asked_us{0}, g_hr_sleep_took_us{0};
 +
 +static bool hr_sleep(u64 us)
@@ -3306,7 +3315,14 @@ index 000000000..d5dc3112f
 +		g_emu_callbacks.get_recvmessage_dialog         = []() -> std::shared_ptr<RecvMessageDialogBase> { return {}; };
 +		g_emu_callbacks.get_trophy_notification_dialog = []() -> std::unique_ptr<TrophyNotificationBase> { return {}; };
 +
-+		g_emu_callbacks.on_run = [](bool) { g_ps4_boot_stage = 2; ps4_trace("emulation running: %s (%s)", Emu.GetTitle().c_str(), Emu.GetTitleID().c_str()); };
++		g_emu_callbacks.on_run = [](bool)
++		{
++			g_ps4_boot_stage = 2;
++			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/precise-sleep-" + Emu.GetTitleID());
++			update_hr_sleep_state();
++			ps4_trace("emulation running: %s (%s)%s", Emu.GetTitle().c_str(), Emu.GetTitleID().c_str(),
++				g_hr_sleep_wanted ? ", precise sleeps wanted" : "");
++		};
 +		g_emu_callbacks.on_pause = []() {};
 +		g_emu_callbacks.on_resume = []() {};
 +		g_emu_callbacks.on_stop = []() { ps4_trace("emulation stopped"); };
@@ -3378,7 +3394,58 @@ index 000000000..d5dc3112f
 +		g_emu_callbacks.check_microphone_permissions = []() {};
 +		g_emu_callbacks.make_video_source = []() -> std::unique_ptr<video_source> { return std::make_unique<null_video_source>(); };
 +		g_emu_callbacks.enable_gamemode = [](bool) {};
-+		g_emu_callbacks.get_database_config = [](const std::string&) { return std::string(); };
++		// RPCS3's per-game recommended settings (the desktop app downloads them from api.rpcs3.net):
++		// /app0/config_database.txt (scripts/make-config-db.py), or a newer copy in /data/rpcs3.
++		// Without them TTT2 ran without Write Color Buffers and its clothes rendered black (v01.54).
++		g_emu_callbacks.get_database_config = [](const std::string& title_id) -> std::string
++		{
++			static const std::unordered_map<std::string, std::string> s_database = []
++			{
++				std::unordered_map<std::string, std::string> database;
++				fs::file file(ps4::c_data_root + "/config_database.txt");
++				if (!file)
++				{
++					file.open("/app0/config_database.txt");
++				}
++
++				std::string serial, config;
++				for (const std::string& line : fmt::split(file ? file.to_string() : std::string(), {"\n"}, false))
++				{
++					if (line.starts_with("@@ "))
++					{
++						if (!serial.empty())
++						{
++							database[serial] = config;
++						}
++
++						serial = line.substr(3);
++						config.clear();
++					}
++					else
++					{
++						config += line;
++						config += '\n';
++					}
++				}
++
++				if (!serial.empty())
++				{
++					database[serial] = config;
++				}
++
++				ps4_trace("config database: recommended settings for %zu games", database.size());
++				return database;
++			}();
++
++			const auto found = s_database.find(title_id);
++			if (found == s_database.end())
++			{
++				return {};
++			}
++
++			ps4_trace("config database: applying the recommended settings for %s", title_id.c_str());
++			return found->second;
++		};
 +
 +		g_emu_callbacks.get_image_info = [](const std::string&, std::string& sub_type, s32& width, s32& height, s32& orientation) -> bool
 +		{
@@ -3688,10 +3755,11 @@ index 000000000..d5dc3112f
 +				hr_total += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 +			}
 +
-+			const bool use = false;
-+			g_hr_sleep_state = use ? 1 : 2;
++			const bool use = hr_ok && hr_total / 20 < 600;
++			g_hr_sleep_precise = use;
++			update_hr_sleep_state();
 +			ps4_trace("sleep accuracy: high-resolution timer %s, asked 200 us -> %llu us on average: %s", hr_ok ? "works" : "FAILED",
-+				hr_total / 20, use ? "used for guest sleeps under 2 ms" : "not used");
++				hr_total / 20, use ? "precise (used for games with a precise-sleep-<title ID> file)" : "not used");
 +		});
 +	}
 +
