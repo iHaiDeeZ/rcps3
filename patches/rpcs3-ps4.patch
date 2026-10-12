@@ -1565,6 +1565,31 @@ index 000000000..bd5057c8e
 +		};
 +	}
 +}
+diff --git a/rpcs3/Emu/RSX/Overlays/overlay_fonts.h b/rpcs3/Emu/RSX/Overlays/overlay_fonts.h
+index 8bdd3df5c..a60f4d885 100644
+--- a/rpcs3/Emu/RSX/Overlays/overlay_fonts.h
++++ b/rpcs3/Emu/RSX/Overlays/overlay_fonts.h
+@@ -4,6 +4,7 @@
+ #include "overlay_utils.h"
+ 
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ // STB_IMAGE_IMPLEMENTATION and STB_TRUETYPE_IMPLEMENTATION defined externally
+@@ -124,6 +125,12 @@ namespace rsx
+ 
+ 			static font* get(std::string_view name, int size)
+ 			{
++				// Big Picture builds its game tiles on several threads ("BPM Tiles N"), each setting
++				// fonts: unguarded, two of them grew the vector at once and the heap saw a freed
++				// pointer freed again (PS4 crash at boot, v01.61)
++				static std::mutex s_mutex;
++				std::lock_guard lock(s_mutex);
++
+ 				if (m_instance == nullptr)
+ 					m_instance = new fontmgr;
+ 
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
 index cae668571..700c9ce1f 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
