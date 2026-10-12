@@ -64,21 +64,53 @@ constexpr int kSsDisable = 0x4;  // FreeBSD SS_DISABLE
 pthread_key_t g_signalStackKey;
 std::atomic<int> g_signalStackKeyState{0};  // 0 none, 1 creating, 2 ready
 
-void releaseSignalStack(void* stack) {
+// rpcs3: RPCS3's own access violation handler runs here too (SA_ONSTACK, Utilities/Thread.cpp), and
+// with Write Color Buffers it reads surfaces back from the GPU inside it - Vulkan, RADV, a queue
+// submission: far more than the 64 KiB this was. The overflow ran into neighbouring heap memory
+// (TTT2: the pad thread's pads turned to garbage seconds after the first readbacks, v01.56/57).
+// Now 512 KiB with a no-access guard page below (an overflow faults instead of corrupting), and the
+// deepest use is logged.
+extern "C" void ps4_boot_trace(const char* stage);
+constexpr size_t kSignalGuard = 16 * 1024;  // one PS4 page
+constexpr size_t kSignalStackSize = 512 * 1024;
+std::atomic<size_t> g_signalStackDeepest{0};
+
+extern "C" int32_t sceKernelMprotect(const void* addr, size_t len, int prot);
+
+void releaseSignalStack(void* block) {
     const BsdSignalStack disable{nullptr, 0, kSsDisable};
     ps4_sigaltstack(&disable, nullptr);
-    free(stack);
+    // how deep the handlers went: the stack was zeroed, it grows down from the top
+    const auto* stack = static_cast<const uint8_t*>(block) + kSignalGuard;
+    size_t untouched = 0;
+    while (untouched < kSignalStackSize && stack[untouched] == 0)
+        untouched += 64;
+    const size_t used = kSignalStackSize - untouched;
+    size_t deepest = g_signalStackDeepest.load(std::memory_order_relaxed);
+    while (used > deepest && !g_signalStackDeepest.compare_exchange_weak(deepest, used)) {
+    }
+    if (used > deepest) {
+        char line[96];
+        snprintf(line, sizeof(line), "signal stack: deepest use so far %zu KiB of %zu", used / 1024,
+                 kSignalStackSize / 1024);
+        ps4_boot_trace(line);
+    }
+    sceKernelMprotect(block, kSignalGuard, 3);  // read/write again before the heap takes it back
+    free(block);
 }
 }  // namespace
 
 extern "C" void ps4_install_signal_stack() {
-    constexpr size_t kSignalStackSize = 64 * 1024;
-    void* stack = malloc(kSignalStackSize);
-    if (!stack)
+    void* block = memalign(kSignalGuard, kSignalGuard + kSignalStackSize);
+    if (!block)
         return;
+    memset(block, 0, kSignalGuard + kSignalStackSize);
+    sceKernelMprotect(block, kSignalGuard, 0);  // the guard: no access
+    void* stack = static_cast<uint8_t*>(block) + kSignalGuard;
     const BsdSignalStack signalStack{stack, kSignalStackSize, 0};
     if (ps4_sigaltstack(&signalStack, nullptr) != 0) {
-        free(stack);
+        sceKernelMprotect(block, kSignalGuard, 3);
+        free(block);
         return;
     }
     int state = 0;
@@ -88,7 +120,7 @@ extern "C" void ps4_install_signal_stack() {
     }
     while (g_signalStackKeyState.load(std::memory_order_acquire) != 2)
         sched_yield();
-    pthread_setspecific(g_signalStackKey, stack);
+    pthread_setspecific(g_signalStackKey, block);
 }
 extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason);  // ps4_sampler.cpp
 // the system's (ps4_runtime.cpp wraps pthread_create with an allocation; a crash may hold the heap)
