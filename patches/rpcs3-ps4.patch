@@ -1011,7 +1011,7 @@ index c444e5e98..033da3de0 100644
  			else
  			{
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..c20c1a6f7 100644
+index 9c8064979..eee2b8ea1 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1030,6 +1030,23 @@ index 9c8064979..c20c1a6f7 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
+@@ -5833,7 +5837,16 @@ s64 spu_thread::get_ch_value(u32 ch)
+ 				{
+ 					if (u32 work_count = g_spu_work_count)
+ 					{
++#ifdef __ORBIS__
++						// PS4 (rpcs3): 7 threads made this 0, so with any SPU at work (DMC4's audio mixer,
++						// always) idle SPURS kernels kept backing off for 200 us - a whole 1 ms tick on the
++						// PS4 - before looking for new jobs. DMC4's main thread waits every frame for a
++						// SPURS job's result (cellSyncQueueTryPop from SPURS kernel 0, v01.67): in fights
++						// those late pickups added up to the slow motion. Back off only beyond 4 busy SPUs.
++						const u32 true_free = utils::sub_saturate<u32>(utils::get_thread_count(), 3);
++#else
+ 						const u32 true_free = utils::sub_saturate<u32>(utils::get_thread_count(), 10);
++#endif
+ 
+ 						if (work_count > true_free)
+ 						{
 diff --git a/rpcs3/Emu/Cell/lv2/lv2.cpp b/rpcs3/Emu/Cell/lv2/lv2.cpp
 index 0308fb5d1..05b1369e6 100644
 --- a/rpcs3/Emu/Cell/lv2/lv2.cpp
