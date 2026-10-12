@@ -912,6 +912,49 @@ index d6471ab00..d185d0b7d 100644
  		AVDictionary* opts = nullptr;
  
  		std::lock_guard lock(g_mutex_avcodec_open2);
+diff --git a/rpcs3/Emu/Cell/PPUThread.cpp b/rpcs3/Emu/Cell/PPUThread.cpp
+index 6794294f5..e11e371cc 100644
+--- a/rpcs3/Emu/Cell/PPUThread.cpp
++++ b/rpcs3/Emu/Cell/PPUThread.cpp
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include "lv2/ps4_wait_trace.h"
+ #include "Utilities/JIT.h"
+ #include "Utilities/StrUtil.h"
+ #include "util/serialization.hpp"
+@@ -3846,12 +3847,32 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
+ 
+ extern bool ppu_stwcx(ppu_thread& ppu, u32 addr, u32 reg_value)
+ {
++#ifdef __ORBIS__
++	const bool ok = ppu_store_reservation<u32>(ppu, addr, reg_value);
++	if (ok)
++	{
++		ps4_wait_trace::note_write(ppu.id, addr);
++	}
++
++	return ok;
++#else
+ 	return ppu_store_reservation<u32>(ppu, addr, reg_value);
++#endif
+ }
+ 
+ extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value)
+ {
++#ifdef __ORBIS__
++	const bool ok = ppu_store_reservation<u64>(ppu, addr, reg_value);
++	if (ok)
++	{
++		ps4_wait_trace::note_write(ppu.id, addr);
++	}
++
++	return ok;
++#else
+ 	return ppu_store_reservation<u64>(ppu, addr, reg_value);
++#endif
+ }
+ 
+ struct jit_core_allocator
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 index c444e5e98..033da3de0 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
@@ -967,6 +1010,26 @@ index c444e5e98..033da3de0 100644
  			}
  			else
  			{
+diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
+index 9c8064979..c20c1a6f7 100644
+--- a/rpcs3/Emu/Cell/SPUThread.cpp
++++ b/rpcs3/Emu/Cell/SPUThread.cpp
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include "lv2/ps4_wait_trace.h"
+ #include "Utilities/JIT.h"
+ #include "Utilities/date_time.h"
+ #include "Emu/Memory/vm.h"
+@@ -4743,6 +4744,9 @@ bool spu_thread::process_mfc_cmd()
+ 
+ 		if (do_putllc(ch_mfc_cmd))
+ 		{
++#ifdef __ORBIS__
++			ps4_wait_trace::note_write(id, ch_mfc_cmd.eal);
++#endif
+ 			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
+ 
+ 			if (is_spurs_task_wait)
 diff --git a/rpcs3/Emu/Cell/lv2/lv2.cpp b/rpcs3/Emu/Cell/lv2/lv2.cpp
 index 0308fb5d1..05b1369e6 100644
 --- a/rpcs3/Emu/Cell/lv2/lv2.cpp
@@ -985,11 +1048,11 @@ index 0308fb5d1..05b1369e6 100644
  		}
  		else
 diff --git a/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
-new file mode 100755
-index 000000000..e662ff420
+new file mode 100644
+index 000000000..a35fafe2f
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,241 @@
 +#pragma once
 +
 +// PS4 (rpcs3): where the game's PPU threads wait. DMC4's main thread called sys_ppu_thread_yield
@@ -1040,6 +1103,39 @@ index 000000000..e662ff420
 +	{
 +		static state s;
 +		return s;
++	}
++
++	// Who writes the memory the busiest yield loop polls: its 128-byte line (DMC4: the loop pops a
++	// cellSyncQueue whose address is at r29+0x84), and successful atomic writes to it by thread
++	inline std::atomic<u32> g_watch_line{0};
++	inline std::mutex g_writer_mutex;
++	inline std::array<std::pair<u32, u64>, 16> g_writers{};
++
++	inline void note_write(u32 thread, u32 addr)
++	{
++		if (const u32 line = g_watch_line.load(std::memory_order_relaxed); !line || (addr & ~127u) != line)
++		{
++			return;
++		}
++
++		std::lock_guard lock(g_writer_mutex);
++		for (auto& w : g_writers)
++		{
++			if (w.second && w.first == thread)
++			{
++				w.second++;
++				return;
++			}
++		}
++
++		for (auto& w : g_writers)
++		{
++			if (!w.second)
++			{
++				w = {thread, 1};
++				return;
++			}
++		}
 +	}
 +
 +	inline void report(state& s)
@@ -1094,6 +1190,27 @@ index 000000000..e662ff420
 +				{
 +					fmt::append(code, "%s r%u=%llx", r % 4 ? "" : "\n ", r, s.snap_gpr[r]);
 +				}
++			}
++
++			// the polled queue (r3 = *(r29 + 0x84) before cellSyncQueueTryPop) and its writers so far
++			if (s.snap_lr == e.lr && s.snap_thread == e.thread && vm::check_addr(static_cast<u32>(s.snap_gpr[29]) + 0x84))
++			{
++				const u32 queue = vm::read32(static_cast<u32>(s.snap_gpr[29]) + 0x84);
++				fmt::append(code, "\n  polled object (r29+0x84): 0x%x; writers of its line:", queue);
++				{
++					std::lock_guard lock(g_writer_mutex);
++					for (auto& w : g_writers)
++					{
++						if (w.second)
++						{
++							fmt::append(code, " 0x%x x%u", w.first, w.second);
++						}
++
++						w = {};
++					}
++				}
++
++				g_watch_line = queue & ~127u;
 +			}
 +
 +			ps4_wait_log.notice("%s", code);
