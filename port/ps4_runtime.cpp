@@ -1240,7 +1240,105 @@ ExecSource chooseExecSource() {
     return kExecNone;
 }
 
+// The program's own image (eboot.bin's segments). TTT2 crashed with the program's code no longer
+// executable (fetch faults inside pad_thread and lv2_obj, v01.56): something unmapped or protected
+// part of it. Every munmap/mprotect is checked against it; a call that overlaps is refused and
+// logged with its caller (--wrap in toolchain/ps4-love-style.cmake).
+struct ImageSegment {
+    void* address;
+    uint32_t size;
+    int32_t prot;
+};
+struct ImageModuleInfo {
+    size_t size;
+    char name[256];
+    ImageSegment segments[4];
+    uint32_t segment_count;
+    uint8_t fingerprint[20];
+};
+extern "C" int32_t sceKernelGetModuleList(int32_t* handles, size_t count, size_t* available);
+extern "C" int32_t sceKernelGetModuleInfo(int32_t handle, ImageModuleInfo* info);
+
+std::atomic<uintptr_t> g_imageLo{0}, g_imageHi{0};
+
+void findImage() {
+    uintptr_t lo = ~uintptr_t{0}, hi = 0;
+    int32_t handles[256];
+    size_t count = 0;
+    if (sceKernelGetModuleList(handles, 256, &count) == 0) {
+        for (size_t m = 0; m < count && m < 256; m++) {
+            ImageModuleInfo info;
+            memset(&info, 0, sizeof(info));
+            info.size = sizeof(info);
+            if (sceKernelGetModuleInfo(handles[m], &info) != 0 || strcmp(info.name, "eboot.bin") != 0)
+                continue;
+            for (uint32_t g = 0; g < info.segment_count && g < 4; g++) {
+                const uintptr_t a = reinterpret_cast<uintptr_t>(info.segments[g].address);
+                lo = a < lo ? a : lo;
+                hi = a + info.segments[g].size > hi ? a + info.segments[g].size : hi;
+            }
+        }
+    }
+    if (hi == 0) {  // not listed: .text and the next 192 MiB
+        lo = reinterpret_cast<uintptr_t>(__text_start);
+        hi = lo + 0xC000000;
+    }
+    g_imageHi.store(hi, std::memory_order_relaxed);
+    g_imageLo.store(lo, std::memory_order_release);
+}
+
+bool hitsImage(const void* address, size_t length, const char* what, int prot) {
+    if (!g_imageLo.load(std::memory_order_acquire))
+        findImage();
+    const uintptr_t start = reinterpret_cast<uintptr_t>(address);
+    const uintptr_t lo = g_imageLo.load(std::memory_order_relaxed), hi = g_imageHi.load(std::memory_order_relaxed);
+    if (!(start < hi && start + length > lo))
+        return false;
+    static std::atomic<int> s_reports{0};
+    if (s_reports.fetch_add(1) < 16) {
+        heapLog("[rpcs3] GUARD: %s(%p, 0x%zx, prot %d) overlaps the program image [%#llx, %#llx) - refused\n", what,
+                address, length, prot, static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
+        logStack();
+    }
+    return true;
+}
+
 }  // namespace
+
+extern "C" int __real_munmap(void* addr, size_t len);
+extern "C" int __wrap_munmap(void* addr, size_t len) {
+    if (hitsImage(addr, len, "munmap", -1))
+        return -1;
+    return __real_munmap(addr, len);
+}
+
+extern "C" int __real_mprotect(void* addr, size_t len, int prot);
+extern "C" int __wrap_mprotect(void* addr, size_t len, int prot) {
+    if (hitsImage(addr, len, "mprotect", prot))
+        return -1;
+    return __real_mprotect(addr, len, prot);
+}
+
+extern "C" int32_t __real_sceKernelMunmap(void* addr, size_t len);
+extern "C" int32_t __wrap_sceKernelMunmap(void* addr, size_t len) {
+    if (hitsImage(addr, len, "sceKernelMunmap", -1))
+        return static_cast<int32_t>(0x80020016);  // EINVAL
+    return __real_sceKernelMunmap(addr, len);
+}
+
+extern "C" int32_t __real_sceKernelMprotect(const void* addr, size_t len, int prot);
+extern "C" int32_t __wrap_sceKernelMprotect(const void* addr, size_t len, int prot) {
+    if (hitsImage(addr, len, "sceKernelMprotect", prot))
+        return static_cast<int32_t>(0x80020016);
+    return __real_sceKernelMprotect(addr, len, prot);
+}
+
+extern "C" int32_t __real_sceKernelMtypeprotect(const void* addr, size_t len, int type, int prot);
+extern "C" int32_t __wrap_sceKernelMtypeprotect(const void* addr, size_t len, int type, int prot) {
+    if (hitsImage(addr, len, "sceKernelMtypeprotect", prot))
+        return static_cast<int32_t>(0x80020016);
+    return __real_sceKernelMtypeprotect(addr, len, type, prot);
+}
 
 void* __wrap_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
     const bool anonymous = fd == -1 && (flags & MAP_ANON) && !(flags & MAP_FIXED);

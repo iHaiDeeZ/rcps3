@@ -112,6 +112,9 @@ endforeach ()
 string(APPEND PS4_WRAP_LINK_FLAGS " --wrap=pthread_once")
 # Large anonymous mmaps go to the system flexible pool, keeping regular flexible memory for Piglet.
 string(APPEND PS4_WRAP_LINK_FLAGS " --wrap=mmap")
+# Unmapping or protecting any part of the program's own image is refused and logged: TTT2 crashed
+# with the program's code no longer executable (port/ps4_runtime.cpp, hitsImage).
+string(APPEND PS4_WRAP_LINK_FLAGS " --wrap=munmap --wrap=mprotect --wrap=sceKernelMunmap --wrap=sceKernelMprotect --wrap=sceKernelMtypeprotect")
 # Every open() and close() is recorded, to name files left open (port/ps4_crashlog.cpp).
 string(APPEND PS4_WRAP_LINK_FLAGS " --wrap=open --wrap=close")
 # CLOCK_MONOTONIC from the time stamp counter instead of a system call (port/ps4_runtime.cpp).
