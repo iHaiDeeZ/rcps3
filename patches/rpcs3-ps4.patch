@@ -1610,7 +1610,7 @@ index cae668571..700c9ce1f 100644
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  		{
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
-index 5621c6519..bb298ce34 100644
+index 5621c6519..b1673bb9e 100644
 --- a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 @@ -7,6 +7,12 @@
@@ -1703,7 +1703,22 @@ index 5621c6519..bb298ce34 100644
  	pipe_compiler::pipe_compiler()
  	{
  		// TODO: Initialize workqueue
-@@ -314,7 +390,35 @@ namespace vk
+@@ -291,6 +367,14 @@ namespace vk
+ 			{
+ 				num_worker_threads = 2;
+ 			}
++#ifdef __ORBIS__
++			else if (hw_threads == 7)
++			{
++				// PS4 (rpcs3): 7 usable cores. One worker left TTT2's new pipelines queued in fights
++				// (RSX.W1 at 84-96% through the worst dips, v01.62); a second halves the queue.
++				num_worker_threads = 2;
++			}
++#endif
+ 			else
+ 			{
+ 				num_worker_threads = 1;
+@@ -314,7 +398,35 @@ namespace vk
  		if (!pipe_cache)
  		{
  			VkPipelineCacheCreateInfo drv_cache_info{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
@@ -1739,7 +1754,7 @@ index 5621c6519..bb298ce34 100644
  		}
  		else
  		{
-@@ -353,6 +457,11 @@ namespace vk
+@@ -353,6 +465,11 @@ namespace vk
  	{
  		g_pipe_compilers.reset();
  
