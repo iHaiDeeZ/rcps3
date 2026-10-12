@@ -154,6 +154,7 @@ struct ac_drm_device {
 
    /* Statistics for the app's monitor (ac_ps4_get_stats). */
    uint64_t bo_bytes, bo_count;
+   uint64_t vram_bytes, gtt_bytes; /* by heap, for the VRAM/GTT usage queries (memory budget) */
 
    /* Handle table. ps4_bo() reads it without the lock (from any thread, e.g. Dolphin's shader
     * compiler threads), so a full table is copied, never reallocated: old tables stay valid. */
@@ -1142,6 +1143,8 @@ ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_drm_
    out->abo = bo;
    __atomic_add_fetch(&dev->bo_bytes, bo->size, __ATOMIC_RELAXED);
    __atomic_add_fetch(&dev->bo_count, 1, __ATOMIC_RELAXED);
+   __atomic_add_fetch(bo->heap & AMDGPU_GEM_DOMAIN_VRAM ? &dev->vram_bytes : &dev->gtt_bytes, bo->size,
+                      __ATOMIC_RELAXED);
    PS4_VERBOSE("radv/ps4: bo %u: %llu bytes, heap %#x, flags %#llx, align %#llx, phys %#llx\n",
                bo->handle, (unsigned long long)bo->size, bo->heap, (unsigned long long)bo->flags,
                (unsigned long long)align, (unsigned long long)bo->phys);
@@ -1173,6 +1176,8 @@ ps4_do_free(ac_drm_device *dev, struct amdgpu_bo *b)
    }
    __atomic_sub_fetch(&dev->bo_bytes, b->size, __ATOMIC_RELAXED);
    __atomic_sub_fetch(&dev->bo_count, 1, __ATOMIC_RELAXED);
+   __atomic_sub_fetch(b->heap & AMDGPU_GEM_DOMAIN_VRAM ? &dev->vram_bytes : &dev->gtt_bytes, b->size,
+                      __ATOMIC_RELAXED);
    if (b->pad_phys >= 0)
       sceKernelReleaseDirectMemory(b->pad_phys, PS4_PAGE);
    ps4_record(dev, 'F', b, b->last_va, b->size);
@@ -2750,8 +2755,12 @@ ac_drm_cs_syncobj_timeline_wait(ac_drm_device *dev, uint32_t *handles, uint64_t 
  * Queries: answer as the amdgpu kernel would for a Liverpool-like gfx7 APU
  */
 
-#define PS4_VRAM_SIZE (2048ull << 20)
-#define PS4_GTT_SIZE (1024ull << 20)
+/* Both heaps come out of the same 4.5 GiB of direct memory as the emulated PS3's memory (~1.3 GiB)
+ * and the app's heap (1-1.3 GiB). Reported as 2 GiB + 1 GiB, RPCS3 (VMA: a budget of 80% of each
+ * heap) kept textures cached until direct memory ran out - TTT2 died after 14 minutes, "out of
+ * direct memory" (v01.59). 1 GiB + 768 MiB keeps its eviction well inside what is there. */
+#define PS4_VRAM_SIZE (1024ull << 20)
+#define PS4_GTT_SIZE (768ull << 20)
 
 int
 ac_drm_query_gpu_info(ac_drm_device *dev, struct amdgpu_gpu_info *info)
@@ -2851,8 +2860,14 @@ ac_drm_query_info(ac_drm_device *dev, unsigned info_id, unsigned size, void *val
          *(uint64_t *)value = os_time_get_nano() / 10; /* 100 MHz */
       return 0;
    case AMDGPU_INFO_VRAM_USAGE:
-   case AMDGPU_INFO_GTT_USAGE:
    case AMDGPU_INFO_VIS_VRAM_USAGE:
+      if (size >= 8)
+         *(uint64_t *)value = __atomic_load_n(&dev->vram_bytes, __ATOMIC_RELAXED);
+      return 0;
+   case AMDGPU_INFO_GTT_USAGE:
+      if (size >= 8)
+         *(uint64_t *)value = __atomic_load_n(&dev->gtt_bytes, __ATOMIC_RELAXED);
+      return 0;
    case AMDGPU_INFO_NUM_EVICTIONS:
    case AMDGPU_INFO_NUM_BYTES_MOVED:
    case AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS:
