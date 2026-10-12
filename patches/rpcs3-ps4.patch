@@ -1049,10 +1049,10 @@ index 0308fb5d1..05b1369e6 100644
  		else
 diff --git a/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
 new file mode 100644
-index 000000000..a35fafe2f
+index 000000000..109f15ac3
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,244 @@
 +#pragma once
 +
 +// PS4 (rpcs3): where the game's PPU threads wait. DMC4's main thread called sys_ppu_thread_yield
@@ -1067,6 +1067,7 @@ index 000000000..a35fafe2f
 +#include "Emu/Memory/vm.h"
 +#include "Emu/system_config.h"
 +#include "util/logs.hpp"
++#include "Utilities/Thread.h"
 +
 +#include <algorithm>
 +#include <array>
@@ -1110,6 +1111,7 @@ index 000000000..a35fafe2f
 +	inline std::atomic<u32> g_watch_line{0};
 +	inline std::mutex g_writer_mutex;
 +	inline std::array<std::pair<u32, u64>, 16> g_writers{};
++	inline std::array<std::string, 16> g_writer_names{};
 +
 +	inline void note_write(u32 thread, u32 addr)
 +	{
@@ -1128,11 +1130,12 @@ index 000000000..a35fafe2f
 +			}
 +		}
 +
-+		for (auto& w : g_writers)
++		for (usz i = 0; i < g_writers.size(); i++)
 +		{
-+			if (!w.second)
++			if (!g_writers[i].second)
 +			{
-+				w = {thread, 1};
++				g_writers[i] = {thread, 1};
++				g_writer_names[i] = thread_ctrl::get_name();
 +				return;
 +			}
 +		}
@@ -1199,14 +1202,14 @@ index 000000000..a35fafe2f
 +				fmt::append(code, "\n  polled object (r29+0x84): 0x%x; writers of its line:", queue);
 +				{
 +					std::lock_guard lock(g_writer_mutex);
-+					for (auto& w : g_writers)
++					for (usz i = 0; i < g_writers.size(); i++)
 +					{
-+						if (w.second)
++						if (g_writers[i].second)
 +						{
-+							fmt::append(code, " 0x%x x%u", w.first, w.second);
++							fmt::append(code, " 0x%x '%s' x%u;", g_writers[i].first, g_writer_names[i], g_writers[i].second);
 +						}
 +
-+						w = {};
++						g_writers[i] = {};
 +					}
 +				}
 +
