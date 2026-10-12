@@ -2869,10 +2869,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..459311010
+index 000000000..4e8b21efc
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1138 @@
+@@ -0,0 +1,1157 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3568,6 +3568,24 @@ index 000000000..459311010
 +		ps4_trace("defaults v9: time stretching off");
 +	}
 +
++	// PS4 defaults v10: SPU GETLLAR busy waiting 0% (RPCS3: 100%). Idle SPURS threads spun while
++	// polling for work, each using about half a core, on a CPU with 7 cores and more busy threads
++	// than that; the game's main thread, which waits for their jobs, got less CPU. Sleeping instead
++	// made TTT2's fights noticeably faster (v01.59: 32-38 -> 36-40 fps).
++	void apply_defaults_v10()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v10";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.core.spu_getllar_busy_waiting_percentage.set(0);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v10 written\n"));
++		ps4_trace("defaults v10: SPU GETLLAR busy waiting 0%%");
++	}
++
 +	// PS4 defaults v8: PPU Threads 3 (RPCS3: 2, the PS3's hardware threads). RPCS3's HLE audio
 +	// decoders ("HLE ATRAC3plus decoder", one per stream - 8 in God of War's menu) run as emulated PPU
 +	// threads, so they queued for the two PPU slots behind the game's busy threads and the menu's and
@@ -3960,6 +3978,7 @@ index 000000000..459311010
 +	apply_defaults_v7();
 +	apply_defaults_v8();
 +	apply_defaults_v9();
++	apply_defaults_v10();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
