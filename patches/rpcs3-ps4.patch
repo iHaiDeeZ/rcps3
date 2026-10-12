@@ -1233,6 +1233,36 @@ index c7346061a..77eb095d0 100644
  		ifaddrs* ifap;
  
  		if (getifaddrs(&ifap) == 0)
+diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
+index 25bb78081..502abef1f 100644
+--- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
++++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
+@@ -5,6 +5,11 @@
+ 
+ atomic_t<bool> g_big_picture_mode_active = false;
+ 
++#ifdef __ORBIS__
++// rpcs3/ps4/ps4_main.cpp: a second game in one process restarts the app into it (true = never returns)
++bool ps4_boot_in_fresh_process(const std::string& path);
++#endif
++
+ namespace rsx
+ {
+ 	namespace overlays
+@@ -15,6 +20,13 @@ namespace rsx
+ 			{
+ 				rsx_log.notice("Big Picture Mode: starting boot handoff for '%s' (path='%s')", title_id, path);
+ 
++#ifdef __ORBIS__
++				if (ps4_boot_in_fresh_process(path))
++				{
++					return;
++				}
++#endif
++
+ 				Emu.CallFromMainThread([path, title_id]()
+ 				{
+ 					// Keep the game window alive across the handoff instead of closing and reopening it.
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
 index 100d27d98..8cd992e45 100644
 --- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
@@ -2909,10 +2939,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..4e8b21efc
+index 000000000..5a6c49fd0
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1157 @@
+@@ -0,0 +1,1187 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -2972,6 +3002,7 @@ index 000000000..4e8b21efc
 +}
 +
 +#include <orbis/Sysmodule.h>
++#include <orbis/SystemService.h>
 +#include <orbis/UserService.h>
 +#include <orbis/libkernel.h>
 +
@@ -3049,6 +3080,31 @@ index 000000000..4e8b21efc
 +	OrbisKernelUseconds limit = static_cast<OrbisKernelUseconds>(us + 5000);
 +	sceKernelWaitEqueue(s_queue, &ev, 1, &got, &limit);
 +	return true;
++}
++
++// A game booted after another one in the same process ran on its leftovers - "ppu_load_exec():
++// Unexpected segments state", "Skipping PRX name registeration" - and DMC4 after TTT2 died at once,
++// killed by the system (v01.58, v01.63). So every game after the first gets a fresh process: the
++// game goes into launch.txt and the app restarts into it (Big Picture comes back when it ends).
++std::atomic<bool> g_ps4_game_ran{false};
++
++bool ps4_boot_in_fresh_process(const std::string& path)
++{
++	if (!g_ps4_game_ran.load())
++	{
++		return false;
++	}
++
++	if (!fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + "\n"))
++	{
++		return false;
++	}
++
++	ps4_trace("restarting the app for %s (a game already ran in this process)", path.c_str());
++	const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
++	ps4_trace("sceSystemServiceLoadExec failed: 0x%x", r);
++	fs::remove_file(ps4::c_data_root + "/launch.txt");
++	return false;
 +}
 +
 +// lv2_obj::wait_timeout: false = not used, sleep the usual way
@@ -3384,6 +3440,10 @@ index 000000000..4e8b21efc
 +		g_emu_callbacks.on_run = [](bool)
 +		{
 +			g_ps4_boot_stage = 2;
++			if (!Emu.GetTitleID().empty())
++			{
++				g_ps4_game_ran = true;
++			}
 +			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/precise-sleep-" + Emu.GetTitleID());
 +			update_hr_sleep_state();
 +			ps4_trace("emulation running: %s (%s)%s", Emu.GetTitle().c_str(), Emu.GetTitleID().c_str(),
