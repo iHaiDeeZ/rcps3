@@ -1011,7 +1011,7 @@ index c444e5e98..033da3de0 100644
  			else
  			{
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..eee2b8ea1 100644
+index 9c8064979..3fbf2942d 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1020,17 +1020,37 @@ index 9c8064979..eee2b8ea1 100644
  #include "Utilities/JIT.h"
  #include "Utilities/date_time.h"
  #include "Emu/Memory/vm.h"
-@@ -4743,6 +4744,9 @@ bool spu_thread::process_mfc_cmd()
+@@ -1471,6 +1472,16 @@ extern thread_local std::string(*g_tls_log_prefix)();
+ 
+ void spu_thread::cpu_task()
+ {
++#ifdef __ORBIS__
++	// wait tracer: the SPU's run inside its group's start/join (ps4_wait_trace.h)
++	struct ps4_task_span
++	{
++		u32 group_id;
++		ps4_task_span(u32 id) : group_id(id) { ps4_wait_trace::group_event(group_id, 1); }
++		~ps4_task_span() { ps4_wait_trace::group_event(group_id, 3); }
++	} ps4_span{group ? group->id : 0};
++#endif
++
+ #ifdef __APPLE__
+ 	pthread_jit_write_protect_np(true);
+ #endif
+@@ -4743,6 +4754,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
 +#ifdef __ORBIS__
-+			ps4_wait_trace::note_write(id, ch_mfc_cmd.eal);
++			if (ps4_wait_trace::note_write(id, ch_mfc_cmd.eal) && group)
++			{
++				ps4_wait_trace::group_event(group->id, 2);
++			}
 +#endif
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5837,16 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5850,16 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -1065,11 +1085,11 @@ index 0308fb5d1..05b1369e6 100644
  		}
  		else
 diff --git a/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
-new file mode 100644
-index 000000000..aed88a138
+new file mode 100755
+index 000000000..d66736ceb
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,380 @@
 +#pragma once
 +
 +// PS4 (rpcs3): where the game's PPU threads wait. DMC4's main thread called sys_ppu_thread_yield
@@ -1088,6 +1108,7 @@ index 000000000..aed88a138
 +#include "Utilities/File.h"
 +
 +#include <algorithm>
++#include <chrono>
 +#include <array>
 +#include <mutex>
 +
@@ -1131,11 +1152,11 @@ index 000000000..aed88a138
 +	inline std::array<std::pair<u32, u64>, 16> g_writers{};
 +	inline std::array<std::string, 16> g_writer_names{};
 +
-+	inline void note_write(u32 thread, u32 addr)
++	inline bool note_write(u32 thread, u32 addr)
 +	{
 +		if (const u32 line = g_watch_line.load(std::memory_order_relaxed); !line || (addr & ~127u) != line)
 +		{
-+			return;
++			return false;
 +		}
 +
 +		std::lock_guard lock(g_writer_mutex);
@@ -1144,7 +1165,7 @@ index 000000000..aed88a138
 +			if (w.second && w.first == thread)
 +			{
 +				w.second++;
-+				return;
++				return true;
 +			}
 +		}
 +
@@ -1154,10 +1175,14 @@ index 000000000..aed88a138
 +			{
 +				g_writers[i] = {thread, 1};
 +				g_writer_names[i] = thread_ctrl::get_name();
-+				return;
++				return true;
 +			}
 +		}
++
++		return true;
 +	}
++
++	inline std::string group_report();
 +
 +	inline void report(state& s)
 +	{
@@ -1181,6 +1206,7 @@ index 000000000..aed88a138
 +				e.extra ? fmt::format(" (last arg 0x%llx)", e.extra) : std::string{});
 +		}
 +
++		line += group_report();
 +		ps4_wait_log.notice("%s", line);
 +
 +		// the busiest yield loop: the code around its caller, and the registers seen there
@@ -1247,8 +1273,125 @@ index 000000000..aed88a138
 +	// only while profiling (/data/rpcs3/profile.txt): a mutex per yield costs DMC4's main thread
 +	inline bool enabled()
 +	{
-+		static const bool s_on = fs::is_file(fs::get_config_dir() + "profile.txt");
++		static const bool s_on = fs::is_file(fs::get_config_dir() + "profile.txt") || fs::is_file(fs::get_config_dir() + "trace.txt");
 +		return s_on;
++	}
++
++	// SPU thread group run timeline (DMC4 starts and joins one SPU group every frame, a ~5 ms window
++	// in a ~21 ms frame): 0 group_start called, 1 SPU task begins, 2 first push to the polled object,
++	// 3 SPU task ends, 4 join returns. Sums of the steps for the most started group.
++	struct group_timeline
++	{
++		u32 id = 0;
++		u64 starts = 0;
++		u64 t[5]{};
++		bool pushed = false;
++		u64 sum[4]{}; // 0->1, 1->2, 2->3 (or 1->3), 3->4
++		u64 n[4]{};
++		u64 deploy_ns = 0;
++	};
++
++	inline std::mutex g_group_mutex;
++	inline std::array<group_timeline, 8> g_groups{};
++
++	inline u64 now_ns()
++	{
++		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++	}
++
++	inline void group_event(u32 id, int step, u64 extra_ns = 0)
++	{
++		if (!enabled() || !id)
++		{
++			return;
++		}
++
++		const u64 t = now_ns();
++		std::lock_guard lock(g_group_mutex);
++		group_timeline* g = nullptr;
++		for (auto& e : g_groups)
++		{
++			if (e.id == id)
++			{
++				g = &e;
++				break;
++			}
++		}
++
++		if (!g)
++		{
++			for (auto& e : g_groups)
++			{
++				if (!e.id)
++				{
++					e.id = id;
++					g = &e;
++					break;
++				}
++			}
++		}
++
++		if (!g)
++		{
++			return;
++		}
++
++		if (step == 0)
++		{
++			g->starts++;
++			g->t[0] = t;
++			g->t[1] = g->t[2] = g->t[3] = g->t[4] = 0;
++			g->pushed = false;
++			g->deploy_ns += extra_ns;
++			return;
++		}
++
++		if (!g->t[0] || g->t[step])
++		{
++			return;
++		}
++
++		g->t[step] = t;
++		if (step == 1)
++		{
++			g->sum[0] += t - g->t[0];
++			g->n[0]++;
++		}
++		else if (step == 2 && g->t[1])
++		{
++			g->sum[1] += t - g->t[1];
++			g->n[1]++;
++		}
++		else if (step == 3 && g->t[1])
++		{
++			g->sum[2] += t - (g->t[2] ? g->t[2] : g->t[1]);
++			g->n[2]++;
++		}
++		else if (step == 4 && g->t[3])
++		{
++			g->sum[3] += t - g->t[3];
++			g->n[3]++;
++		}
++	}
++
++	inline std::string group_report()
++	{
++		std::lock_guard lock(g_group_mutex);
++		std::string out;
++		for (auto& g : g_groups)
++		{
++			if (!g.id || !g.starts)
++			{
++				continue;
++			}
++
++			const auto avg = [](u64 s, u64 n) { return n ? s / n / 1000.0 : 0.0; };
++			fmt::append(out, "\n  group 0x%x: %u starts; start->SPU runs %.0f us, ->first push %.0f us, ->SPU ends %.0f us, ->join returns %.0f us; image deploy %.0f us/start",
++				g.id, g.starts, avg(g.sum[0], g.n[0]), avg(g.sum[1], g.n[1]), avg(g.sum[2], g.n[2]), avg(g.sum[3], g.n[3]), g.starts ? g.deploy_ns / 1000.0 / g.starts : 0.0);
++			g = {g.id};
++		}
++
++		return out;
 +	}
 +
 +	inline void count(ppu_thread& ppu, const char* what, u64 extra = 0)
@@ -1484,6 +1627,49 @@ index 58015352f..034271f3a 100644
  #else
  #error "Implement"
  #endif
+diff --git a/rpcs3/Emu/Cell/lv2/sys_spu.cpp b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
+index 62d986e05..be54fda51 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_spu.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include "ps4_wait_trace.h"
+ #include "sys_spu.h"
+ 
+ #include "Emu/System.h"
+@@ -1242,6 +1243,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
+ 	group->running = max_threads;
+ 	group->set_terminate = false;
+ 
++#ifdef __ORBIS__
++	const u64 ps4_deploy_start = ps4_wait_trace::enabled() ? ps4_wait_trace::now_ns() : 0;
++#endif
++
+ 	for (auto& thread : group->threads)
+ 	{
+ 		if (thread)
+@@ -1261,6 +1266,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
+ 		}
+ 	}
+ 
++#ifdef __ORBIS__
++	ps4_wait_trace::group_event(id, 0, ps4_deploy_start ? ps4_wait_trace::now_ns() - ps4_deploy_start : 0);
++#endif
++
+ 	// Because SPU_THREAD_GROUP_STATUS_READY is not possible, run event is delivered immediately
+ 	// TODO: check data2 and data3
+ 	group->send_run_event(id, 0, 0);
+@@ -1702,6 +1711,10 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
+ 	}
+ 	while (false);
+ 
++#ifdef __ORBIS__
++	ps4_wait_trace::group_event(id, 4);
++#endif
++
+ 	ppu.check_state();
+ 
+ 	if (!cause)
 diff --git a/rpcs3/Emu/Cell/lv2/sys_timer.cpp b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
 index e65fa1043..d880f5a2a 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_timer.cpp
