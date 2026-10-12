@@ -984,6 +984,241 @@ index 0308fb5d1..05b1369e6 100644
  			wait_for(remaining);
  		}
  		else
+diff --git a/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
+new file mode 100755
+index 000000000..e662ff420
+--- /dev/null
++++ b/rpcs3/Emu/Cell/lv2/ps4_wait_trace.h
+@@ -0,0 +1,187 @@
++#pragma once
++
++// PS4 (rpcs3): where the game's PPU threads wait. DMC4's main thread called sys_ppu_thread_yield
++// ~50,000 times a second in combat (35-40 fps, nothing saturated, v01.64): something it polls is the
++// real bottleneck. Every yield / usleep / event queue wait is counted by (thread, kind, guest caller);
++// every 10 s RPCS3.log gets the top callers, and for the busiest yield loop the guest instructions
++// around it and the thread's registers, so the loop can be disassembled offline.
++
++#ifdef __ORBIS__
++
++#include "Emu/Cell/PPUThread.h"
++#include "Emu/Memory/vm.h"
++#include "Emu/system_config.h"
++#include "util/logs.hpp"
++
++#include <algorithm>
++#include <array>
++#include <mutex>
++
++LOG_CHANNEL(ps4_wait_log, "PS4WAIT");
++
++u64 get_system_time();
++
++namespace ps4_wait_trace
++{
++	struct entry
++	{
++		u32 thread = 0;
++		u32 lr = 0;
++		const char* what = nullptr;
++		u64 count = 0;
++		u64 extra = 0;
++	};
++
++	struct state
++	{
++		std::mutex mutex;
++		std::array<entry, 64> table{};
++		u64 next_report = 0;
++		// registers of the thread at its busiest yield caller, taken at a yield
++		u32 snap_lr = 0;
++		u32 snap_thread = 0;
++		std::array<u64, 32> snap_gpr{};
++		u32 snap_cia = 0;
++	};
++
++	inline state& get()
++	{
++		static state s;
++		return s;
++	}
++
++	inline void report(state& s)
++	{
++		std::array<entry*, 64> order{};
++		usz n = 0;
++		for (auto& e : s.table)
++		{
++			if (e.count)
++			{
++				order[n++] = &e;
++			}
++		}
++
++		std::sort(order.begin(), order.begin() + n, [](const entry* a, const entry* b) { return a->count > b->count; });
++
++		std::string line = "top waits (10 s):";
++		for (usz i = 0; i < std::min<usz>(n, 10); i++)
++		{
++			const entry& e = *order[i];
++			fmt::append(line, "\n  %s by 0x%x from 0x%x: %u%s", e.what, e.thread, e.lr, e.count,
++				e.extra ? fmt::format(" (last arg 0x%llx)", e.extra) : std::string{});
++		}
++
++		ps4_wait_log.notice("%s", line);
++
++		// the busiest yield loop: the code around its caller, and the registers seen there
++		for (usz i = 0; i < n; i++)
++		{
++			const entry& e = *order[i];
++			if (e.what != std::string_view("yield"))
++			{
++				continue;
++			}
++
++			std::string code = fmt::format("yield loop of 0x%x at 0x%x (cia 0x%x):", e.thread, e.lr, s.snap_lr == e.lr ? s.snap_cia : 0);
++			const u32 from = (e.lr & ~3u) - 0x100;
++			for (u32 a = from; a < from + 0x180; a += 4)
++			{
++				if ((a - from) % 32 == 0)
++				{
++					fmt::append(code, "\n  %08x:", a);
++				}
++
++				fmt::append(code, " %08x", vm::check_addr(a) ? +vm::read32(a) : 0u);
++			}
++
++			if (s.snap_lr == e.lr && s.snap_thread == e.thread)
++			{
++				fmt::append(code, "\n  registers:");
++				for (u32 r = 0; r < 32; r++)
++				{
++					fmt::append(code, "%s r%u=%llx", r % 4 ? "" : "\n ", r, s.snap_gpr[r]);
++				}
++			}
++
++			ps4_wait_log.notice("%s", code);
++			break;
++		}
++
++		for (auto& e : s.table)
++		{
++			e = {};
++		}
++	}
++
++	inline void count(ppu_thread& ppu, const char* what, u64 extra = 0)
++	{
++		state& s = get();
++		const u32 lr = static_cast<u32>(ppu.lr);
++		std::lock_guard lock(s.mutex);
++
++		entry* slot = nullptr;
++		for (auto& e : s.table)
++		{
++			if (e.count && e.thread == ppu.id && e.lr == lr && e.what == what)
++			{
++				slot = &e;
++				break;
++			}
++
++			if (!e.count && !slot)
++			{
++				slot = &e;
++			}
++		}
++
++		if (slot)
++		{
++			if (!slot->count)
++			{
++				*slot = {ppu.id, lr, what, 0, 0};
++			}
++
++			slot->count++;
++			slot->extra = extra;
++
++			// keep the registers of the most frequent yield caller (cheap: only when it changes or
++			// every 4096th call)
++			if (what == std::string_view("yield") && (s.snap_lr != lr || (slot->count & 4095) == 0))
++			{
++				u64 best = 0;
++				for (const auto& e : s.table)
++				{
++					if (e.what == what && e.count > best && !(e.thread == ppu.id && e.lr == lr))
++					{
++						best = e.count;
++					}
++				}
++
++				if (slot->count >= best)
++				{
++					s.snap_lr = lr;
++					s.snap_thread = ppu.id;
++					s.snap_cia = ppu.cia;
++					for (u32 r = 0; r < 32; r++)
++					{
++						s.snap_gpr[r] = ppu.gpr[r];
++					}
++				}
++			}
++		}
++
++		const u64 now = get_system_time();
++		if (!s.next_report)
++		{
++			s.next_report = now + 10'000'000;
++		}
++		else if (now >= s.next_report)
++		{
++			s.next_report = now + 10'000'000;
++			report(s);
++		}
++	}
++}
++
++#endif
+diff --git a/rpcs3/Emu/Cell/lv2/sys_event.cpp b/rpcs3/Emu/Cell/lv2/sys_event.cpp
+index b405788ca..abcc464f3 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_event.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_event.cpp
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include "ps4_wait_trace.h"
+ #include "sys_event.h"
+ 
+ #include "Emu/IdManager.h"
+@@ -466,6 +467,10 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
+ {
+ 	ppu.state += cpu_flag::wait;
+ 
++#ifdef __ORBIS__
++	ps4_wait_trace::count(ppu, "event queue", equeue_id);
++#endif
++
+ 	sys_event.trace("sys_event_queue_receive(equeue_id=0x%x, *0x%x, timeout=0x%llx)", equeue_id, dummy_event, timeout);
+ 
+ 	ppu.gpr[3] = CELL_OK;
+diff --git a/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp b/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp
+index e5c556d3b..c990d1f89 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include "ps4_wait_trace.h"
+ #include "sys_ppu_thread.h"
+ 
+ #include "Emu/System.h"
+@@ -166,6 +167,10 @@ s32 sys_ppu_thread_yield(ppu_thread& ppu)
+ {
+ 	ppu.state += cpu_flag::wait;
+ 
++#ifdef __ORBIS__
++	ps4_wait_trace::count(ppu, "yield");
++#endif
++
+ 	sys_ppu_thread.trace("sys_ppu_thread_yield()");
+ 
+ 	const s32 success = lv2_obj::yield(ppu) ? CELL_OK : CELL_CANCEL;
 diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
 index 10ac8aa83..dd24f1e06 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
@@ -1099,6 +1334,27 @@ index 58015352f..034271f3a 100644
  #else
  #error "Implement"
  #endif
+diff --git a/rpcs3/Emu/Cell/lv2/sys_timer.cpp b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
+index e65fa1043..d880f5a2a 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_timer.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include "ps4_wait_trace.h"
+ #include "sys_timer.h"
+ 
+ #include "Emu/IdManager.h"
+@@ -451,6 +452,10 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
+ {
+ 	ppu.state += cpu_flag::wait;
+ 
++#ifdef __ORBIS__
++	ps4_wait_trace::count(ppu, "usleep", sleep_time);
++#endif
++
+ 	sys_timer.trace("sys_timer_usleep(sleep_time=0x%llx)", sleep_time);
+ 
+ 	if (sleep_time)
 diff --git a/rpcs3/Emu/Io/pad_config.cpp b/rpcs3/Emu/Io/pad_config.cpp
 index 7d042bddb..e8144550d 100644
 --- a/rpcs3/Emu/Io/pad_config.cpp
