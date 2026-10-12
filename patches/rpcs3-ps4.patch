@@ -1011,7 +1011,7 @@ index c444e5e98..033da3de0 100644
  			else
  			{
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..eee2b8ea1 100644
+index 9c8064979..ff40d6904 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1020,7 +1020,25 @@ index 9c8064979..eee2b8ea1 100644
  #include "Utilities/JIT.h"
  #include "Utilities/date_time.h"
  #include "Emu/Memory/vm.h"
-@@ -4743,6 +4744,9 @@ bool spu_thread::process_mfc_cmd()
+@@ -3475,7 +3476,17 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+ 		auto& super_data = *vm::get_super_ptr<spu_rdata_t>(addr);
+ 		const bool success = [&]()
+ 		{
++#ifdef __ORBIS__
++			// PS4 (rpcs3): no TSX, so every accurate PUTLLC took the heavyweight vm::writer_lock below.
++			// DMC4's per-frame SPURS job (kernel 0, started and joined by the main thread each frame)
++			// spent about half of its working time there (writer_lock 7.6%, putllc, MFC: v01.68).
++			// When only one 16-byte part changes - SPURS' counters and flags - a range lock and one
++			// CMPXCHG16B do it, as with inaccurate reservations; everything else stays accurate.
++			// ("Accurate SPU Reservations: false" as a whole broke DMC4's HLE SPURS calls.)
++			if (diff16_pos != umax)
++#else
+ 			if (!g_cfg.core.spu_accurate_reservations && diff16_pos != umax)
++#endif
+ 			{
+ 				vm::range_lock<128>(range_lock, addr, 128);
+ 				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
+@@ -4743,6 +4754,9 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -1030,7 +1048,7 @@ index 9c8064979..eee2b8ea1 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5837,16 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5847,16 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
