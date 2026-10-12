@@ -1876,6 +1876,27 @@ index 000000000..802f9da0d
 +	}
 +#endif
 +}
+diff --git a/rpcs3/Emu/RSX/VK/vkutils/sync.cpp b/rpcs3/Emu/RSX/VK/vkutils/sync.cpp
+index 4041f4fa0..d6aed6b2c 100644
+--- a/rpcs3/Emu/RSX/VK/vkutils/sync.cpp
++++ b/rpcs3/Emu/RSX/VK/vkutils/sync.cpp
+@@ -214,9 +214,16 @@ namespace vk
+ 			? sync_backend::events_v2
+ 			: sync_backend::events_v1;
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): the PS4's GCN2 GPU on RADV has the same trouble as pre-Navi AMD on AMD's driver -
++		// host-polled events never read as set: every Write Color Buffers readback in TTT2 waited the
++		// full 2 s timeout (62 times in 3 minutes, menus under 1 fps, v01.55). Use the GPU label.
++		if (domain == sync_domain::host)
++#else
+ 		if (domain == sync_domain::host &&
+ 			vk::get_driver_vendor() == vk::driver_vendor::AMD &&
+ 			vk::get_chip_family() < vk::chip_class::AMD_navi1x)
++#endif
+ 		{
+ 			// Events don't work quite right on AMD drivers
+ 			m_backend = sync_backend::gpu_label;
 diff --git a/rpcs3/Emu/RSX/display.h b/rpcs3/Emu/RSX/display.h
 index 191a111e7..fdc5e7135 100644
 --- a/rpcs3/Emu/RSX/display.h
