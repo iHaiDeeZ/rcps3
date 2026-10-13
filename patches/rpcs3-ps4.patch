@@ -995,7 +995,7 @@ index 608e213ab..f3365ef26 100644
  	return true;
  }
 diff --git a/rpcs3/Emu/Cell/PPUThread.cpp b/rpcs3/Emu/Cell/PPUThread.cpp
-index 6794294f5..f3100dc23 100644
+index 6794294f5..1ff4aa481 100644
 --- a/rpcs3/Emu/Cell/PPUThread.cpp
 +++ b/rpcs3/Emu/Cell/PPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1037,21 +1037,20 @@ index 6794294f5..f3100dc23 100644
  }
  
  struct jit_core_allocator
-@@ -4887,9 +4908,30 @@ extern void ppu_initialize()
+@@ -4887,9 +4908,29 @@ extern void ppu_initialize()
  	}
  }
  
 +#ifdef __ORBIS__
 +void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 +
-+// PS4 (rpcs3): translated PPU code gets LLVM's -O2 function pipeline (SROA, InstCombine, GVN,
-+// LICM, DSE, SimplifyCFG...) instead of EarlyCSE alone. Upstream keeps compiling cheap for a PC
-+// that recompiles often; here the code is cached and the CPU is slow, so a longer one-time
-+// compile for faster code is the better trade. Own cache names ("v8-kuso"). Off with
-+// /data/rpcs3/ppu-o1.txt.
++// PS4 (rpcs3): with /data/rpcs3/ppu-o2.txt translated PPU code gets LLVM's -O2 function pipeline
++// (SROA, InstCombine, GVN, LICM, DSE, SimplifyCFG...) instead of EarlyCSE alone, under its own
++// cache names ("v8-kuso"). Off by default: DMC4 gained ~3% for a 2.5x longer first compile (25
++// min) and more memory per compile thread (v01.76; MGS4's compile ran 2 hours).
 +static bool ps4_ppu_o2()
 +{
-+	static const bool s_on = !fs::is_file(fs::get_config_dir() + "ppu-o1.txt");
++	static const bool s_on = fs::is_file(fs::get_config_dir() + "ppu-o2.txt");
 +	return s_on;
 +}
 +#endif
@@ -1068,7 +1067,7 @@ index 6794294f5..f3100dc23 100644
  
  	struct log_guard
  	{
-@@ -5587,7 +5629,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5587,7 +5628,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  				settings += ppu_settings::daz_and_ftz;
  
  			// Write version, hash, CPU, settings
@@ -1080,7 +1079,7 @@ index 6794294f5..f3100dc23 100644
  		}
  
  		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
-@@ -5816,6 +5862,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5816,6 +5861,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  		usz mod_index = umax;
  
  		ppu_log.notice("Loading %u modules", link_workload.size());
@@ -1090,7 +1089,7 @@ index 6794294f5..f3100dc23 100644
  
  		for (const auto& [obj_name, is_compiled] : link_workload)
  		{
-@@ -5826,6 +5875,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5826,6 +5874,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  				break;
  			}
  
@@ -1100,7 +1099,7 @@ index 6794294f5..f3100dc23 100644
  			if (!failed_to_load && !jits[mod_index / c_modules_per_jit]->add(cache_path + obj_name))
  			{
  				ppu_log.error("LLVM: Failed to load module %s", obj_name);
-@@ -6050,9 +6102,19 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
+@@ -6050,9 +6101,19 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
  		pb.registerLoopAnalyses(lam);
  		pb.crossRegisterProxies(lam, fam, cgam, mam);
  
@@ -7114,10 +7113,10 @@ index 2bd422b59..2f712082c 100644
 +#endif // !__ORBIS__
 diff --git a/rpcs3/util/vm_native_ps4.cpp b/rpcs3/util/vm_native_ps4.cpp
 new file mode 100644
-index 000000000..81aa3ed27
+index 000000000..f039ef032
 --- /dev/null
 +++ b/rpcs3/util/vm_native_ps4.cpp
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,717 @@
 +// rpcs3: utils:: virtual memory (util/vm.hpp) on the PS4.
 +//
 +// The PS4 kernel can't reserve gigabytes with mmap(PROT_NONE), has no memfd/shm_open to share
@@ -7162,6 +7161,7 @@ index 000000000..81aa3ed27
 +	s32 sceKernelEnableDmemAliasing();
 +	s32 sceKernelEnableDmemAliasing2();
 +	s32 sceKernelAvailableFlexibleMemorySize(usz* size);
++	s32 sceKernelQueryMemoryProtection(void* address, void** start, void** end, u32* protection);
 +	void ps4_boot_trace(const char* line); // port/ps4_crashlog.cpp
 +}
 +
@@ -7406,7 +7406,22 @@ index 000000000..81aa3ed27
 +		}
 +
 +		// Direct memory isn't cleared by the kernel: committed memory starts out as zeros
-+		ensure(map_direct(start, size, phys, 0x3));
++		if (!map_direct(start, size, phys, 0x3))
++		{
++			// MGS4's PPU compile, 2 hours in: EINVAL mapping JIT data (v01.78). What is there, then the
++			// range unmapped, reserved again and mapped once more.
++			void* q_start = nullptr;
++			void* q_end = nullptr;
++			u32 q_prot = 0;
++			const s32 q = sceKernelQueryMemoryProtection(reinterpret_cast<void*>(start), &q_start, &q_end, &q_prot);
++			trace("vm: %p already holds %p-%p prot %u (query %x); %zu pages committed in it per our map", reinterpret_cast<void*>(start), q_start, q_end, q_prot, q,
++				static_cast<usz>(std::distance(committed_map().lower_bound(start), committed_map().lower_bound(end))));
++			sceKernelMunmap(reinterpret_cast<void*>(start), size);
++			void* again = reinterpret_cast<void*>(start);
++			sceKernelReserveVirtualRange(&again, size, c_map_fixed, c_page);
++			ensure(map_direct(start, size, phys, 0x3));
++			trace("vm: %p mapped on the second try", reinterpret_cast<void*>(start));
++		}
 +		std::memset(reinterpret_cast<void*>(start), 0, size);
 +
 +		if (prot != 0x3)
