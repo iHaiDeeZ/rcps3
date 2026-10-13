@@ -1,0 +1,12 @@
+Version: 1.2
+
+PPU-d7fadf092e22dbcf9fbc30440779a995f80943f6:
+  "Real-time game speed (no slow motion below 60 fps)":
+    Games:
+      "Devil May Cry 4":
+        BLUS30092: [ All ]
+    Author: "rcps3"
+    Notes: "sMain::setFixedFrame always stores 0: the engine stays on its variable frame time (MT Framework, as on PC) and measures real time per frame instead of advancing a fixed 1/60 s."
+    Patch Version: 1.0
+    Patch:
+      - [ be32, 0x009db8e0, 0x98030048 ] # stb r4,0x48(r3) -> stb r0,0x48(r3)
