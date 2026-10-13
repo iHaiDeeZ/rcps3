@@ -1,0 +1,12 @@
+Version: 1.2
+
+PPU-72226efe60453f6289698bf483278d55bc714bc2:
+  "Reduce input lag":
+    Games:
+      "TEKKEN TAG TOURNAMENT 2":
+        BLUS31002: [ 01.00 ]
+    Author: "WAZAAAAA (RPCS3 community patch)"
+    Notes: "Removes the forced 2-frame input delay in all offline modes (online is unchanged)."
+    Patch Version: 1.0
+    Patch:
+      - [ be32, 0x0001c310, 0x39200000 ]
