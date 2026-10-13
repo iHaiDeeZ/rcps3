@@ -3852,10 +3852,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..75104c15b
+index 000000000..c2de76cb9
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1316 @@
+@@ -0,0 +1,1335 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3878,6 +3878,7 @@ index 000000000..75104c15b
 +#include "Emu/IdManager.h"
 +#include "Emu/Cell/PPUThread.h"
 +#include "Emu/Cell/SPUThread.h"
++#include "Emu/Cell/SPUDisAsm.h"
 +#include "Emu/RSX/RSXThread.h"
 +#include "Emu/RSX/Null/NullGSRender.h"
 +#include "Emu/RSX/VK/VKGSRender.h"
@@ -4971,6 +4972,24 @@ index 000000000..75104c15b
 +						fmt::append(out, "\n=== SPU %s (0x%x)\n", *spu.spu_tname.load(), spu.id);
 +						std::any data;
 +						spu.dump_misc(out, data);
++
++						// a running SPU (not waiting on a channel): registers, and its local storage
++						// disassembled to spu-<id>.dis for reading the loop it is stuck in
++						if (!(spu.state & cpu_flag::wait))
++						{
++							std::any regs;
++							spu.dump_regs(out, regs);
++							std::string dis;
++							SPUDisAsm dis_asm(cpu_disasm_mode::normal, spu.ls);
++							for (u32 pc = 0; pc < SPU_LS_SIZE; pc += 4)
++							{
++								dis_asm.disasm(pc);
++								dis += dis_asm.last_opcode;
++								if (!dis.ends_with('\n')) dis += '\n';
++							}
++							fs::write_file(fmt::format("%s/spu-%x.dis", ps4::c_data_root, spu.id), fs::rewrite, dis);
++							fs::write_file(fmt::format("%s/spu-%x.ls", ps4::c_data_root, spu.id), fs::rewrite, spu.ls, SPU_LS_SIZE);
++						}
 +					});
 +					fs::write_file(ps4::c_data_root + "/threads.txt", fs::rewrite, out);
 +					ps4_trace("threads: %zu KiB written to threads.txt", out.size() >> 10);
