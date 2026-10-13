@@ -958,10 +958,31 @@ index d6471ab00..d185d0b7d 100644
  
  		std::lock_guard lock(g_mutex_avcodec_open2);
 diff --git a/rpcs3/Emu/Cell/PPUAnalyser.cpp b/rpcs3/Emu/Cell/PPUAnalyser.cpp
-index 608e213ab..66ea36578 100644
+index 608e213ab..f3365ef26 100644
 --- a/rpcs3/Emu/Cell/PPUAnalyser.cpp
 +++ b/rpcs3/Emu/Cell/PPUAnalyser.cpp
-@@ -3274,5 +3274,11 @@ bool ppu_module<lv2_obj>::analyse(u32 lib_toc, u32 entry, const u32 sec_end, con
+@@ -2827,9 +2827,20 @@ bool ppu_module<lv2_obj>::analyse(u32 lib_toc, u32 entry, const u32 sec_end, con
+ 
+ 	u32 per_instruction_bytes = 0;
+ 
++#ifdef __ORBIS__
++	void ps4_trace(const char* fmt, ...);
++	u64 ps4_progress = 0;
++#endif
++
+ 	// Iterate by address (fmap may grow)
+ 	for (u32 addr_next = start; addr_next != umax;)
+ 	{
++#ifdef __ORBIS__
++		if ((++ps4_progress & 0xfff) == 0)
++		{
++			ps4_trace("ppu: %s block analysis at 0x%x, %llu functions done, %zu in map", name.c_str(), addr_next, ps4_progress, fmap.size());
++		}
++#endif
+ 		// Get next iterator
+ 		const auto it = fmap.lower_bound(addr_next);
+ 
+@@ -3274,5 +3285,11 @@ bool ppu_module<lv2_obj>::analyse(u32 lib_toc, u32 entry, const u32 sec_end, con
  	}
  
  	ppu_log.notice("Block analysis: %zu blocks (%zu enqueued)", funcs.size(), block_queue.size());
@@ -3745,10 +3766,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..4058111cb
+index 000000000..cf4873c67
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1208 @@
+@@ -0,0 +1,1230 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -4257,6 +4278,28 @@ index 000000000..4058111cb
 +			{
 +				g_cfg.core.perf_report.set(true);
 +				g_cfg.core.perf_report_threshold.set(1'000'000); // no per-event log lines
++			}
++			if (!Emu.GetTitleID().empty())
++			{
++				// a game killed by the system while starting leaves no crash.log: its memory, 4 times a
++				// second for 30 s, in boot-trace.log
++				std::thread([]
++				{
++					extern s32 ps4_available_flexible(usz* size) __asm__("sceKernelAvailableFlexibleMemorySize");
++					extern s32 ps4_available_direct(off_t start, off_t end, usz align, off_t* start_out, usz* size_out) __asm__("sceKernelAvailableDirectMemorySize");
++					extern usz ps4_direct_size() __asm__("sceKernelGetDirectMemorySize");
++					for (int i = 0; i < 120; i++)
++					{
++						std::this_thread::sleep_for(std::chrono::milliseconds(250));
++						usz flexible = 0, direct = 0;
++						off_t direct_start = 0;
++						ps4_available_flexible(&flexible);
++						ps4_available_direct(0, static_cast<off_t>(ps4_direct_size()), 0x4000, &direct_start, &direct);
++						int overflow = 0;
++						const usz heap = ps4_heap_in_use_mib(&overflow);
++						ps4_trace("bootwatch: heap %zu MiB (+%d overflow), flexible free %zu MiB, largest direct block %zu MiB", heap, overflow, flexible >> 20, direct >> 20);
++					}
++				}).detach();
 +			}
 +			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/precise-sleep-" + Emu.GetTitleID());
 +			update_hr_sleep_state();
