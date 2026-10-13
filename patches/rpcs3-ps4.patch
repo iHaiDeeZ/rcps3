@@ -3852,10 +3852,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..79a0706d8
+index 000000000..f1ed4190a
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1291 @@
+@@ -0,0 +1,1314 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3876,6 +3876,8 @@ index 000000000..79a0706d8
 +#include "Emu/system_utils.hpp"
 +#include "Emu/emu_callbacks.h"
 +#include "Emu/IdManager.h"
++#include "Emu/Cell/PPUThread.h"
++#include "Emu/Cell/SPUThread.h"
 +#include "Emu/RSX/RSXThread.h"
 +#include "Emu/RSX/Null/NullGSRender.h"
 +#include "Emu/RSX/VK/VKGSRender.h"
@@ -4949,6 +4951,27 @@ index 000000000..79a0706d8
 +							faults ? ticks * 1e6 / utils::get_tsc_freq() / faults : 0., ticks * 1e3 / utils::get_tsc_freq() / secs,
 +							meters.empty() ? "" : " | meters: ", meters.c_str());
 +					}
++				}
++
++				// /data/rpcs3/dump-threads.txt: every 30 s, every PPU thread (registers, call stack, what it
++				// waits for) and every SPU thread's state into /data/rpcs3/threads.txt - for a game that
++				// stops without a crash (Tekken 6 after its auto-save notice)
++				if (static u32 s_dump_tick = 0; ++s_dump_tick % 6 == 0 && Emu.IsRunning() && fs::is_file(ps4::c_data_root + "/dump-threads.txt"))
++				{
++					std::string out = fmt::format("==== %s at %u s\n", Emu.GetTitleID(), s_dump_tick * 5);
++					idm::select<named_thread<ppu_thread>>([&](u32, named_thread<ppu_thread>& ppu)
++					{
++						fmt::append(out, "\n=== PPU %s (0x%x)\n", *ppu.ppu_tname.load(), ppu.id);
++						ppu.dump_all(out);
++					});
++					idm::select<named_thread<spu_thread>>([&](u32, named_thread<spu_thread>& spu)
++					{
++						fmt::append(out, "\n=== SPU %s (0x%x)\n", *spu.spu_tname.load(), spu.id);
++						std::any data;
++						spu.dump_misc(out, data);
++					});
++					fs::write_file(ps4::c_data_root + "/threads.txt", fs::rewrite, out);
++					ps4_trace("threads: %zu KiB written to threads.txt", out.size() >> 10);
 +				}
 +
 +				// the precise guest sleeps (high-resolution timer): how many, asked for and taken on average
