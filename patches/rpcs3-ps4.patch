@@ -3852,10 +3852,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..c2de76cb9
+index 000000000..9df2937de
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1335 @@
+@@ -0,0 +1,1340 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -4045,10 +4045,15 @@ index 000000000..c2de76cb9
 +	return false;
 +}
 +
-+// v01.81: every game, not only the second one - Tekken 6 started from Big Picture was killed
-+// within seconds on every try, and ran when booted from launch.txt
++// Only after a game ran (v01.81 did it for every game: TTT2 and MGS4 booted that way were killed at
++// their first flip - a game's first frame with nothing drawn before it in the process - v01.85)
 +bool ps4_boot_in_fresh_process(const std::string& path)
 +{
++	if (!g_ps4_game_ran.load())
++	{
++		return false;
++	}
++
 +	if (!fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + "\n"))
 +	{
 +		return false;
