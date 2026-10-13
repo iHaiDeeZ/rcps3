@@ -937,6 +937,35 @@ index 5f9eb7954..f6e3a4048 100644
  
  // Error Codes
  enum CellMicInError : u32
+diff --git a/rpcs3/Emu/Cell/Modules/cellMsgDialog.cpp b/rpcs3/Emu/Cell/Modules/cellMsgDialog.cpp
+index 0c023471e..e653e05d3 100644
+--- a/rpcs3/Emu/Cell/Modules/cellMsgDialog.cpp
++++ b/rpcs3/Emu/Cell/Modules/cellMsgDialog.cpp
+@@ -141,6 +141,13 @@ struct msg_dlg_thread_info
+ 
+ 					dlg->close(true, true);
+ 				}
++				else
++				{
++					// The dialog was already closed (by a button, or by the game): nothing left to
++					// close. Without this the thread spun at 100% forever (Tekken 6's auto-save
++					// notice, closed with X before its 10 s delay ran out).
++					wait_until.compare_and_swap_test(new_value, 0);
++				}
+ 			}
+ 			else if (const auto dlg = g_fxo->get<msg_info>().get())
+ 			{
+@@ -151,6 +158,10 @@ struct msg_dlg_thread_info
+ 
+ 				dlg->on_close(CELL_MSGDIALOG_BUTTON_NONE);
+ 			}
++			else
++			{
++				wait_until.compare_and_swap_test(new_value, 0);
++			}
+ 		}
+ 	}
+ 
 diff --git a/rpcs3/Emu/Cell/Modules/cellVdec.cpp b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
 index d6471ab00..d185d0b7d 100644
 --- a/rpcs3/Emu/Cell/Modules/cellVdec.cpp
@@ -1676,6 +1705,37 @@ index e5c556d3b..c990d1f89 100644
  	sys_ppu_thread.trace("sys_ppu_thread_yield()");
  
  	const s32 success = lv2_obj::yield(ppu) ? CELL_OK : CELL_CANCEL;
+diff --git a/rpcs3/Emu/Cell/lv2/sys_process.cpp b/rpcs3/Emu/Cell/lv2/sys_process.cpp
+index 614b1f3fe..98f58a41e 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_process.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_process.cpp
+@@ -431,6 +431,10 @@ void _sys_process_exit2(ppu_thread& ppu, s32 status, vm::ptr<sys_exit2_param> ar
+ 	lv2_exitspawn(ppu, argv, envp, data);
+ }
+ 
++#ifdef __ORBIS__
++bool ps4_exitspawn_in_fresh_process(const std::vector<std::string>& argv, const std::vector<std::string>& envp, const std::vector<u8>& data); // ps4/ps4_main.cpp
++#endif
++
+ void lv2_exitspawn(ppu_thread& ppu, std::vector<std::string>& argv, std::vector<std::string>& envp, std::vector<u8>& data)
+ {
+ 	ppu.state += cpu_flag::wait;
+@@ -442,6 +446,15 @@ void lv2_exitspawn(ppu_thread& ppu, std::vector<std::string>& argv, std::vector<
+ 	{
+ 		sys_process.success("Process finished -> %s", argv[0]);
+ 
++#ifdef __ORBIS__
++		// A game booted again in the same process died (MGS4's launcher handing over to
++		// mgs/MGS4.SELF, killed by the system 1 s later, v01.79): like a game switch, a fresh one
++		if (!is_real_reboot && ps4_exitspawn_in_fresh_process(argv, envp, data))
++		{
++			return;
++		}
++#endif
++
+ 		std::string disc;
+ 
+ 		if (Emu.GetCat() == "DG" || Emu.GetCat() == "GD")
 diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
 index 10ac8aa83..dd24f1e06 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
@@ -2742,10 +2802,35 @@ index 191a111e7..fdc5e7135 100644
  #include <variant>
  using display_handle_t = std::variant<
 diff --git a/rpcs3/Emu/System.cpp b/rpcs3/Emu/System.cpp
-index c918fd5a5..3103e349d 100644
+index c918fd5a5..26845518c 100644
 --- a/rpcs3/Emu/System.cpp
 +++ b/rpcs3/Emu/System.cpp
-@@ -2558,6 +2558,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+@@ -81,6 +81,9 @@ std::string g_cfg_defaults;
+ atomic_t<u64> g_watchdog_hold_ctr{0};
+ 
+ extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
++#ifdef __ORBIS__
++extern atomic_t<bool> g_ps4_spawn; // ps4/ps4_main.cpp: this boot continues an exitspawn (argv[0] is the executable)
++#endif
+ extern void spu_load_exec(const spu_exec_object&);
+ extern void spu_load_rel_exec(const spu_rel_object&);
+ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_module<lv2_obj>*>* loaded_prx, bool is_fast_compilation);
+@@ -1688,6 +1691,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+ 
+ 			// ISOs that are install discs will error if set to EBOOT.BIN
+ 			// so this should cover both of them
++#ifdef __ORBIS__
++			if (g_ps4_spawn.exchange(false) && !argv.empty() && argv[0].starts_with("/dev_bdvd/") && fs::is_file(iso_device::virtual_device_name + argv[0].substr(9)))
++			{
++				path = iso_device::virtual_device_name + argv[0].substr(9);
++				sys_log.success("PS4: continuing exitspawn with %s", argv[0]);
++			}
++			else
++#endif
+ 			if (fs::exists(path + m_game_dir + "/USRDIR/EBOOT.BIN"))
+ 			{
+ 				path = path + m_game_dir + "/USRDIR/EBOOT.BIN";
+@@ -2558,6 +2569,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
  			return game_boot_result::decryption_error;
  		}
  
@@ -3765,10 +3850,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..cf4873c67
+index 000000000..91f32d229
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1230 @@
+@@ -0,0 +1,1283 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3916,6 +4001,43 @@ index 000000000..cf4873c67
 +// killed by the system (v01.58, v01.63). So every game after the first gets a fresh process: the
 +// game goes into launch.txt and the app restarts into it (Big Picture comes back when it ends).
 +std::atomic<bool> g_ps4_game_ran{false};
++
++// exitspawn of a disc game in a fresh process: launch.txt holds the disc, "spawn", then the
++// argv / envp / data the new executable gets
++atomic_t<bool> g_ps4_spawn{false};
++static std::vector<std::string> s_spawn_argv, s_spawn_envp;
++static std::vector<u8> s_spawn_data;
++
++bool ps4_exitspawn_in_fresh_process(const std::vector<std::string>& argv, const std::vector<std::string>& envp, const std::vector<u8>& data)
++{
++	const std::string disc = Emu.GetLastBoot();
++	if (argv.empty() || !argv[0].starts_with("/dev_bdvd/") || disc.size() < 4 || fmt::to_lower(disc.substr(disc.size() - 4)) != ".iso")
++	{
++		return false;
++	}
++
++	std::string text = disc + "\nspawn\n";
++	for (const auto& a : argv) text += "argv " + a + "\n";
++	for (const auto& e : envp) text += "envp " + e + "\n";
++	if (!data.empty())
++	{
++		text += "data ";
++		for (u8 b : data) fmt::append(text, "%02x", b);
++		text += "\n";
++	}
++
++	if (!fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, text))
++	{
++		return false;
++	}
++
++	ps4_trace("restarting the app for exitspawn to %s (%zu args)", argv[0].c_str(), argv.size());
++	logs::listener::sync_all();
++	const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
++	ps4_trace("sceSystemServiceLoadExec failed: 0x%x", r);
++	fs::remove_file(ps4::c_data_root + "/launch.txt");
++	return false;
++}
 +
 +bool ps4_boot_in_fresh_process(const std::string& path)
 +{
@@ -4701,9 +4823,19 @@ index 000000000..cf4873c67
 +		f.close();
 +		fs::remove_file(path);
 +
-+		if (const usz end = target.find_first_of("\r\n"); end != umax)
++		// lines after the first: an exitspawn to continue
++		std::vector<std::string> lines = fmt::split(target, {"\r\n", "\n"});
++		target = lines.empty() ? std::string{} : lines[0];
++		for (usz i = 1; i < lines.size(); i++)
 +		{
-+			target.resize(end);
++			const std::string& l = lines[i];
++			if (l == "spawn") g_ps4_spawn = true;
++			else if (l.starts_with("argv ")) s_spawn_argv.push_back(l.substr(5));
++			else if (l.starts_with("envp ")) s_spawn_envp.push_back(l.substr(5));
++			else if (l.starts_with("data "))
++			{
++				for (usz k = 5; k + 1 < l.size(); k += 2) s_spawn_data.push_back(static_cast<u8>(std::stoul(l.substr(k, 2), nullptr, 16)));
++			}
 +		}
 +
 +		return target;
@@ -4963,8 +5095,14 @@ index 000000000..cf4873c67
 +	{
 +		queue_main_call([target]()
 +		{
-+			ps4_trace("booting %s", target.c_str());
++			ps4_trace("booting %s%s", target.c_str(), g_ps4_spawn ? fmt::format(" (exitspawn to %s)", s_spawn_argv.empty() ? "?" : s_spawn_argv[0]).c_str() : "");
 +			Emu.SetForceBoot(true);
++			if (g_ps4_spawn)
++			{
++				Emu.argv = s_spawn_argv;
++				Emu.envp = s_spawn_envp;
++				Emu.data = s_spawn_data;
++			}
 +
 +			if (const game_boot_result error = Emu.BootGame(target, "", false, cfg_mode::custom, ""); error != game_boot_result::no_errors)
 +			{
