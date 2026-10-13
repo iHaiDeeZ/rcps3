@@ -203,6 +203,8 @@ int traceFd() {
         }
         if (gameRun || stat("/data/rpcs3/last-stop.txt", &st) == 0)
             rename("/data/rpcs3/boot-trace.log", "/data/rpcs3/boot-trace-game.log");
+        else  // rpcs3: the run before this one (a game killed by the system leaves no crash.log)
+            rename("/data/rpcs3/boot-trace.log", "/data/rpcs3/boot-trace-prev.log");
         g_traceFd = open("/data/rpcs3/boot-trace.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     }
     return g_traceFd;
