@@ -294,7 +294,7 @@ index 962f347bf..8ee964fc7 100644
  #if 0
  	static const struct tmp_perf_map
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..d2c9c7e5e 100644
+index 322333c11..dad7c799e 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,20 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -338,7 +338,7 @@ index 322333c11..d2c9c7e5e 100644
  	int mib[] = {
  		CTL_KERN,
  		KERN_PROC,
-@@ -2522,7 +2536,13 @@ const bool s_exception_handler_set = []() -> bool
+@@ -2522,7 +2536,18 @@ const bool s_exception_handler_set = []() -> bool
  
  #else
  
@@ -347,13 +347,58 @@ index 322333c11..d2c9c7e5e 100644
 +// PS4 (rpcs3): port/ps4_crashlog.cpp's handlers, installed before RPCS3's (constructor priority 101).
 +// A fault RPCS3 can't handle goes on to them: crash.log gets the registers and every thread's stack.
 +static struct ::sigaction s_ps4_previous_segv{}, s_ps4_previous_bus{};
++
++// Faults RPCS3 handles (page protection: texture cache, reservations, code invalidation, guard
++// pages): each one is a kernel trap and a signal delivery. Counted for the perf monitor.
++atomic_t<u64> g_ps4_faults{0};
++atomic_t<u64> g_ps4_fault_ticks{0};
 +#endif
 +
 +static void signal_handler([[maybe_unused]] int sig, siginfo_t* info, void* uct) noexcept
  {
  	ucontext_t* context = static_cast<ucontext_t*>(uct);
  
-@@ -2651,6 +2671,13 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+@@ -2583,11 +2608,23 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+ 	const u64 seg_off = (reinterpret_cast<u64>(info->si_addr) - reinterpret_cast<u64>(vm::g_exec_addr)) - vm::g_exec_addr_seg_offset;
+ 	const auto cause = is_executing ? "executing" : is_writing ? "writing" : "reading";
+ 
++#ifdef __ORBIS__
++	const u64 ps4_fault_start = utils::get_tsc();
++	const auto ps4_handled = [&]
++	{
++		g_ps4_faults++;
++		g_ps4_fault_ticks += utils::get_tsc() - ps4_fault_start;
++	};
++#else
++	const auto ps4_handled = [] {};
++#endif
++
+ 	if (auto [addr, ok] = vm::try_get_addr(info->si_addr); ok && !is_executing)
+ 	{
+ 		// Try to process access violation
+ 		if (thread_ctrl::get_current() && handle_access_violation(addr, is_writing, false, context))
+ 		{
++			ps4_handled();
+ 			return;
+ 		}
+ 	}
+@@ -2596,6 +2633,7 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+ 	{
+ 		if (thread_ctrl::get_current() && handle_access_violation(static_cast<u32>(exec64), is_writing, true, context))
+ 		{
++			ps4_handled();
+ 			return;
+ 		}
+ 	}
+@@ -2603,6 +2641,7 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+ 	{
+ 		if (thread_ctrl::get_current() && handle_access_violation(static_cast<u32>(seg_off * 2), is_writing, true, context))
+ 		{
++			ps4_handled();
+ 			return;
+ 		}
+ 	}
+@@ -2651,6 +2690,13 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
  	sys_log.notice("\n%s", dump_useful_thread_info());
  	logs::listener::sync_all();
  
@@ -367,7 +412,7 @@ index 322333c11..d2c9c7e5e 100644
  	if (IsDebuggerPresent())
  	{
  		// Convert to SIGTRAP
-@@ -2692,13 +2719,21 @@ const bool s_exception_handler_set = []() -> bool
+@@ -2692,13 +2738,21 @@ const bool s_exception_handler_set = []() -> bool
  	sigemptyset(&sa.sa_mask);
  	sa.sa_sigaction = signal_handler;
  
@@ -390,7 +435,7 @@ index 322333c11..d2c9c7e5e 100644
  	if (::sigaction(SIGBUS, &sa, NULL) == -1)
  	{
  		std::fprintf(stderr, "sigaction(SIGBUS) failed (%d).\n", errno);
-@@ -2726,6 +2761,13 @@ const bool s_exception_handler_set = []() -> bool
+@@ -2726,6 +2780,13 @@ const bool s_exception_handler_set = []() -> bool
  
  #endif
  
@@ -404,7 +449,7 @@ index 322333c11..d2c9c7e5e 100644
  const bool s_terminate_handler_set = []() -> bool
  {
  	std::set_terminate([]()
-@@ -2736,6 +2778,24 @@ const bool s_terminate_handler_set = []() -> bool
+@@ -2736,6 +2797,24 @@ const bool s_terminate_handler_set = []() -> bool
  			utils::trap();
  		}
  
@@ -429,7 +474,7 @@ index 322333c11..d2c9c7e5e 100644
  		report_fatal_error("RPCS3 has abnormally terminated.");
  	});
  
-@@ -2773,6 +2833,20 @@ void thread_base::start()
+@@ -2773,6 +2852,20 @@ void thread_base::start()
  	pthread_attr_setschedpolicy(&attrs, SCHED_RR);
  	pthread_attr_setschedparam(&attrs, &sp);
  	ensure(pthread_create(&thread_id, &attrs, entry_point, this) == 0);
@@ -450,7 +495,7 @@ index 322333c11..d2c9c7e5e 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -2846,8 +2920,61 @@ void thread_base::initialize(void (*error_cb)())
+@@ -2846,8 +2939,61 @@ void thread_base::initialize(void (*error_cb)())
  	set_name(thread_ctrl::get_name_cached());
  }
  
@@ -512,7 +557,7 @@ index 322333c11..d2c9c7e5e 100644
  #ifdef _WIN32
  	if (SetThreadDescriptionImport)
  	{
-@@ -3267,6 +3394,14 @@ thread_base::~thread_base() noexcept
+@@ -3267,6 +3413,14 @@ thread_base::~thread_base() noexcept
  		pthread_join(reinterpret_cast<pthread_t>(m_thread.load()), nullptr);
  #endif
  	}
@@ -527,7 +572,7 @@ index 322333c11..d2c9c7e5e 100644
  }
  
  bool thread_base::join(bool dtor) const
-@@ -3429,6 +3564,14 @@ void thread_base::exec()
+@@ -3429,6 +3583,14 @@ void thread_base::exec()
  
  void thread_ctrl::set_name(std::string name)
  {
@@ -542,7 +587,7 @@ index 322333c11..d2c9c7e5e 100644
  	ensure(g_tls_this_thread);
  	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
  	g_tls_this_thread->set_name(std::move(name));
-@@ -3843,6 +3986,15 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3843,6 +4005,15 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -558,7 +603,7 @@ index 322333c11..d2c9c7e5e 100644
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +4026,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +4045,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -568,7 +613,7 @@ index 322333c11..d2c9c7e5e 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +4055,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +4074,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -586,7 +631,7 @@ index 322333c11..d2c9c7e5e 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4118,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4137,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -602,7 +647,7 @@ index 322333c11..d2c9c7e5e 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4180,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4199,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
@@ -912,8 +957,24 @@ index d6471ab00..d185d0b7d 100644
  		AVDictionary* opts = nullptr;
  
  		std::lock_guard lock(g_mutex_avcodec_open2);
+diff --git a/rpcs3/Emu/Cell/PPUAnalyser.cpp b/rpcs3/Emu/Cell/PPUAnalyser.cpp
+index 608e213ab..66ea36578 100644
+--- a/rpcs3/Emu/Cell/PPUAnalyser.cpp
++++ b/rpcs3/Emu/Cell/PPUAnalyser.cpp
+@@ -3274,5 +3274,11 @@ bool ppu_module<lv2_obj>::analyse(u32 lib_toc, u32 entry, const u32 sec_end, con
+ 	}
+ 
+ 	ppu_log.notice("Block analysis: %zu blocks (%zu enqueued)", funcs.size(), block_queue.size());
++#ifdef __ORBIS__
++	{
++		void ps4_trace(const char* fmt, ...);
++		ps4_trace("ppu: %s analysed, %zu blocks", name.c_str(), funcs.size());
++	}
++#endif
+ 	return true;
+ }
 diff --git a/rpcs3/Emu/Cell/PPUThread.cpp b/rpcs3/Emu/Cell/PPUThread.cpp
-index 6794294f5..e11e371cc 100644
+index 6794294f5..982365ba4 100644
 --- a/rpcs3/Emu/Cell/PPUThread.cpp
 +++ b/rpcs3/Emu/Cell/PPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -955,6 +1016,46 @@ index 6794294f5..e11e371cc 100644
  }
  
  struct jit_core_allocator
+@@ -4887,9 +4908,19 @@ extern void ppu_initialize()
+ 	}
+ }
+ 
++#ifdef __ORBIS__
++void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++#endif
++
+ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size)
+ {
+ 	ppu_log.notice("Entering ppu_initialize(const ppu_module&..)");
++#ifdef __ORBIS__
++	if (!check_only)
++	{
++		ps4_trace("ppu: initialize %s (%zu functions)", info.name.c_str(), info.get_funcs().size());
++	}
++#endif
+ 
+ 	struct log_guard
+ 	{
+@@ -5816,6 +5847,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+ 		usz mod_index = umax;
+ 
+ 		ppu_log.notice("Loading %u modules", link_workload.size());
++#ifdef __ORBIS__
++		ps4_trace("ppu: loading %zu modules (%zu to compile)", link_workload.size(), workload.size());
++#endif
+ 
+ 		for (const auto& [obj_name, is_compiled] : link_workload)
+ 		{
+@@ -5826,6 +5860,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+ 				break;
+ 			}
+ 
++#ifdef __ORBIS__
++			ps4_trace("ppu: module #%zu %s%s", mod_index, obj_name.c_str(), is_compiled ? " (new)" : "");
++#endif
+ 			if (!failed_to_load && !jits[mod_index / c_modules_per_jit]->add(cache_path + obj_name))
+ 			{
+ 				ppu_log.error("LLVM: Failed to load module %s", obj_name);
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 index c444e5e98..033da3de0 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
@@ -2577,6 +2678,50 @@ index 191a111e7..fdc5e7135 100644
  #else
  #include <variant>
  using display_handle_t = std::variant<
+diff --git a/rpcs3/Emu/perf_meter.cpp b/rpcs3/Emu/perf_meter.cpp
+index d01fc97f0..c8cd5770d 100644
+--- a/rpcs3/Emu/perf_meter.cpp
++++ b/rpcs3/Emu/perf_meter.cpp
+@@ -135,6 +135,39 @@ void perf_stat_base::remove(u64 ns[66], const char* name) noexcept
+ 	}
+ }
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3): every meter's events and time since the last call, busiest first:
++// "NAME n/s avg-us total-ms/s". The per-thread counters are taken and zeroed here (a race with
++// the owning thread can drop an event; fine for a running summary).
++std::string ps4_perf_meters(double secs)
++{
++	std::map<std::string, std::pair<u64, u64>> sums;
++	{
++		std::lock_guard lock(s_perf_mutex);
++		for (auto& [name, ns] : s_perf_sources)
++		{
++			auto& s = sums[name];
++			s.first += atomic_storage<u64>::exchange(ns[0], 0);
++			s.second += atomic_storage<u64>::exchange(ns[65], 0);
++		}
++	}
++
++	std::vector<std::pair<std::string, std::pair<u64, u64>>> order(sums.begin(), sums.end());
++	std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
++
++	std::string out;
++	for (const auto& [name, s] : order)
++	{
++		if (s.first)
++		{
++			fmt::append(out, "%s%s %.0f/s %.1fus %.1fms/s", out.empty() ? "" : ", ", name, s.first / secs, s.second / 1000. / s.first, s.second / 1e6 / secs);
++		}
++	}
++
++	return out;
++}
++#endif
++
+ void perf_stat_base::report() noexcept
+ {
+ 	std::lock_guard lock(s_perf_mutex);
 diff --git a/rpcs3/Emu/title.cpp b/rpcs3/Emu/title.cpp
 index 62306f072..916939f3a 100644
 --- a/rpcs3/Emu/title.cpp
@@ -3531,10 +3676,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..5a6c49fd0
+index 000000000..4058111cb
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1208 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -3579,6 +3724,9 @@ index 000000000..5a6c49fd0
 +#include "rpcs3_version.h"
 +
 +extern atomic_t<bool> g_big_picture_mode_active; // Emu/System.cpp: the game list is showing
++extern atomic_t<u64> g_ps4_faults;      // Utilities/Thread.cpp: faults RPCS3 handled
++extern atomic_t<u64> g_ps4_fault_ticks;
++std::string ps4_perf_meters(double secs); // Emu/perf_meter.cpp
 +
 +// Applied after a settings change (as in main_application.cpp)
 +namespace audio
@@ -4035,6 +4183,11 @@ index 000000000..5a6c49fd0
 +			if (!Emu.GetTitleID().empty())
 +			{
 +				g_ps4_game_ran = true;
++			}
++			if (fs::is_file(ps4::c_data_root + "/meters.txt"))
++			{
++				g_cfg.core.perf_report.set(true);
++				g_cfg.core.perf_report_threshold.set(1'000'000); // no per-event log lines
 +			}
 +			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/precise-sleep-" + Emu.GetTitleID());
 +			update_hr_sleep_state();
@@ -4533,6 +4686,19 @@ index 000000000..5a6c49fd0
 +				const usz heap_mib = ps4_heap_in_use_mib(&overflow_heaps);
 +				ps4_trace("perf: %.1f frames/s, heap %zu MiB in use (+%d overflow), free: flexible %zu MiB, largest direct block %zu MiB | %s",
 +					(frames - last_frames) / secs, heap_mib, overflow_heaps, flexible >> 20, direct >> 20, threads);
++
++				// faults RPCS3 handled (each a kernel trap) and, with meters.txt, RPCS3's perf meters
++				{
++					const u64 faults = g_ps4_faults.exchange(0);
++					const u64 ticks = g_ps4_fault_ticks.exchange(0);
++					std::string meters = g_cfg.core.perf_report ? ps4_perf_meters(secs) : std::string{};
++					if (faults || !meters.empty())
++					{
++						ps4_trace("sync: faults %.0f/s, %.1f us each (%.1f ms/s)%s%s", faults / secs,
++							faults ? ticks * 1e6 / utils::get_tsc_freq() / faults : 0., ticks * 1e3 / utils::get_tsc_freq() / secs,
++							meters.empty() ? "" : " | meters: ", meters.c_str());
++					}
++				}
 +
 +				// the precise guest sleeps (high-resolution timer): how many, asked for and taken on average
 +				if (const u64 n = g_hr_sleeps.exchange(0))
