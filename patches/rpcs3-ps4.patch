@@ -1204,7 +1204,7 @@ index c444e5e98..033da3de0 100644
  			else
  			{
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..3fbf2942d 100644
+index 9c8064979..26a8c394c 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1243,7 +1243,7 @@ index 9c8064979..3fbf2942d 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5850,16 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5850,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -1253,7 +1253,9 @@ index 9c8064979..3fbf2942d 100644
 +						// PS4 - before looking for new jobs. DMC4's main thread waits every frame for a
 +						// SPURS job's result (cellSyncQueueTryPop from SPURS kernel 0, v01.67): in fights
 +						// those late pickups added up to the slow motion. Back off only beyond 4 busy SPUs.
-+						const u32 true_free = utils::sub_saturate<u32>(utils::get_thread_count(), 3);
++						// /data/rpcs3/spurs-upstream-<title ID>.txt: upstream's rule for that game
++						extern atomic_t<bool> g_ps4_spurs_upstream;
++						const u32 true_free = utils::sub_saturate<u32>(utils::get_thread_count(), g_ps4_spurs_upstream ? 10 : 3);
 +#else
  						const u32 true_free = utils::sub_saturate<u32>(utils::get_thread_count(), 10);
 +#endif
@@ -3850,10 +3852,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..91f32d229
+index 000000000..79a0706d8
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1283 @@
+@@ -0,0 +1,1291 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -4001,6 +4003,7 @@ index 000000000..91f32d229
 +// killed by the system (v01.58, v01.63). So every game after the first gets a fresh process: the
 +// game goes into launch.txt and the app restarts into it (Big Picture comes back when it ends).
 +std::atomic<bool> g_ps4_game_ran{false};
++atomic_t<bool> g_ps4_spurs_upstream{false}; // Emu/Cell/SPUThread.cpp
 +
 +// exitspawn of a disc game in a fresh process: launch.txt holds the disc, "spawn", then the
 +// argv / envp / data the new executable gets
@@ -4039,19 +4042,17 @@ index 000000000..91f32d229
 +	return false;
 +}
 +
++// v01.81: every game, not only the second one - Tekken 6 started from Big Picture was killed
++// within seconds on every try, and ran when booted from launch.txt
 +bool ps4_boot_in_fresh_process(const std::string& path)
 +{
-+	if (!g_ps4_game_ran.load())
-+	{
-+		return false;
-+	}
-+
 +	if (!fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + "\n"))
 +	{
 +		return false;
 +	}
 +
-+	ps4_trace("restarting the app for %s (a game already ran in this process)", path.c_str());
++	ps4_trace("restarting the app for %s", path.c_str());
++	logs::listener::sync_all();
 +	const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
 +	ps4_trace("sceSystemServiceLoadExec failed: 0x%x", r);
 +	fs::remove_file(ps4::c_data_root + "/launch.txt");
@@ -4421,6 +4422,13 @@ index 000000000..91f32d229
 +						ps4_trace("bootwatch: heap %zu MiB (+%d overflow), flexible free %zu MiB, largest direct block %zu MiB", heap, overflow, flexible >> 20, direct >> 20);
 +					}
 +				}).detach();
++			}
++			{
++				g_ps4_spurs_upstream = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/spurs-upstream-" + Emu.GetTitleID() + ".txt");
++				if (g_ps4_spurs_upstream)
++				{
++					ps4_trace("SPURS idle back-off: upstream (spurs-upstream-%s.txt)", Emu.GetTitleID().c_str());
++				}
 +			}
 +			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/precise-sleep-" + Emu.GetTitleID());
 +			update_hr_sleep_state();
@@ -5038,6 +5046,8 @@ index 000000000..91f32d229
 +	static_cast<void>(named_thread("", [](int) {}));
 +
 +	// Logs: RPCS3.log (everything), and the important lines in boot-trace.log
++	// the run before this one keeps its log (a game that killed the app is followed by the next start)
++	fs::rename(fs::get_log_dir() + "RPCS3.log", fs::get_log_dir() + "RPCS3-prev.log", true);
 +	std::unique_ptr<logs::listener> log_file = logs::make_file_listener(fs::get_log_dir() + "RPCS3.log", 256 * 1024 * 1024);
 +	trace_listener tracer;
 +	logs::listener::add(&tracer);
