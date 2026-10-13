@@ -2721,6 +2721,32 @@ index 191a111e7..fdc5e7135 100644
  #else
  #include <variant>
  using display_handle_t = std::variant<
+diff --git a/rpcs3/Emu/System.cpp b/rpcs3/Emu/System.cpp
+index c918fd5a5..3103e349d 100644
+--- a/rpcs3/Emu/System.cpp
++++ b/rpcs3/Emu/System.cpp
+@@ -2558,6 +2558,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+ 			return game_boot_result::decryption_error;
+ 		}
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): with /data/rpcs3/dump-eboot.txt the decrypted executable is written to
++		// /data/rpcs3/<title ID>.elf (a game update boots through here again and replaces it), for
++		// game-specific patches made offline
++		if (fs::is_file(fs::get_config_dir() + "dump-eboot.txt"))
++		{
++			const u64 pos = elf_file.pos();
++			elf_file.seek(0);
++			const auto bytes = elf_file.to_vector<u8>();
++			elf_file.seek(pos);
++			const std::string out = fs::get_config_dir() + (m_title_id.empty() ? std::string("eboot") : m_title_id) + ".elf";
++			sys_log.success("PS4: decrypted executable (%u bytes) %s %s", bytes.size(), fs::write_file(out, fs::rewrite, bytes) ? "written to" : "could not be written to", out);
++		}
++#endif
++
+ 		// Check EBOOT.BIN (before updates - disc games)
+ 		ppu_exec_object ppu_exec;
+ 		ppu_exec.open(elf_file);
 diff --git a/rpcs3/Emu/perf_meter.cpp b/rpcs3/Emu/perf_meter.cpp
 index d01fc97f0..c8cd5770d 100644
 --- a/rpcs3/Emu/perf_meter.cpp
