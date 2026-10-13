@@ -3852,10 +3852,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..f1ed4190a
+index 000000000..75104c15b
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1314 @@
+@@ -0,0 +1,1316 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -4422,6 +4422,8 @@ index 000000000..f1ed4190a
 +						int overflow = 0;
 +						const usz heap = ps4_heap_in_use_mib(&overflow);
 +						ps4_trace("bootwatch: heap %zu MiB (+%d overflow), flexible free %zu MiB, largest direct block %zu MiB", heap, overflow, flexible >> 20, direct >> 20);
++						// RPCS3.log is written behind: a game killed early lost its last second (MGS4)
++						logs::listener::sync_all();
 +					}
 +				}).detach();
 +			}
