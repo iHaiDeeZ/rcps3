@@ -1011,7 +1011,7 @@ index c444e5e98..033da3de0 100644
  			else
  			{
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..cc90eade5 100644
+index 9c8064979..3fbf2942d 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1037,26 +1037,7 @@ index 9c8064979..cc90eade5 100644
  #ifdef __APPLE__
  	pthread_jit_write_protect_np(true);
  #endif
-@@ -3475,7 +3486,18 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
- 		auto& super_data = *vm::get_super_ptr<spu_rdata_t>(addr);
- 		const bool success = [&]()
- 		{
-+#ifdef __ORBIS__
-+			// PS4 (rpcs3): no TSX, so every accurate PUTLLC took the heavyweight vm::writer_lock below.
-+			// DMC4's main thread waits every frame for one SPURS job (group 0x04000100: ~5-6 ms from
-+			// the SPU starting to its result, v01.71), and atomics were a large part of that job's time
-+			// (writer_lock 7.6%, putllc, MFC: v01.68). When only one 16-byte part changes - SPURS'
-+			// counters and flags - a range lock and one CMPXCHG16B do it, as with inaccurate
-+			// reservations; everything else stays accurate ("Accurate SPU Reservations: false" as a
-+			// whole broke DMC4's HLE SPURS calls).
-+			if (diff16_pos != umax)
-+#else
- 			if (!g_cfg.core.spu_accurate_reservations && diff16_pos != umax)
-+#endif
- 			{
- 				vm::range_lock<128>(range_lock, addr, 128);
- 				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
-@@ -4743,6 +4765,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +4754,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -1069,7 +1050,7 @@ index 9c8064979..cc90eade5 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5861,16 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5850,16 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
