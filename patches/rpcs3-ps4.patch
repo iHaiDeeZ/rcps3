@@ -1149,10 +1149,39 @@ index 6794294f5..1ff4aa481 100644
  		u32 guest_code_size = 0;
  		u32 min_addr = umax;
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..033da3de0 100644
+index c444e5e98..4a8ee61f8 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-@@ -8573,7 +8573,7 @@ public:
+@@ -54,6 +54,8 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
+ #include <llvm/Transforms/Scalar/LICM.h>
+ #include <llvm/Transforms/Scalar/LoopPassManager.h>
+ #include <llvm/Transforms/Scalar/SimplifyCFG.h>
++#include <llvm/Transforms/Scalar/GVN.h>
++#include <llvm/Transforms/InstCombine/InstCombine.h>
+ #ifdef _MSC_VER
+ #pragma warning(pop)
+ #else
+@@ -3863,6 +3865,19 @@ public:
+ 		fpm.addPass(DSEPass());
+ 		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
+ 		fpm.addPass(ADCEPass());
++#ifdef __ORBIS__
++		// PS4 (rpcs3): /data/rpcs3/spu-opt.txt adds InstCombine, GVN and another CFG/dead-code round
++		// (upstream stops at the passes above to keep compiles short on a PC; here SPU code runs on
++		// a 1.6 GHz CPU - TTT2's six SPURS threads take ~3.3 cores)
++		static const bool s_spu_opt = fs::is_file(fs::get_config_dir() + "spu-opt.txt");
++		if (s_spu_opt)
++		{
++			fpm.addPass(InstCombinePass());
++			fpm.addPass(GVNPass());
++			fpm.addPass(SimplifyCFGPass());
++			fpm.addPass(ADCEPass());
++		}
++#endif
+ 
+ 		for (auto& f : *m_module)
+ 		{
+@@ -8573,7 +8588,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
  
@@ -1161,7 +1190,7 @@ index c444e5e98..033da3de0 100644
  	{
  		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
  
-@@ -8595,6 +8595,23 @@ public:
+@@ -8595,6 +8610,23 @@ public:
  			return eval(fmuladd(a, b, c, true));
  		}
  
@@ -1185,7 +1214,7 @@ index c444e5e98..033da3de0 100644
  		// Convert to doubles
  		const auto xa = fpcast<f64[4]>(a);
  		const auto xb = fpcast<f64[4]>(b);
-@@ -8633,7 +8650,7 @@ public:
+@@ -8633,7 +8665,7 @@ public:
  			const auto b_clamp = clamp_smax(b, b_known);
  			
  			a_known.fneg();
@@ -1194,7 +1223,7 @@ index c444e5e98..033da3de0 100644
  		});
  
  		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
-@@ -9002,7 +9019,7 @@ public:
+@@ -9002,7 +9034,7 @@ public:
  				const auto a_clamp = clamp_smax(a, a_known);
  				const auto b_clamp = clamp_smax(b, b_known);
  
