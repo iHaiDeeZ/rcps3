@@ -974,7 +974,7 @@ index 608e213ab..66ea36578 100644
  	return true;
  }
 diff --git a/rpcs3/Emu/Cell/PPUThread.cpp b/rpcs3/Emu/Cell/PPUThread.cpp
-index 6794294f5..982365ba4 100644
+index 6794294f5..f3100dc23 100644
 --- a/rpcs3/Emu/Cell/PPUThread.cpp
 +++ b/rpcs3/Emu/Cell/PPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1016,12 +1016,23 @@ index 6794294f5..982365ba4 100644
  }
  
  struct jit_core_allocator
-@@ -4887,9 +4908,19 @@ extern void ppu_initialize()
+@@ -4887,9 +4908,30 @@ extern void ppu_initialize()
  	}
  }
  
 +#ifdef __ORBIS__
 +void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++
++// PS4 (rpcs3): translated PPU code gets LLVM's -O2 function pipeline (SROA, InstCombine, GVN,
++// LICM, DSE, SimplifyCFG...) instead of EarlyCSE alone. Upstream keeps compiling cheap for a PC
++// that recompiles often; here the code is cached and the CPU is slow, so a longer one-time
++// compile for faster code is the better trade. Own cache names ("v8-kuso"). Off with
++// /data/rpcs3/ppu-o1.txt.
++static bool ps4_ppu_o2()
++{
++	static const bool s_on = !fs::is_file(fs::get_config_dir() + "ppu-o1.txt");
++	return s_on;
++}
 +#endif
 +
  bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size)
@@ -1036,7 +1047,19 @@ index 6794294f5..982365ba4 100644
  
  	struct log_guard
  	{
-@@ -5816,6 +5847,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5587,7 +5629,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+ 				settings += ppu_settings::daz_and_ftz;
+ 
+ 			// Write version, hash, CPU, settings
++#ifdef __ORBIS__
++			fmt::append(obj_name, ps4_ppu_o2() ? "v8-kuso-%s-%s-%s.obj" : "v8-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
++#else
+ 			fmt::append(obj_name, "v8-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
++#endif
+ 		}
+ 
+ 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
+@@ -5816,6 +5862,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  		usz mod_index = umax;
  
  		ppu_log.notice("Loading %u modules", link_workload.size());
@@ -1046,7 +1069,7 @@ index 6794294f5..982365ba4 100644
  
  		for (const auto& [obj_name, is_compiled] : link_workload)
  		{
-@@ -5826,6 +5860,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5826,6 +5875,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  				break;
  			}
  
@@ -1056,6 +1079,26 @@ index 6794294f5..982365ba4 100644
  			if (!failed_to_load && !jits[mod_index / c_modules_per_jit]->add(cache_path + obj_name))
  			{
  				ppu_log.error("LLVM: Failed to load module %s", obj_name);
+@@ -6050,9 +6102,19 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
+ 		pb.registerLoopAnalyses(lam);
+ 		pb.crossRegisterProxies(lam, fam, cgam, mam);
+ 
++#ifdef __ORBIS__
++		FunctionPassManager fpm = ps4_ppu_o2() ? pb.buildFunctionSimplificationPipeline(OptimizationLevel::O2, ThinOrFullLTOPhase::None) : FunctionPassManager{};
++
++		if (!ps4_ppu_o2())
++		{
++			// Basic optimizations
++			fpm.addPass(EarlyCSEPass());
++		}
++#else
+ 		FunctionPassManager fpm;
+ 		// Basic optimizations
+ 		fpm.addPass(EarlyCSEPass());
++#endif
+ 
+ 		u32 guest_code_size = 0;
+ 		u32 min_addr = umax;
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 index c444e5e98..033da3de0 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
