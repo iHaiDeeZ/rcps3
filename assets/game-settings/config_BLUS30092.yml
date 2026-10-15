@@ -4,3 +4,5 @@ Core:
   SPU Block Size: Mega
 Audio:
   Disable Sampling Skip: false
+  Desired Audio Buffer Duration: 250
+  Enable Time Stretching: true
