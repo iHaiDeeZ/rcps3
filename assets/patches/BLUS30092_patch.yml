@@ -11,3 +11,30 @@ PPU-d7fadf092e22dbcf9fbc30440779a995f80943f6:
     Patch:
       - [ be32, 0x009db8e0, 0x98030048 ] # setFixedFrame: stb r4,0x48(r3) -> stb r0,0x48(r3)
       - [ be32, 0x009dccb4, 0xc01ea040 ] # sMain ctor: mDeltaTimeLimite from 16.0 (-0x7f64(r30)) to 4.0 (-0x5fc0(r30))
+  "Game speed 95% (with real-time speed)":
+    Games:
+      "Devil May Cry 4":
+        BLUS30092: [ All ]
+    Author: "rcps3"
+    Notes: "The variable frame time is multiplied by 0.95 instead of sMain::mGlobalSpeed (the engine's own speed changes, if any, are ignored). Use one speed patch at a time."
+    Patch Version: 1.0
+    Patch:
+      - [ be32, 0x009dd8a4, 0xc01ea2ec ] # lfs f0,0x7c(r31) -> lfs f0,-0x5d14(r30) = 0.95
+  "Game speed 90% (with real-time speed)":
+    Games:
+      "Devil May Cry 4":
+        BLUS30092: [ All ]
+    Author: "rcps3"
+    Notes: "As the 95% patch, with 0.90. Use one speed patch at a time."
+    Patch Version: 1.0
+    Patch:
+      - [ be32, 0x009dd8a4, 0xc01e974c ] # lfs f0,-0x68b4(r30) = 0.90
+  "Game speed 85% (with real-time speed)":
+    Games:
+      "Devil May Cry 4":
+        BLUS30092: [ All ]
+    Author: "rcps3"
+    Notes: "As the 95% patch, with 0.85. Use one speed patch at a time."
+    Patch Version: 1.0
+    Patch:
+      - [ be32, 0x009dd8a4, 0xc01eb9a0 ] # lfs f0,-0x4660(r30) = 0.85
