@@ -3948,10 +3948,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..23ca94d33
+index 000000000..a6b7cee39
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1356 @@
+@@ -0,0 +1,1383 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -5261,26 +5261,53 @@ index 000000000..23ca94d33
 +	start_perf_monitor();
 +	measure_sleep_accuracy();
 +
-+	// What to run: a game from launch.txt, else Big Picture mode (the game list)
++	// What to run: a game from launch.txt, else Big Picture mode (the game list).
++	// A game from launch.txt starts from Big Picture too: Big Picture runs until it has drawn some
++	// frames, then hands over the way picking the game does. A game that was the first thing the
++	// process drew could be killed at its first flip (TTT2, MGS4's MGS4.SELF after exitspawn:
++	// v01.80-84), the same game started from Big Picture ran (v01.91).
 +	if (const std::string target = take_launch_target(); !target.empty())
 +	{
-+		queue_main_call([target]()
++		queue_main_call([]()
 +		{
-+			ps4_trace("booting %s%s", target.c_str(), g_ps4_spawn ? fmt::format(" (exitspawn to %s)", s_spawn_argv.empty() ? "?" : s_spawn_argv[0]).c_str() : "");
-+			Emu.SetForceBoot(true);
-+			if (g_ps4_spawn)
++			if (!Emu.BootBigPictureMode())
 +			{
-+				Emu.argv = s_spawn_argv;
-+				Emu.envp = s_spawn_envp;
-+				Emu.data = s_spawn_data;
-+			}
-+
-+			if (const game_boot_result error = Emu.BootGame(target, "", false, cfg_mode::custom, ""); error != game_boot_result::no_errors)
-+			{
-+				ps4_trace("booting %s failed: %s", target.c_str(), fmt::format("%s", error).c_str());
-+				Emu.BootBigPictureMode();
++				ps4_trace("Big Picture mode could not start");
 +			}
 +		}, nullptr);
++
++		std::thread([target]()
++		{
++			const u64 start_frames = ps4::frames_presented();
++			for (int i = 0; i < 200 && ps4::frames_presented() < start_frames + 20; i++)
++			{
++				std::this_thread::sleep_for(std::chrono::milliseconds(50));
++			}
++
++			Emu.CallFromMainThread([target]()
++			{
++				ps4_trace("booting %s%s after %llu frames of Big Picture", target.c_str(),
++					g_ps4_spawn ? fmt::format(" (exitspawn to %s)", s_spawn_argv.empty() ? "?" : s_spawn_argv[0]).c_str() : "",
++					static_cast<unsigned long long>(ps4::frames_presented()));
++				Emu.SetContinuousMode(true);
++				Emu.GracefulShutdown(false);
++				g_big_picture_mode_active = true;
++				Emu.SetForceBoot(true);
++				if (g_ps4_spawn)
++				{
++					Emu.argv = s_spawn_argv;
++					Emu.envp = s_spawn_envp;
++					Emu.data = s_spawn_data;
++				}
++
++				if (const game_boot_result error = Emu.BootGame(target, "", false, cfg_mode::custom, ""); error != game_boot_result::no_errors)
++				{
++					g_big_picture_mode_active = false;
++					ps4_trace("booting %s failed: %s", target.c_str(), fmt::format("%s", error).c_str());
++					Emu.BootBigPictureMode();
++				}
++			});
++		}).detach();
 +	}
 +	else
 +	{
