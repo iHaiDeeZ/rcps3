@@ -2467,6 +2467,34 @@ index 8bdd3df5c..a60f4d885 100644
  				if (m_instance == nullptr)
  					m_instance = new fontmgr;
  
+diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
+index bc04cb611..ccbf1e834 100644
+--- a/rpcs3/Emu/RSX/RSXFIFO.cpp
++++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
+@@ -18,6 +18,10 @@ using spu_rdata_t = std::byte[128];
+ extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
+ extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
+ 
++#ifdef __ORBIS__
++bool ps4_rsx_idle_sleep(u64 us); // ps4/ps4_main.cpp
++#endif
++
+ namespace rsx
+ {
+ 	namespace FIFO
+@@ -695,6 +699,12 @@ namespace rsx
+ 				}
+ 				else
+ 				{
++#ifdef __ORBIS__
++					if (get_system_time() - performance_counters.FIFO_idle_timestamp >= 200 && ::ps4_rsx_idle_sleep(100))
++					{
++						return;
++					}
++#endif
+ 					std::this_thread::yield();
+ 				}
+ 
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
 index cae668571..700c9ce1f 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
@@ -3881,10 +3909,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..9df2937de
+index 000000000..4c95ba38b
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1340 @@
+@@ -0,0 +1,1349 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -4097,6 +4125,15 @@ index 000000000..9df2937de
 +}
 +
 +// lv2_obj::wait_timeout: false = not used, sleep the usual way
++// RSX FIFO empty for a while: a short high-resolution sleep instead of spinning on yield, with
++// /data/rpcs3/rsx-idle-sleep.txt (TTT2 keeps ~5.5 of 7 cores busy; the idle RSX spin took most of
++// one). Emu/RSX/RSXFIFO.cpp.
++bool ps4_rsx_idle_sleep(u64 us)
++{
++	static const bool s_on = fs::is_file(ps4::c_data_root + "/rsx-idle-sleep.txt");
++	return s_on && hr_sleep(us);
++}
++
 +bool ps4_precise_sleep(u64 us)
 +{
 +	if (g_hr_sleep_state.load(std::memory_order_relaxed) != 1)
