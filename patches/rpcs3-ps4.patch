@@ -3174,10 +3174,10 @@ index 000000000..876c5e918
 +print(f"{output}: {len(seen)} entry points")
 diff --git a/rpcs3/ps4/ps4_audio_backend.cpp b/rpcs3/ps4/ps4_audio_backend.cpp
 new file mode 100644
-index 000000000..f909d2e34
+index 000000000..63feac2c2
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_audio_backend.cpp
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,221 @@
 +#include "stdafx.h"
 +#include "ps4_audio_backend.h"
 +#include "ps4_platform.h"
@@ -3187,7 +3187,11 @@ index 000000000..f909d2e34
 +#include <orbis/AudioOut.h>
 +#include <orbis/libkernel.h>
 +
++#include "Utilities/File.h"
++
 +#include <chrono>
++#include <thread>
++#include <vector>
 +#include <cstring>
 +#include <mutex>
 +
@@ -3319,6 +3323,15 @@ index 000000000..f909d2e34
 +	u64 grains = 0, short_grains = 0, missing_bytes = 0;
 +	auto last_report = std::chrono::steady_clock::now();
 +
++	// /data/rpcs3/audio-capture.txt appearing (checked every ~5 s; created over FTP at the moment
++	// to record): the next 60 s of sound played (raw 48 kHz stereo as sent to the PS4, float or s16)
++	// to /data/rpcs3/audio-capture.raw, kept in memory and written at the end so the capture itself
++	// can't make the sound stutter. The trigger file is removed when the capture starts.
++	std::vector<u8> capture;
++	bool capturing = false;
++	u64 capture_check = 0;
++	const usz capture_limit = static_cast<usz>(c_output_rate) * 60 / c_grain_frames * bytes;
++
 +	while (m_running)
 +	{
 +		u32 written = 0;
@@ -3357,6 +3370,30 @@ index 000000000..f909d2e34
 +
 +		// the emulator is behind (or paused): silence for the rest
 +		std::memset(m_buffer.data() + written, 0, bytes - written);
++
++		if (!capturing && ++capture_check % 1024 == 0 && fs::is_file(fs::get_config_dir() + "audio-capture.txt"))
++		{
++			fs::remove_file(fs::get_config_dir() + "audio-capture.txt");
++			capture.clear();
++			capture.reserve(capture_limit);
++			capturing = true;
++			ps4_audio_log.success("capturing 60 s of sound (%u bytes per %u-frame grain, %s)", bytes, c_grain_frames, bytes == c_grain_frames * 8 ? "float" : "s16");
++		}
++
++		if (capturing && playing)
++		{
++			capture.insert(capture.end(), m_buffer.begin(), m_buffer.end());
++			if (capture.size() >= capture_limit)
++			{
++				capturing = false;
++				std::thread([data = std::move(capture)]()
++				{
++					fs::write_file(fs::get_config_dir() + "audio-capture.raw", fs::rewrite, data);
++				}).detach();
++				ps4_audio_log.success("sound capture written to audio-capture.raw");
++			}
++		}
++
 +		sceAudioOutOutput(m_port, m_buffer.data());
 +	}
 +
