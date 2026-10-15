@@ -822,6 +822,65 @@ index f53c6844b..061e30cf0 100644
      # Build rpcs3_lib
      add_library(rpcs3_lib STATIC)
  
+diff --git a/rpcs3/Crypto/unedat.cpp b/rpcs3/Crypto/unedat.cpp
+index 20cdc5b6c..2d1e345ad 100644
+--- a/rpcs3/Crypto/unedat.cpp
++++ b/rpcs3/Crypto/unedat.cpp
+@@ -932,7 +932,26 @@ u64 EDATADecrypter::ReadData(u64 pos, u8* data, u64 size, bool verbose)
+ 
+ 	for (u32 i = starting_block; i < ending_block; i++)
+ 	{
+-		u64 res = decrypt_block(edata_file, data_buf, edatHeader, npdHeader, reinterpret_cast<u8*>(&dec_key), i, total_blocks, edatHeader.file_size, true, verbose);
++		u64 res = umax;
++		{
++			std::lock_guard lock(m_cache_mutex);
++
++			if (i == m_cache_block)
++			{
++				res = m_cache.size();
++				std::memcpy(data_buf.data(), m_cache.data(), res);
++			}
++			else
++			{
++				res = decrypt_block(edata_file, data_buf, edatHeader, npdHeader, reinterpret_cast<u8*>(&dec_key), i, total_blocks, edatHeader.file_size, true, verbose);
++
++				if (res != umax && res <= data_buf.size())
++				{
++					m_cache.assign(data_buf.begin(), data_buf.begin() + res);
++					m_cache_block = i;
++				}
++			}
++		}
+ 
+ 		if (res == umax)
+ 		{
+diff --git a/rpcs3/Crypto/unedat.h b/rpcs3/Crypto/unedat.h
+index 266c527f3..d6aad4292 100644
+--- a/rpcs3/Crypto/unedat.h
++++ b/rpcs3/Crypto/unedat.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
+ #include <array>
++#include <mutex>
++#include <vector>
+ #include "Utilities/File.h"
+ 
+ constexpr u32 SDAT_FLAG = 0x01000000;
+@@ -88,6 +90,13 @@ struct EDATADecrypter final : fs::file_base
+ 
+ 	u128 dec_key{};
+ 
++	// The last block decrypted: a game reading an EDAT in pieces smaller than a block (a streamed
++	// video) had every block decrypted and hash-checked again for each piece (Dante's Inferno's
++	// cutscenes, from 2.8 GB BIGFILE*.EDATs, slow and hitching on the PS4)
++	std::mutex m_cache_mutex;
++	u32 m_cache_block = umax;
++	std::vector<u8> m_cache;
++
+ public:
+ 	EDATADecrypter(fs::file&& input, u128 dec_key = {}, std::string file_name = {}, bool is_key_final = true) noexcept
+ 		: m_edata_file(std::move(input))
 diff --git a/rpcs3/Emu/CMakeLists.txt b/rpcs3/Emu/CMakeLists.txt
 index 018e9d11b..4e645fb00 100644
 --- a/rpcs3/Emu/CMakeLists.txt
