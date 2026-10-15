@@ -882,7 +882,7 @@ index 266c527f3..d6aad4292 100644
  	EDATADecrypter(fs::file&& input, u128 dec_key = {}, std::string file_name = {}, bool is_key_final = true) noexcept
  		: m_edata_file(std::move(input))
 diff --git a/rpcs3/Emu/CMakeLists.txt b/rpcs3/Emu/CMakeLists.txt
-index 018e9d11b..4e645fb00 100644
+index 018e9d11b..8a105ad17 100644
 --- a/rpcs3/Emu/CMakeLists.txt
 +++ b/rpcs3/Emu/CMakeLists.txt
 @@ -70,6 +70,7 @@ target_sources(rpcs3_emu PRIVATE
@@ -911,7 +911,15 @@ index 018e9d11b..4e645fb00 100644
  if(USE_FAUDIO)
      find_package(SDL3)
      if(SDL3_FOUND AND SDL3_VERSION VERSION_GREATER_EQUAL 3.2.0)
-@@ -525,6 +531,7 @@ target_sources(rpcs3_emu PRIVATE
+@@ -196,6 +202,7 @@ target_sources(rpcs3_emu PRIVATE
+     Cell/SPUDisAsm.cpp
+     Cell/SPUInterpreter.cpp
+     Cell/SPUCommonRecompiler.cpp
++    Cell/SPUHLE.cpp
+     Cell/SPULLVMRecompiler.cpp
+     Cell/SPUThread.cpp
+     Cell/lv2/lv2.cpp
+@@ -525,6 +532,7 @@ target_sources(rpcs3_emu PRIVATE
      RSX/Overlays/BigPicture/overlay_big_picture.cpp
      RSX/Overlays/BigPicture/overlay_big_picture_game_details.cpp
      RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
@@ -919,7 +927,7 @@ index 018e9d11b..4e645fb00 100644
      RSX/Overlays/BigPicture/overlay_big_picture_game_info.cpp
      RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
      RSX/Overlays/Network/overlay_recvmessage_dialog.cpp
-@@ -587,7 +594,7 @@ target_sources(rpcs3_emu PRIVATE
+@@ -587,7 +595,7 @@ target_sources(rpcs3_emu PRIVATE
      RSX/Utils/rsx_utils.cpp
  )
  
@@ -928,7 +936,7 @@ index 018e9d11b..4e645fb00 100644
      target_sources(rpcs3_emu PRIVATE
          RSX/GL/GLCommonDecompiler.cpp
          RSX/GL/GLCompute.cpp
-@@ -680,7 +687,7 @@ if(TARGET 3rdparty_vulkan)
+@@ -680,7 +688,7 @@ if(TARGET 3rdparty_vulkan)
      endif()
  endif()
  
@@ -1209,11 +1217,332 @@ index 6794294f5..1ff4aa481 100644
  
  		u32 guest_code_size = 0;
  		u32 min_addr = umax;
+diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
+new file mode 100755
+index 000000000..9fe4455d9
+--- /dev/null
++++ b/rpcs3/Emu/Cell/SPUHLE.cpp
+@@ -0,0 +1,315 @@
++#include "stdafx.h"
++#include "SPUThread.h"
++#include "SPUInterpreter.h"
++#include "SPURecompiler.h"
++#include "Utilities/File.h"
++#include "util/v128.hpp"
++
++#include <cstring>
++#include <vector>
++
++// PS4 (rpcs3): SPU HLE - known hot SPU programs replaced with native code (v02.00)
++//
++// The recompiler names every SPU program by the SHA-1 of its code; a program listed here is not
++// translated: the native function below runs instead, on the same registers and local storage, and
++// leaves the SPU at the same address with the same state the SPU code would have.
++//
++// /data/rpcs3/spu-hle-off.txt turns it off; /data/rpcs3/spu-hle-verify.txt also runs the first
++// calls of each through RPCS3's SPU interpreter and compares (registers + all of local storage),
++// keeping the interpreter's result and falling back to it for good on a mismatch.
++
++#ifdef __ORBIS__
++void ps4_trace(const char* fmt, ...);
++#endif
++
++namespace
++{
++	// Preferred slots (RPCS3 keeps GPRs byte-reversed: SPU byte i is _u8[15 - i])
++	inline u32 w0(const v128& v) { return v._u32[3]; }
++	inline u16 h0(const v128& v) { return v._u16[6]; }
++
++	inline v128 add32(const v128& a, u32 b)
++	{
++		v128 r;
++		for (int i = 0; i < 4; i++) r._u32[i] = a._u32[i] + b;
++		return r;
++	}
++
++	inline v128 xor32(const v128& a, u32 b)
++	{
++		v128 r;
++		for (int i = 0; i < 4; i++) r._u32[i] = a._u32[i] ^ b;
++		return r;
++	}
++
++	inline v128 splat32(u32 x)
++	{
++		v128 r;
++		for (int i = 0; i < 4; i++) r._u32[i] = x;
++		return r;
++	}
++
++	// LQX of the quadword holding LS address `a`, then ROTQBY by `a + 14`: the halfword at `a` lands
++	// in the preferred halfword slot (the whole register, as the SPU code leaves it)
++	inline v128 ls_rot(const u8* ls, u32 a)
++	{
++		be_t<v128> raw;
++		std::memcpy(&raw, ls + (a & 0x3fff0), 16);
++		const v128 q = raw;
++		const u32 n = (a + 14) & 15;
++		alignas(32) const v128 buf[2]{q, q};
++		v128 r;
++		std::memcpy(&r, reinterpret_cast<const u8*>(buf) + (16 - n), 16);
++		return r;
++	}
++
++	// LQD + CHD + SHUFB + STQD of a preferred halfword: a 16-bit store at `a & ~1`
++	inline void ls_sh(u8* ls, u32 a, u16 v)
++	{
++		u8* const p = ls + (a & 0x3fff0) + (a & 14);
++		p[0] = static_cast<u8>(v >> 8);
++		p[1] = static_cast<u8>(v);
++	}
++
++	// Run SPU code with the interpreter from spu.pc until it reaches `stop`
++	bool interpret_until(spu_thread& spu, const u8* ls, u32 stop)
++	{
++		static const spu_interpreter_rt s_intrp;
++
++		for (u64 steps = 0; spu.pc != stop; steps++)
++		{
++			if (steps > 100'000'000)
++			{
++				return false;
++			}
++
++			be_t<u32> op_be;
++			std::memcpy(&op_be, ls + spu.pc, 4);
++			const u32 op = op_be;
++			if (s_intrp.decode(op)(spu, {op}))
++			{
++				spu.pc += 4;
++			}
++		}
++
++		return true;
++	}
++
++	struct hle_entry
++	{
++		const char* name;
++		u32 entry;           // SPU address of the program
++		const char* hash;    // base57 SHA-1 of its code, as in "__spu-0x%05x-<hash>"
++		u32 exit;            // where the native code leaves the SPU
++		void (*run)(spu_thread&, u8* ls);
++		const u8* regs;      // registers it writes (compared by the verifier), 0-terminated
++		atomic_t<u32> verified{0};
++		atomic_t<bool> bad{false};
++	};
++
++	// EA's SPU geometry job ("ears_job", Dante's Inferno, Visceral's engine): triangle strip to
++	// triangle list. Three indices in $10/$9/$5 (preferred halfwords); a triangle is written to $12 unless
++	// two indices match (degenerate); 0xffff restarts the strip. $8 = 16-bit index array, $11 = position
++	// in it, $83 = index count, $13/$14 = winding flip, $82 = output index count. The SPU code is split
++	// over three programs (0x51d0, 0x5f68, 0x5240), every triangle went through the dispatcher 2-3 times:
++	// about 40% of the job's time in the cutscenes.
++	void ears_strip_to_list(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++
++		v128 r5 = g[5], r6 = g[6], r7 = g[7], r9 = g[9], r10 = g[10], r11 = g[11];
++		v128 r12 = g[12], r13 = g[13], r14 = g[14], r82 = g[82];
++		const u32 r8 = w0(g[8]);
++		const u32 r83 = w0(g[83]);
++
++		while (true)
++		{
++			// 0x51d0: emit unless degenerate
++			const u16 a = h0(r10), b = h0(r9), c = h0(r5);
++
++			if (a != b && b != c && a != c)
++			{
++				const u32 o = w0(r12);
++				ls_sh(ls, o, a);
++
++				if (w0(r14) == 0)
++				{
++					// 0x5f68
++					ls_sh(ls, o + 2, b);
++					r7 = r5;
++				}
++				else
++				{
++					ls_sh(ls, o + 2, c);
++					r7 = r9;
++				}
++
++				r6 = add32(r12, 4);
++
++				// 0x5240
++				r12 = add32(r6, 2);
++				r82 = add32(r82, 3);
++				ls_sh(ls, w0(r6), h0(r7));
++			}
++
++			// 0x5258: end of the indices
++			if (!(r83 > w0(r11)))
++			{
++				break;
++			}
++
++			// next index
++			const u32 at = w0(r11) * 2 + r8;
++			r10 = r9;
++			r14 = r13;
++			r9 = r5;
++			r11 = add32(r11, 1);
++			r13 = xor32(r13, 1);
++			r5 = ls_rot(ls, at);
++
++			if (h0(r5) != 0xffff)
++			{
++				continue;
++			}
++
++			// 0x529c: strip restart, three new indices
++			const u32 k = w0(r11);
++			r5 = add32(r11, 3);
++
++			if (w0(r5) > r83)
++			{
++				break;
++			}
++
++			r14 = v128{};
++			r11 = r5;
++			r10 = ls_rot(ls, k * 2 + r8);
++			r9 = ls_rot(ls, (k + 1) * 2 + r8);
++			r5 = ls_rot(ls, (k + 2) * 2 + r8);
++			r13 = splat32(1);
++		}
++
++		g[5] = r5, g[6] = r6, g[7] = r7, g[9] = r9, g[10] = r10, g[11] = r11;
++		g[12] = r12, g[13] = r13, g[14] = r14, g[82] = r82;
++	}
++
++	const u8 s_ears_strip_regs[]{5, 6, 7, 9, 10, 11, 12, 13, 14, 82, 0};
++
++	hle_entry s_table[]
++	{
++		{"EA ears_job strip to list", 0x51d0, "qs0kLH8hXVQRTVh0tPNZ4CRinExG", 0x5408, ears_strip_to_list, s_ears_strip_regs},
++	};
++
++	template <usz N>
++	void hle_call(spu_thread& spu, void* ls_ptr, u8*)
++	{
++		hle_entry& e = s_table[N];
++		u8* const ls = static_cast<u8*>(ls_ptr);
++
++		static const bool s_verify = fs::is_file(fs::get_config_dir() + "spu-hle-verify.txt");
++
++		if (e.bad)
++		{
++			spu.pc = e.entry;
++			interpret_until(spu, ls, e.exit);
++			return;
++		}
++
++		if (!s_verify || e.verified >= 3000)
++		{
++			e.run(spu, ls);
++			spu.pc = e.exit;
++			return;
++		}
++
++		// Native run, then the interpreter on the same input
++		const auto gpr0 = spu.gpr;
++		std::vector<u8> ls0(ls, ls + SPU_LS_SIZE);
++
++		e.run(spu, ls);
++		const auto gpr_hle = spu.gpr;
++		std::vector<u8> ls_hle(ls, ls + SPU_LS_SIZE);
++
++		spu.gpr = gpr0;
++		std::memcpy(ls, ls0.data(), SPU_LS_SIZE);
++		spu.pc = e.entry;
++
++		if (!interpret_until(spu, ls, e.exit))
++		{
++			spu_log.error("SPU HLE %s: the interpreter did not reach 0x%05x", e.name, e.exit);
++			e.bad = true;
++			return;
++		}
++
++		bool ok = true;
++
++		for (const u8* r = e.regs; *r; r++)
++		{
++			if (std::memcmp(&spu.gpr[*r], &gpr_hle[*r], sizeof(v128)) != 0)
++			{
++				spu_log.error("SPU HLE %s: $%u differs: native %s, SPU %s", e.name, *r, gpr_hle[*r], spu.gpr[*r]);
++				ok = false;
++			}
++		}
++
++		if (std::memcmp(ls, ls_hle.data(), SPU_LS_SIZE) != 0)
++		{
++			u32 i = 0;
++			while (ls[i] == ls_hle[i]) i++;
++			spu_log.error("SPU HLE %s: local storage differs at 0x%05x (native %02x, SPU %02x)", e.name, i, ls_hle[i], ls[i]);
++			ok = false;
++		}
++
++		if (!ok)
++		{
++			e.bad = true;
++#ifdef __ORBIS__
++			ps4_trace("SPU HLE %s: MISMATCH after %u good calls - interpreter from now on", e.name, e.verified.load());
++#endif
++			return;
++		}
++
++		if (++e.verified == 3000)
++		{
++			spu_log.success("SPU HLE %s: 3000 calls verified", e.name);
++#ifdef __ORBIS__
++			ps4_trace("SPU HLE %s: 3000 calls verified against the interpreter", e.name);
++#endif
++		}
++	}
++
++	template <usz... I>
++	constexpr std::array<spu_function_t, sizeof...(I)> make_calls(std::index_sequence<I...>)
++	{
++		return {&hle_call<I>...};
++	}
++
++	const auto s_calls = make_calls(std::make_index_sequence<std::size(s_table)>{});
++}
++
++// The native function for this program, if it is a known one (`hash` = "__spu-0x%05x-<base57>")
++spu_function_t ps4_spu_hle_find(u32 entry, std::string_view hash)
++{
++	static const bool s_off = fs::is_file(fs::get_config_dir() + "spu-hle-off.txt");
++
++	if (s_off)
++	{
++		return nullptr;
++	}
++
++	for (usz i = 0; i < std::size(s_table); i++)
++	{
++		const hle_entry& e = s_table[i];
++
++		if (e.entry == entry && hash.ends_with(e.hash))
++		{
++			spu_log.success("SPU HLE: %s at 0x%05x", e.name, entry);
++#ifdef __ORBIS__
++			ps4_trace("SPU HLE: %s (0x%05x) runs natively", e.name, entry);
++#endif
++			return s_calls[i];
++		}
++	}
++
++	return nullptr;
++}
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..f09f3a00c 100644
+index c444e5e98..faf537bc2 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-@@ -54,6 +54,8 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
+@@ -54,12 +54,16 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
  #include <llvm/Transforms/Scalar/LICM.h>
  #include <llvm/Transforms/Scalar/LoopPassManager.h>
  #include <llvm/Transforms/Scalar/SimplifyCFG.h>
@@ -1222,7 +1551,42 @@ index c444e5e98..f09f3a00c 100644
  #ifdef _MSC_VER
  #pragma warning(pop)
  #else
-@@ -3863,6 +3865,23 @@ public:
+ #pragma GCC diagnostic pop
+ #endif
+ 
++spu_function_t ps4_spu_hle_find(u32 entry, std::string_view hash); // SPUHLE.cpp
++
+ #ifdef ARCH_ARM64
+ #include "Emu/CPU/Backends/AArch64/AArch64JIT.h"
+ 
+@@ -1719,6 +1723,26 @@ public:
+ 			m_hash_start = hash_start;
+ 		}
+ 
++		// PS4 (rpcs3): a known hot SPU program runs as native code instead (SPUHLE.cpp)
++		if (const spu_function_t hle = ps4_spu_hle_find(func.entry_point, m_hash))
++		{
++			add_loc->compiled = hle;
++
++			if (!m_spurt->rebuild_ubertrampoline(func.data[0]))
++			{
++				return nullptr;
++			}
++
++			add_loc->compiled.notify_all();
++
++			if (auto& cache = g_fxo->get<spu_cache>(); cache && add_to_file)
++			{
++				cache.add(func);
++			}
++
++			return hle;
++		}
++
+ #ifdef ARCH_ARM64
+ 		m_use_tbl2 = !g_spu_llvm_compile_context || g_spu_llvm_compile_context->use_tbl2;
+ 
+@@ -3863,6 +3887,23 @@ public:
  		fpm.addPass(DSEPass());
  		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
  		fpm.addPass(ADCEPass());
@@ -1246,7 +1610,7 @@ index c444e5e98..f09f3a00c 100644
  
  		for (auto& f : *m_module)
  		{
-@@ -8573,7 +8592,7 @@ public:
+@@ -8573,7 +8614,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
  
@@ -1255,7 +1619,7 @@ index c444e5e98..f09f3a00c 100644
  	{
  		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
  
-@@ -8595,6 +8614,23 @@ public:
+@@ -8595,6 +8636,23 @@ public:
  			return eval(fmuladd(a, b, c, true));
  		}
  
@@ -1279,7 +1643,7 @@ index c444e5e98..f09f3a00c 100644
  		// Convert to doubles
  		const auto xa = fpcast<f64[4]>(a);
  		const auto xb = fpcast<f64[4]>(b);
-@@ -8633,7 +8669,7 @@ public:
+@@ -8633,7 +8691,7 @@ public:
  			const auto b_clamp = clamp_smax(b, b_known);
  			
  			a_known.fneg();
@@ -1288,7 +1652,7 @@ index c444e5e98..f09f3a00c 100644
  		});
  
  		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
-@@ -9002,7 +9038,7 @@ public:
+@@ -9002,7 +9060,7 @@ public:
  				const auto a_clamp = clamp_smax(a, a_known);
  				const auto b_clamp = clamp_smax(b, b_known);
  
