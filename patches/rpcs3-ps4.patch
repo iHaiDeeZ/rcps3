@@ -2863,35 +2863,53 @@ index 191a111e7..fdc5e7135 100644
  #include <variant>
  using display_handle_t = std::variant<
 diff --git a/rpcs3/Emu/System.cpp b/rpcs3/Emu/System.cpp
-index c918fd5a5..26845518c 100644
+index c918fd5a5..c5fb5967c 100644
 --- a/rpcs3/Emu/System.cpp
 +++ b/rpcs3/Emu/System.cpp
-@@ -81,6 +81,9 @@ std::string g_cfg_defaults;
+@@ -81,6 +81,13 @@ std::string g_cfg_defaults;
  atomic_t<u64> g_watchdog_hold_ctr{0};
  
  extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
 +#ifdef __ORBIS__
 +extern atomic_t<bool> g_ps4_spawn; // ps4/ps4_main.cpp: this boot continues an exitspawn (argv[0] is the executable)
++// the executable inside the disc image to load instead of EBOOT.BIN (the boot itself stays on
++// EBOOT.BIN, so the title ID and PARAM.SFO are found as for a disc boot: MGS4's mgs/MGS4.SELF booted
++// directly had no title ID, v01.91)
++static std::string s_ps4_spawn_elf;
 +#endif
  extern void spu_load_exec(const spu_exec_object&);
  extern void spu_load_rel_exec(const spu_rel_object&);
  extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_module<lv2_obj>*>* loaded_prx, bool is_fast_compilation);
-@@ -1688,6 +1691,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+@@ -1688,6 +1695,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
  
  			// ISOs that are install discs will error if set to EBOOT.BIN
  			// so this should cover both of them
 +#ifdef __ORBIS__
++			s_ps4_spawn_elf.clear();
 +			if (g_ps4_spawn.exchange(false) && !argv.empty() && argv[0].starts_with("/dev_bdvd/") && fs::is_file(iso_device::virtual_device_name + argv[0].substr(9)))
 +			{
-+				path = iso_device::virtual_device_name + argv[0].substr(9);
++				s_ps4_spawn_elf = iso_device::virtual_device_name + argv[0].substr(9);
 +				sys_log.success("PS4: continuing exitspawn with %s", argv[0]);
 +			}
-+			else
 +#endif
  			if (fs::exists(path + m_game_dir + "/USRDIR/EBOOT.BIN"))
  			{
  				path = path + m_game_dir + "/USRDIR/EBOOT.BIN";
-@@ -2558,6 +2569,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+@@ -2496,6 +2511,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+ 
+ 		// Open SELF or ELF
+ 		std::string elf_path = m_path;
++#ifdef __ORBIS__
++		if (!s_ps4_spawn_elf.empty())
++		{
++			elf_path = std::exchange(s_ps4_spawn_elf, std::string{});
++			sys_log.success("PS4: exitspawn executable %s", elf_path);
++		}
++#endif
+ 
+ 		if (m_cat == "1P" || m_cat == "PE")
+ 		{
+@@ -2558,6 +2580,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
  			return game_boot_result::decryption_error;
  		}
  
