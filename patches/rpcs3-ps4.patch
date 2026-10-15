@@ -1755,6 +1755,36 @@ index 000000000..d66736ceb
 +}
 +
 +#endif
+diff --git a/rpcs3/Emu/Cell/lv2/sys_cond.cpp b/rpcs3/Emu/Cell/lv2/sys_cond.cpp
+index 1cc28a3b5..3ba73cd13 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_cond.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_cond.cpp
+@@ -411,6 +411,17 @@ error_code sys_cond_signal_to(ppu_thread& ppu, u32 cond_id, u32 thread_id)
+ 
+ 		if (!cond.ret)
+ 		{
++#ifdef __ORBIS__
++			// PS4 (rpcs3): 50 us is no grace on a 1.6 GHz CPU whose scheduler runs a preempted thread
++			// again a whole 1 ms tick later - the target missed its sys_cond_wait, the signal was lost
++			// (EPERM) and video playback deadlocked (Sonic's SEGA logo, the movie players of DMC4 and
++			// Dante's Inferno: HLE vdec/atrac -> dmux ReleaseAu). 3 ms, yielding so the target can run.
++			if (has_lower_prio_or_is_the_mutex_owner && get_system_time() - start_time < 3000)
++			{
++				std::this_thread::yield();
++				continue;
++			}
++#else
+ 			if (has_lower_prio_or_is_the_mutex_owner && get_system_time() - start_time < 50)
+ 			{
+ 				// RPCS3 is not cycle accurate
+@@ -419,6 +430,7 @@ error_code sys_cond_signal_to(ppu_thread& ppu, u32 cond_id, u32 thread_id)
+ 				busy_wait(5000);
+ 				continue;
+ 			}
++#endif
+ 
+ 			return { CELL_EPERM, thread_id };
+ 		}
 diff --git a/rpcs3/Emu/Cell/lv2/sys_event.cpp b/rpcs3/Emu/Cell/lv2/sys_event.cpp
 index b405788ca..abcc464f3 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_event.cpp
