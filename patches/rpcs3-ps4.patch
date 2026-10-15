@@ -3948,10 +3948,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..4c95ba38b
+index 000000000..23ca94d33
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1349 @@
+@@ -0,0 +1,1356 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -4509,10 +4509,17 @@ index 000000000..4c95ba38b
 +			{
 +				g_ps4_game_ran = true;
 +			}
++			// meters.txt switches RPCS3's perf meters on for this run - and off when it is gone: the
++			// setting had been saved into config.yml and stayed on for every game (~3% CPU, v01.90)
 +			if (fs::is_file(ps4::c_data_root + "/meters.txt"))
 +			{
 +				g_cfg.core.perf_report.set(true);
 +				g_cfg.core.perf_report_threshold.set(1'000'000); // no per-event log lines
++			}
++			else if (g_cfg.core.perf_report)
++			{
++				g_cfg.core.perf_report.set(false);
++				g_cfg.core.perf_report_threshold.set(500);
 +			}
 +			if (!Emu.GetTitleID().empty())
 +			{
