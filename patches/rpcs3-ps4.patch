@@ -3649,10 +3649,10 @@ index 000000000..eb3a2e72e
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..72f08e3cd
+index 000000000..88f71036a
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,395 @@
 +// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
 +// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
@@ -3669,6 +3669,7 @@ index 000000000..72f08e3cd
 +#include "Utilities/File.h"
 +#include "Utilities/Thread.h"
 +#include "util/sysinfo.hpp"
++#include "Emu/system_progress.hpp"
 +
 +#include <algorithm>
 +#include <chrono>
@@ -3880,8 +3881,8 @@ index 000000000..72f08e3cd
 +	}
 +
 +	// The current PS3UPDAT.PUP, straight from Sony's update server (its US update list names it),
-+	// to `dest`
-+	bool download_firmware(const std::string& dest)
++	// to `dest`. `progress(done, total)` is called every 4 MiB.
++	bool download_firmware(const std::string& dest, const std::function<void(u64, u64)>& progress = {})
 +	{
 +		std::string list;
 +		if (!http_get("http://fus01.ps3.update.playstation.net/update/ps3/list/us/ps3-updatelist.txt", [&](const char* p, usz n) { list.append(p, n); return list.size() < 65536; }))
@@ -3920,8 +3921,12 @@ index 000000000..72f08e3cd
 +			written += n;
 +			if (written >= next_report)
 +			{
-+				ps4_trace("firmware download: %llu MiB", static_cast<unsigned long long>(written >> 20));
-+				next_report += 16u << 20;
++				if (!(next_report & ((16u << 20) - 1)))
++				{
++					ps4_trace("firmware download: %llu MiB", static_cast<unsigned long long>(written >> 20));
++				}
++				if (progress) progress(written, total);
++				next_report += 4u << 20;
 +			}
 +			return true;
 +		}, &total);
@@ -3944,15 +3949,6 @@ index 000000000..72f08e3cd
 +{
 +	const std::string pup = c_data_root + "/PS3UPDAT.PUP";
 +
-+	// No firmware yet, or /data/rpcs3/download-firmware.txt: fetch the current one from Sony
-+	const std::string request = c_data_root + "/download-firmware.txt";
-+	if (!fs::is_file(pup) && (utils::get_firmware_version().empty() || fs::is_file(request)))
-+	{
-+		fs::remove_file(request);
-+		ps4_trace("firmware: downloading PS3UPDAT.PUP from Sony's update server");
-+		download_firmware(pup);
-+	}
-+
 +	if (!fs::is_file(pup))
 +	{
 +		if (utils::get_firmware_version().empty())
@@ -3973,6 +3969,56 @@ index 000000000..72f08e3cd
 +
 +	// Done (or broken): out of the way for the next start
 +	fs::rename(pup, pup + (ok ? ".installed" : ".failed"), true);
++}
++
++// No firmware yet, or /data/rpcs3/download-firmware.txt: the current PS3UPDAT.PUP from Sony's
++// update server, then installed - in the background once Big Picture mode shows, with RPCS3's
++// progress dialog (done before anything was on screen, the ~200 MB download looked like a hang,
++// v01.94)
++void ps4::download_firmware_in_background()
++{
++	const std::string pup = c_data_root + "/PS3UPDAT.PUP";
++	const std::string request = c_data_root + "/download-firmware.txt";
++	if (fs::is_file(pup) || (!utils::get_firmware_version().empty() && !fs::is_file(request)))
++	{
++		return;
++	}
++
++	fs::remove_file(request);
++	fs::remove_file(pup + ".part");
++
++	std::thread([pup]()
++	{
++		std::this_thread::sleep_for(std::chrono::seconds(2)); // Big Picture up first
++
++		std::optional<scoped_progress_dialog> dialog(std::in_place, "Downloading PS3 system software from Sony...");
++		g_progr_ptotal = 100;
++		g_progr_pdone = 0;
++		ps4_trace("firmware: downloading PS3UPDAT.PUP from Sony's update server");
++
++		const bool downloaded = download_firmware(pup, [&](u64 done, u64 total)
++		{
++			if (total)
++			{
++				g_progr_pdone = static_cast<u32>(done * 100 / total);
++				*dialog = fmt::format("Downloading PS3 system software from Sony: %u of %u MiB", done >> 20, total >> 20);
++			}
++		});
++
++		bool installed = false;
++		if (downloaded)
++		{
++			*dialog = "Installing PS3 system software...";
++			g_progr_pdone = 100;
++			installed = install_pup(pup);
++			fs::rename(pup, pup + (installed ? ".installed" : ".failed"), true);
++		}
++
++		g_progr_ptotal = 0;
++		g_progr_pdone = 0;
++		dialog.reset();
++		ps4_trace("firmware: %s", installed ? "downloaded and installed" : "download or installation failed");
++	}).detach();
 +}
 +
 +void ps4::install_pending_packages()
@@ -4147,10 +4193,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..5215d90f6
+index 000000000..3d868cc59
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1404 @@
+@@ -0,0 +1,1405 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -5541,6 +5587,7 @@ index 000000000..5215d90f6
 +			else
 +			{
 +				g_ps4_boot_stage = 2;
++				ps4::download_firmware_in_background();
 +			}
 +		}, nullptr);
 +	}
@@ -6097,10 +6144,10 @@ index 000000000..1a5546fd1
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..c487eed81
+index 000000000..f8d162c30
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,51 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -6131,6 +6178,7 @@ index 000000000..c487eed81
 +
 +	// rpcs3/ps4/ps4_firmware.cpp: installs /data/rpcs3/PS3UPDAT.PUP if present (once)
 +	void install_pending_firmware();
++	void download_firmware_in_background(); // no firmware: PS3UPDAT.PUP from Sony, with a progress dialog
 +
 +	// rpcs3/ps4/ps4_firmware.cpp: installs the .pkg files in /data/rpcs3/packages
 +	void install_pending_packages();
