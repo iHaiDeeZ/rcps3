@@ -3649,10 +3649,10 @@ index 000000000..eb3a2e72e
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..18cedecea
+index 000000000..72f08e3cd
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,349 @@
 +// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
 +// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
@@ -3671,6 +3671,11 @@ index 000000000..18cedecea
 +#include "util/sysinfo.hpp"
 +
 +#include <algorithm>
++#include <chrono>
++
++#include <netdb.h>
++#include <sys/socket.h>
++#include <unistd.h>
 +
 +LOG_CHANNEL(ps4_fw_log, "PS4FW");
 +
@@ -3769,9 +3774,185 @@ index 000000000..18cedecea
 +	}
 +}
 +
++namespace
++{
++	// Plain HTTP/1.1 GET (Sony's PS3 update servers answer on port 80): the body goes to `sink`,
++	// redirects are followed. Returns false on any failure.
++	bool http_get(std::string url, const std::function<bool(const char*, usz)>& sink, u64* total_out = nullptr)
++	{
++		for (int redirect = 0; redirect < 4; redirect++)
++		{
++			if (!url.starts_with("http://"))
++			{
++				ps4_trace("firmware download: unsupported URL %s", url.c_str());
++				return false;
++			}
++
++			const usz host_end = url.find('/', 7);
++			const std::string host = url.substr(7, host_end == umax ? umax : host_end - 7);
++			const std::string path = host_end == umax ? "/" : url.substr(host_end);
++
++			addrinfo hints{};
++			hints.ai_family = AF_INET;
++			hints.ai_socktype = SOCK_STREAM;
++			addrinfo* res = nullptr;
++			if (getaddrinfo(host.c_str(), "80", &hints, &res) != 0 || !res)
++			{
++				ps4_trace("firmware download: can't resolve %s", host.c_str());
++				return false;
++			}
++
++			const int s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
++			const bool connected = s >= 0 && ::connect(s, res->ai_addr, res->ai_addrlen) == 0;
++			freeaddrinfo(res);
++			if (!connected)
++			{
++				ps4_trace("firmware download: can't connect to %s", host.c_str());
++				if (s >= 0) ::close(s);
++				return false;
++			}
++
++			const std::string request = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: PS3Update-agent/1.0.0 libhttp/1.0.0\r\nConnection: close\r\n\r\n";
++			::send(s, request.data(), request.size(), 0);
++
++			std::string header;
++			std::vector<char> buf(256 * 1024);
++			usz body_start = umax;
++			s64 got = 0;
++
++			while (body_start == umax && (got = ::recv(s, buf.data(), buf.size(), 0)) > 0)
++			{
++				header.append(buf.data(), got);
++				body_start = header.find("\r\n\r\n");
++			}
++
++			if (body_start == umax)
++			{
++				ps4_trace("firmware download: no reply from %s", host.c_str());
++				::close(s);
++				return false;
++			}
++
++			const std::string head = header.substr(0, body_start);
++			const int status = head.size() > 12 ? std::atoi(head.c_str() + 9) : 0;
++			const auto field = [&](std::string_view name) -> std::string
++			{
++				for (const auto& line : fmt::split(head, {"\r\n"}))
++				{
++					if (line.size() > name.size() + 1 && fmt::to_lower(line.substr(0, name.size())) == name && line[name.size()] == ':')
++					{
++						return fmt::trim(line.substr(name.size() + 1));
++					}
++				}
++				return {};
++			};
++
++			if (status >= 300 && status < 400)
++			{
++				url = field("location");
++				::close(s);
++				continue;
++			}
++
++			if (status != 200)
++			{
++				ps4_trace("firmware download: %s answered %d", host.c_str(), status);
++				::close(s);
++				return false;
++			}
++
++			const u64 total = std::strtoull(field("content-length").c_str(), nullptr, 10);
++			if (total_out) *total_out = total;
++
++			u64 done = header.size() - (body_start + 4);
++			bool ok = sink(header.data() + body_start + 4, done);
++			while (ok && (got = ::recv(s, buf.data(), buf.size(), 0)) > 0)
++			{
++				ok = sink(buf.data(), got);
++				done += got;
++			}
++
++			::close(s);
++			return ok && (!total || done == total);
++		}
++
++		return false;
++	}
++
++	// The current PS3UPDAT.PUP, straight from Sony's update server (its US update list names it),
++	// to `dest`
++	bool download_firmware(const std::string& dest)
++	{
++		std::string list;
++		if (!http_get("http://fus01.ps3.update.playstation.net/update/ps3/list/us/ps3-updatelist.txt", [&](const char* p, usz n) { list.append(p, n); return list.size() < 65536; }))
++		{
++			return false;
++		}
++
++		std::string url;
++		for (const auto& line : fmt::split(list, {"\n", "\r"}))
++		{
++			if (const usz at = line.find("CDN="); at != umax && line.find("PS3UPDAT.PUP") != umax)
++			{
++				url = line.substr(at + 4, line.find(';', at) - (at + 4));
++			}
++		}
++
++		if (url.empty())
++		{
++			ps4_trace("firmware download: no PS3UPDAT.PUP in Sony's update list");
++			return false;
++		}
++
++		ps4_trace("firmware download: %s", url.c_str());
++		const std::string part = dest + ".part";
++		fs::file out(part, fs::rewrite);
++		if (!out)
++		{
++			return false;
++		}
++
++		u64 written = 0, next_report = 0, total = 0;
++		const auto t0 = std::chrono::steady_clock::now();
++		const bool ok = http_get(url, [&](const char* p, usz n)
++		{
++			if (out.write(p, n) != n) return false;
++			written += n;
++			if (written >= next_report)
++			{
++				ps4_trace("firmware download: %llu MiB", static_cast<unsigned long long>(written >> 20));
++				next_report += 16u << 20;
++			}
++			return true;
++		}, &total);
++		out.close();
++
++		const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++		if (!ok || written < (16u << 20))
++		{
++			ps4_trace("firmware download failed after %llu of %llu bytes", static_cast<unsigned long long>(written), static_cast<unsigned long long>(total));
++			fs::remove_file(part);
++			return false;
++		}
++
++		ps4_trace("firmware download: %llu MiB in %.0f s", static_cast<unsigned long long>(written >> 20), secs);
++		return fs::rename(part, dest, true);
++	}
++}
++
 +void ps4::install_pending_firmware()
 +{
 +	const std::string pup = c_data_root + "/PS3UPDAT.PUP";
++
++	// No firmware yet, or /data/rpcs3/download-firmware.txt: fetch the current one from Sony
++	const std::string request = c_data_root + "/download-firmware.txt";
++	if (!fs::is_file(pup) && (utils::get_firmware_version().empty() || fs::is_file(request)))
++	{
++		fs::remove_file(request);
++		ps4_trace("firmware: downloading PS3UPDAT.PUP from Sony's update server");
++		download_firmware(pup);
++	}
++
 +	if (!fs::is_file(pup))
 +	{
 +		if (utils::get_firmware_version().empty())
