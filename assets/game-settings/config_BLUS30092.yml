@@ -1,0 +1,4 @@
+Core:
+  PPU Vector NaN Handling: false
+  Set DAZ and FTZ: true
+  SPU Block Size: Mega
