@@ -3649,10 +3649,10 @@ index 000000000..eb3a2e72e
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..88f71036a
+index 000000000..ea43f8f98
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,453 @@
 +// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
 +// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
@@ -3670,6 +3670,10 @@ index 000000000..88f71036a
 +#include "Utilities/Thread.h"
 +#include "util/sysinfo.hpp"
 +#include "Emu/system_progress.hpp"
++#include "Emu/IdManager.h"
++#include "Emu/Cell/Modules/cellMsgDialog.h"
++#include "Emu/RSX/Overlays/overlay_manager.h"
++#include "Emu/RSX/Overlays/overlay_message_dialog.h"
 +
 +#include <algorithm>
 +#include <chrono>
@@ -3971,15 +3975,77 @@ index 000000000..88f71036a
 +	fs::rename(pup, pup + (ok ? ".installed" : ".failed"), true);
 +}
 +
-+// No firmware yet, or /data/rpcs3/download-firmware.txt: the current PS3UPDAT.PUP from Sony's
-+// update server, then installed - in the background once Big Picture mode shows, with RPCS3's
-+// progress dialog (done before anything was on screen, the ~200 MB download looked like a hang,
-+// v01.94)
++namespace
++{
++	// Download + install on its own thread, shown with RPCS3's progress dialog
++	void start_firmware_download(const std::string& pup)
++	{
++		std::thread([pup]()
++		{
++			std::optional<scoped_progress_dialog> dialog(std::in_place, "Downloading PS3 system software from Sony...");
++			g_progr_ptotal = 100;
++			g_progr_pdone = 0;
++			ps4_trace("firmware: downloading PS3UPDAT.PUP from Sony's update server");
++
++			const bool downloaded = download_firmware(pup, [&](u64 done, u64 total)
++			{
++				if (total)
++				{
++					g_progr_pdone = static_cast<u32>(done * 100 / total);
++					*dialog = fmt::format("Downloading PS3 system software from Sony: %u of %u MiB", done >> 20, total >> 20);
++				}
++			});
++
++			bool installed = false;
++			if (downloaded)
++			{
++				*dialog = "Installing PS3 system software...";
++				g_progr_pdone = 100;
++				installed = install_pup(pup);
++				fs::rename(pup, pup + (installed ? ".installed" : ".failed"), true);
++			}
++
++			g_progr_ptotal = 0;
++			g_progr_pdone = 0;
++			dialog.reset();
++			ps4_trace("firmware: %s", installed ? "downloaded and installed" : "download or installation failed");
++		}).detach();
++	}
++
++	void show_firmware_dialog(const std::string& text, bool yes_no, std::function<void(bool)> on_answer)
++	{
++		auto manager = g_fxo->try_get<rsx::overlays::display_manager>();
++		if (!manager)
++		{
++			return;
++		}
++
++		MsgDialogType type{};
++		type.value = CELL_MSGDIALOG_TYPE_SE_TYPE_NORMAL | (yes_no ? CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO : CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK);
++		manager->create<rsx::overlays::message_dialog>()->show(false, text, type, msg_dialog_source::_cellMsgDialog, [on_answer](s32 status)
++		{
++			const bool yes = status == CELL_MSGDIALOG_BUTTON_YES || status == CELL_MSGDIALOG_BUTTON_OK;
++			// the next dialog (or the download's progress) only once this one is gone
++			std::thread([on_answer, yes]()
++			{
++				std::this_thread::sleep_for(std::chrono::milliseconds(300));
++				if (on_answer) on_answer(yes);
++			}).detach();
++		});
++	}
++}
++
++// PS3 system software, two ways (v01.96):
++// - manual: PS3UPDAT.PUP put in /data/rpcs3/ is installed at the next start (install_pending_firmware)
++// - automatic: with none installed, Big Picture mode asks whether to download the current one from
++//   Sony's update server (Yes: downloaded and installed with RPCS3's progress dialog; No: how to do
++//   it by hand). /data/rpcs3/download-firmware.txt downloads without asking (also over an installed one).
 +void ps4::download_firmware_in_background()
 +{
 +	const std::string pup = c_data_root + "/PS3UPDAT.PUP";
 +	const std::string request = c_data_root + "/download-firmware.txt";
-+	if (fs::is_file(pup) || (!utils::get_firmware_version().empty() && !fs::is_file(request)))
++	const bool requested = fs::is_file(request);
++	if (fs::is_file(pup) || (!utils::get_firmware_version().empty() && !requested))
 +	{
 +		return;
 +	}
@@ -3987,37 +4053,29 @@ index 000000000..88f71036a
 +	fs::remove_file(request);
 +	fs::remove_file(pup + ".part");
 +
-+	std::thread([pup]()
++	std::thread([pup, requested]()
 +	{
 +		std::this_thread::sleep_for(std::chrono::seconds(2)); // Big Picture up first
 +
-+		std::optional<scoped_progress_dialog> dialog(std::in_place, "Downloading PS3 system software from Sony...");
-+		g_progr_ptotal = 100;
-+		g_progr_pdone = 0;
-+		ps4_trace("firmware: downloading PS3UPDAT.PUP from Sony's update server");
-+
-+		const bool downloaded = download_firmware(pup, [&](u64 done, u64 total)
++		if (requested)
 +		{
-+			if (total)
-+			{
-+				g_progr_pdone = static_cast<u32>(done * 100 / total);
-+				*dialog = fmt::format("Downloading PS3 system software from Sony: %u of %u MiB", done >> 20, total >> 20);
-+			}
-+		});
-+
-+		bool installed = false;
-+		if (downloaded)
-+		{
-+			*dialog = "Installing PS3 system software...";
-+			g_progr_pdone = 100;
-+			installed = install_pup(pup);
-+			fs::rename(pup, pup + (installed ? ".installed" : ".failed"), true);
++			start_firmware_download(pup);
++			return;
 +		}
 +
-+		g_progr_ptotal = 0;
-+		g_progr_pdone = 0;
-+		dialog.reset();
-+		ps4_trace("firmware: %s", installed ? "downloaded and installed" : "download or installation failed");
++		show_firmware_dialog("PS3 system software is not installed. Games need it.\n\n"
++			"Download it now from Sony's update server (about 200 MB)?", true, [pup](bool yes)
++		{
++			if (yes)
++			{
++				start_firmware_download(pup);
++			}
++			else
++			{
++				show_firmware_dialog("To install it yourself: download PS3UPDAT.PUP from playstation.com on a PC, "
++					"copy it to /data/rpcs3/ on this console (FTP) and restart RPCS3.", false, {});
++			}
++		});
 +	}).detach();
 +}
 +
