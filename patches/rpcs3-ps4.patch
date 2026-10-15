@@ -2083,7 +2083,7 @@ index c7346061a..77eb095d0 100644
  
  		if (getifaddrs(&ifap) == 0)
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
-index 25bb78081..502abef1f 100644
+index 25bb78081..94d9b5861 100644
 --- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
 +++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
 @@ -5,6 +5,11 @@
@@ -2092,7 +2092,7 @@ index 25bb78081..502abef1f 100644
  
 +#ifdef __ORBIS__
 +// rpcs3/ps4/ps4_main.cpp: a second game in one process restarts the app into it (true = never returns)
-+bool ps4_boot_in_fresh_process(const std::string& path);
++bool ps4_boot_in_fresh_process(const std::string& path, const std::string& title_id = {});
 +#endif
 +
  namespace rsx
@@ -2103,7 +2103,7 @@ index 25bb78081..502abef1f 100644
  				rsx_log.notice("Big Picture Mode: starting boot handoff for '%s' (path='%s')", title_id, path);
  
 +#ifdef __ORBIS__
-+				if (ps4_boot_in_fresh_process(path))
++				if (ps4_boot_in_fresh_process(path, title_id))
 +				{
 +					return;
 +				}
@@ -3966,10 +3966,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..a6b7cee39
+index 000000000..5215d90f6
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1383 @@
+@@ -0,0 +1,1404 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -4161,14 +4161,21 @@ index 000000000..a6b7cee39
 +
 +// Only after a game ran (v01.81 did it for every game: TTT2 and MGS4 booted that way were killed at
 +// their first flip - a game's first frame with nothing drawn before it in the process - v01.85)
-+bool ps4_boot_in_fresh_process(const std::string& path)
++// /data/rpcs3/boot-direct-<title ID>.txt: that game always gets a fresh process and boots there
++// directly, as the first thing drawn (Tekken 6 started from Big Picture was killed during its PPU
++// analysis every time; booted directly it ran - v01.93)
++static bool s_boot_direct = false;
++
++bool ps4_boot_in_fresh_process(const std::string& path, const std::string& title_id = {})
 +{
-+	if (!g_ps4_game_ran.load())
++	const bool direct = !title_id.empty() && fs::is_file(ps4::c_data_root + "/boot-direct-" + title_id + ".txt");
++
++	if (!g_ps4_game_ran.load() && !direct)
 +	{
 +		return false;
 +	}
 +
-+	if (!fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + "\n"))
++	if (!fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + (direct ? "\ndirect\n" : "\n")))
 +	{
 +		return false;
 +	}
@@ -4978,6 +4985,7 @@ index 000000000..a6b7cee39
 +		{
 +			const std::string& l = lines[i];
 +			if (l == "spawn") g_ps4_spawn = true;
++			else if (l == "direct") s_boot_direct = true;
 +			else if (l.starts_with("argv ")) s_spawn_argv.push_back(l.substr(5));
 +			else if (l.starts_with("envp ")) s_spawn_envp.push_back(l.substr(5));
 +			else if (l.starts_with("data "))
@@ -5284,7 +5292,20 @@ index 000000000..a6b7cee39
 +	// frames, then hands over the way picking the game does. A game that was the first thing the
 +	// process drew could be killed at its first flip (TTT2, MGS4's MGS4.SELF after exitspawn:
 +	// v01.80-84), the same game started from Big Picture ran (v01.91).
-+	if (const std::string target = take_launch_target(); !target.empty())
++	if (const std::string target = take_launch_target(); !target.empty() && s_boot_direct)
++	{
++		queue_main_call([target]()
++		{
++			ps4_trace("booting %s directly (boot-direct)", target.c_str());
++			Emu.SetForceBoot(true);
++			if (const game_boot_result error = Emu.BootGame(target, "", false, cfg_mode::custom, ""); error != game_boot_result::no_errors)
++			{
++				ps4_trace("booting %s failed: %s", target.c_str(), fmt::format("%s", error).c_str());
++				Emu.BootBigPictureMode();
++			}
++		}, nullptr);
++	}
++	else if (!target.empty())
 +	{
 +		queue_main_call([]()
 +		{
