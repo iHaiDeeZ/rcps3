@@ -1,7 +1,2 @@
 Core:
   Max LLVM Compile Threads: 3
-  Libraries Control:
-    - libvdec.sprx:lle
-    - libdmux.sprx:lle
-    - libdmuxpamf.sprx:lle
-    - libadec.sprx:lle
