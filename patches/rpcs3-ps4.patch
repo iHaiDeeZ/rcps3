@@ -1281,10 +1281,10 @@ index e694d44e7..1602d89f8 100644
  	{
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..00debbd15
+index 000000000..8922279ae
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,840 @@
+@@ -0,0 +1,863 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
@@ -1828,7 +1828,12 @@ index 000000000..00debbd15
 +					{
 +						bytes[i] = static_cast<u8>(std::stoul(parts[2].substr(i * 2, 2), nullptr, 16));
 +					}
-+					map[parts[0]].consts.emplace_back(static_cast<s32>(std::stol(parts[1])), bytes);
++					auto& rec = map[parts[0]];
++					const s32 off = static_cast<s32>(std::stol(parts[1]));
++					if (std::none_of(rec.consts.begin(), rec.consts.end(), [&](const auto& c) { return c.first == off; }))
++					{
++						rec.consts.emplace_back(off, bytes);
++					}
 +				}
 +			}
 +		}
@@ -1855,17 +1860,25 @@ index 000000000..00debbd15
 +		return !s_off;
 +	}
 +
++	// A shuffle mask: byte selectors (0x00-0x1f), at least half of them, the rest constant codes
++	// (0x80-0xff). (v02.08 also took ffffffffffffffff0110... - a status word of EA's SPURS kernel)
 +	bool looks_like_mask(const u8* p)
 +	{
++		u32 selectors = 0;
++
 +		for (u32 i = 0; i < 16; i++)
 +		{
-+			if (p[i] >= 0x20 && p[i] < 0x80)
++			if (p[i] < 0x20)
++			{
++				selectors++;
++			}
++			else if (p[i] < 0x80)
 +			{
 +				return false;
 +			}
 +		}
 +
-+		return true;
++		return selectors >= 8;
 +	}
 +}
 +
@@ -1878,6 +1891,16 @@ index 000000000..00debbd15
 +	for (u32 data : func.data)
 +	{
 +		const u32 w = std::bit_cast<be_t<u32>>(data);
++		const u32 op11 = w >> 21;
++
++		// Programs that use channels (DMA, mailboxes, events) can have their local storage changed
++		// while they run: none of their loads are taken as constant (v02.08/09: EA's SPURS kernel
++		// loop at 0x1d88 waited forever on a status word compiled in as a constant)
++		if (op11 == 0xd || op11 == 0xf || op11 == 0x10d)
++		{
++			return out;
++		}
++
 +		if ((w >> 28) == 0xb)
 +		{
 +			mask_regs[w & 0x7f] = 1; // SHUFB rc
