@@ -1250,16 +1250,19 @@ index e694d44e7..dff47f88d 100644
  	jit_write_guard jit_guard;
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..ecff39929
+index 000000000..c69f295eb
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,458 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
 +#include "SPURecompiler.h"
 +#include "Utilities/File.h"
 +#include "util/v128.hpp"
++#include "util/simd.hpp"
++#include <immintrin.h>
++#include <cmath>
 +
 +#include <cstring>
 +#include <vector>
@@ -1329,12 +1332,12 @@ index 000000000..ecff39929
 +		p[1] = static_cast<u8>(v);
 +	}
 +
-+	// Run SPU code with the interpreter from spu.pc until it reaches `stop`
-+	bool interpret_until(spu_thread& spu, const u8* ls, u32 stop)
++	// Run SPU code with the interpreter from spu.pc until it reaches `stop` (0: until it leaves [lo, hi))
++	bool interpret_until(spu_thread& spu, const u8* ls, u32 stop, u32 lo = 0, u32 hi = 0)
 +	{
 +		static const spu_interpreter_rt s_intrp;
 +
-+		for (u64 steps = 0; spu.pc != stop; steps++)
++		for (u64 steps = 0; stop ? spu.pc != stop : spu.pc >= lo && spu.pc < hi; steps++)
 +		{
 +			if (steps > 100'000'000)
 +			{
@@ -1358,9 +1361,10 @@ index 000000000..ecff39929
 +		const char* name;
 +		u32 entry;           // SPU address of the program
 +		const char* hash;    // base57 SHA-1 of its code, as in "__spu-0x%05x-<hash>"
-+		u32 exit;            // where the native code leaves the SPU
++		u32 exit;            // where the native code leaves the SPU (0: it sets spu.pc, leaving [entry, end))
 +		void (*run)(spu_thread&, u8* ls);
-+		const u8* regs;      // registers it writes (compared by the verifier), 0-terminated
++		const u8* regs;      // registers it writes (compared by the verifier), 0-terminated; null: all
++		u32 end = 0;         // end of the program (generated programs)
 +		atomic_t<u32> verified{0};
 +		atomic_t<bool> bad{false};
 +	};
@@ -1451,11 +1455,120 @@ index 000000000..ecff39929
 +		g[12] = r12, g[13] = r13, g[14] = r14, g[82] = r82;
 +	}
 +
++	// The same, reading the indices as plain 16-bit values: the registers holding them ($5/$9/$10/$7,
++	// whole quadwords rotated into place) are only rebuilt at the end, from the address each came
++	// from. Only when the triangles written cannot reach the indices read (else the exact loop above).
++	void ears_strip_to_list_fast(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++
++		const u32 r8 = w0(g[8]);
++		const u32 r83 = w0(g[83]);
++		const u32 i0 = w0(g[11]);
++		const u32 o0 = w0(g[12]);
++
++		if (r83 <= i0 || r83 - i0 > 0x10000 || (r8 & 1) || (o0 & 1))
++		{
++			return ears_strip_to_list(spu, ls);
++		}
++
++		const u64 in_lo = (u64{r8} + i0 * 2ull) & ~15ull, in_hi = u64{r8} + (r83 + 4ull) * 2 + 16;
++		const u64 out_lo = o0 & ~15u, out_hi = u64{o0} + (r83 - i0 + 4ull) * 6 + 16;
++
++		if (in_hi > SPU_LS_SIZE || out_hi > SPU_LS_SIZE || (out_lo < in_hi && in_lo < out_hi))
++		{
++			return ears_strip_to_list(spu, ls);
++		}
++
++		// An index register: its preferred halfword, and where it was loaded from (or its value)
++		struct ix
++		{
++			u16 h;
++			u32 at; // umax: `v` holds the register
++			v128 v;
++		};
++
++		auto from_reg = [](const v128& v) { return ix{h0(v), umax, v}; };
++		auto from_ls = [&](u32 at) { return ix{static_cast<u16>(ls[at] << 8 | ls[at + 1]), at, {}}; };
++		auto reg = [&](const ix& x) { return x.at == umax ? x.v : ls_rot(ls, x.at); };
++
++		ix r5 = from_reg(g[5]), r9 = from_reg(g[9]), r10 = from_reg(g[10]), r7 = from_reg(g[7]);
++		v128 r5_fixed{};
++		bool r5_is_fixed = false; // the restart path's exit leaves $5 = $11 + 3
++		v128 r6 = g[6], r11 = g[11], r12 = g[12], r13 = g[13], r14 = g[14], r82 = g[82];
++		u32 i = i0, o = o0;
++
++		while (true)
++		{
++			if (r10.h != r9.h && r9.h != r5.h && r10.h != r5.h)
++			{
++				const bool even = w0(r14) == 0;
++				const ix& second = even ? r9 : r5;
++				r7 = even ? r5 : r9;
++				u8* const p = ls + o;
++				p[0] = static_cast<u8>(r10.h >> 8), p[1] = static_cast<u8>(r10.h);
++				p[2] = static_cast<u8>(second.h >> 8), p[3] = static_cast<u8>(second.h);
++				p[4] = static_cast<u8>(r7.h >> 8), p[5] = static_cast<u8>(r7.h);
++				r6 = add32(r12, 4);
++				r12 = add32(r12, 6);
++				r82 = add32(r82, 3);
++				o += 6;
++			}
++
++			if (!(r83 > i))
++			{
++				break;
++			}
++
++			const u32 at = i * 2 + r8;
++			r10 = r9;
++			r14 = r13;
++			r9 = r5;
++			r11 = add32(r11, 1);
++			r13 = xor32(r13, 1);
++			i++;
++			r5 = from_ls(at);
++
++			if (r5.h != 0xffff)
++			{
++				continue;
++			}
++
++			r5_fixed = add32(r11, 3);
++
++			if (i + 3 > r83)
++			{
++				r5_is_fixed = true;
++				break;
++			}
++
++			r14 = v128{};
++			r11 = r5_fixed;
++			r10 = from_ls(i * 2 + r8);
++			r9 = from_ls((i + 1) * 2 + r8);
++			r5 = from_ls((i + 2) * 2 + r8);
++			r13 = splat32(1);
++			i += 3;
++		}
++
++		g[5] = r5_is_fixed ? r5_fixed : reg(r5);
++		g[6] = r6, g[7] = reg(r7), g[9] = reg(r9), g[10] = reg(r10), g[11] = r11;
++		g[12] = r12, g[13] = r13, g[14] = r14, g[82] = r82;
++	}
++
 +	const u8 s_ears_strip_regs[]{5, 6, 7, 9, 10, 11, 12, 13, 14, 82, 0};
++
++	// The rest of EA's geometry job, generated from its SPU code by scripts/spu2cpp.py: vertex unpack
++	// (0x4198), transform + clip codes (0x43a0), triangle cull (0x4b00). Instruction for instruction
++	// as RPCS3's SPU interpreter does them, with the job's constant shuffle masks folded in.
++#include "SPUHLE_ears.inc"
 +
 +	hle_entry s_table[]
 +	{
-+		{"EA ears_job strip to list", 0x51d0, "qs0kLH8hXVQRTVh0tPNZ4CRinExG", 0x5408, ears_strip_to_list, s_ears_strip_regs},
++		{"EA ears_job strip to list", 0x51d0, "qs0kLH8hXVQRTVh0tPNZ4CRinExG", 0x5408, ears_strip_to_list_fast, s_ears_strip_regs},
++		{"EA ears_job vertex unpack", 0x4198, "aEUX3FGew4dsM6Smj0wUE3noqPRA", 0, ears_unpack, nullptr, 0x4198 + 109 * 4},
++		{"EA ears_job transform", 0x43a0, "PngHy6yEXfVNkwybhiVrvVfEjnt1", 0, ears_transform, nullptr, 0x43a0 + 285 * 4},
++		{"EA ears_job triangle cull", 0x4b00, "iVq0R97tGPMhNK6XX0Acj8sicyrd", 0, ears_cull, nullptr, 0x4b00 + 199 * 4},
 +	};
 +
 +	template <usz N>
@@ -1469,14 +1582,14 @@ index 000000000..ecff39929
 +		if (e.bad)
 +		{
 +			spu.pc = e.entry;
-+			interpret_until(spu, ls, e.exit);
++			interpret_until(spu, ls, e.exit, e.entry, e.end);
 +			return;
 +		}
 +
-+		if (!s_verify || e.verified >= 3000)
++		if (!s_verify || e.verified >= 300)
 +		{
 +			e.run(spu, ls);
-+			spu.pc = e.exit;
++			if (e.exit) spu.pc = e.exit;
 +			return;
 +		}
 +
@@ -1485,27 +1598,45 @@ index 000000000..ecff39929
 +		std::vector<u8> ls0(ls, ls + SPU_LS_SIZE);
 +
 +		e.run(spu, ls);
++		if (e.exit) spu.pc = e.exit;
 +		const auto gpr_hle = spu.gpr;
++		const u32 pc_hle = spu.pc;
 +		std::vector<u8> ls_hle(ls, ls + SPU_LS_SIZE);
 +
 +		spu.gpr = gpr0;
 +		std::memcpy(ls, ls0.data(), SPU_LS_SIZE);
 +		spu.pc = e.entry;
 +
-+		if (!interpret_until(spu, ls, e.exit))
++		if (!interpret_until(spu, ls, e.exit, e.entry, e.end))
 +		{
 +			spu_log.error("SPU HLE %s: the interpreter did not reach 0x%05x", e.name, e.exit);
 +			e.bad = true;
 +			return;
 +		}
 +
-+		bool ok = true;
++		bool ok = spu.pc == pc_hle;
 +
-+		for (const u8* r = e.regs; *r; r++)
++		if (!ok)
 +		{
-+			if (std::memcmp(&spu.gpr[*r], &gpr_hle[*r], sizeof(v128)) != 0)
++			spu_log.error("SPU HLE %s: left at 0x%05x, SPU code at 0x%05x", e.name, pc_hle, spu.pc);
++#ifdef __ORBIS__
++			ps4_trace("SPU HLE %s: left at 0x%05x, SPU code at 0x%05x", e.name, pc_hle, spu.pc);
++#endif
++		}
++
++		for (u32 r = 0; r < 128; r++)
++		{
++			if (e.regs && !std::memchr(e.regs, static_cast<int>(r), std::strlen(reinterpret_cast<const char*>(e.regs))))
 +			{
-+				spu_log.error("SPU HLE %s: $%u differs: native %s, SPU %s", e.name, *r, gpr_hle[*r], spu.gpr[*r]);
++				continue;
++			}
++
++			if (std::memcmp(&spu.gpr[r], &gpr_hle[r], sizeof(v128)) != 0)
++			{
++				spu_log.error("SPU HLE %s: $%u differs: native %s, SPU %s", e.name, r, gpr_hle[r], spu.gpr[r]);
++#ifdef __ORBIS__
++				ps4_trace("SPU HLE %s: $%u differs: native %s, SPU %s", e.name, r, fmt::format("%s", gpr_hle[r]).c_str(), fmt::format("%s", spu.gpr[r]).c_str());
++#endif
 +				ok = false;
 +			}
 +		}
@@ -1527,11 +1658,11 @@ index 000000000..ecff39929
 +			return;
 +		}
 +
-+		if (++e.verified == 3000)
++		if (++e.verified == 300)
 +		{
-+			spu_log.success("SPU HLE %s: 3000 calls verified", e.name);
++			spu_log.success("SPU HLE %s: 300 calls verified", e.name);
 +#ifdef __ORBIS__
-+			ps4_trace("SPU HLE %s: 3000 calls verified against the interpreter", e.name);
++			ps4_trace("SPU HLE %s: 300 calls verified against the interpreter", e.name);
 +#endif
 +		}
 +	}
@@ -1581,6 +1712,1517 @@ index 000000000..ecff39929
 +
 +	return nullptr;
 +}
+diff --git a/rpcs3/Emu/Cell/SPUHLE_ears.inc b/rpcs3/Emu/Cell/SPUHLE_ears.inc
+new file mode 100755
+index 000000000..f0a509d38
+--- /dev/null
++++ b/rpcs3/Emu/Cell/SPUHLE_ears.inc
+@@ -0,0 +1,1505 @@
++	// --- Semantics of RPCS3's SPU interpreter, as values (for the generated programs below) ---
++	inline v128 splat8(u8 x) { return _mm_set1_epi8(static_cast<s8>(x)); }
++	inline v128 lsq(const u8* ls, u32 a) { be_t<v128> raw; std::memcpy(&raw, ls + a, 16); return raw; }
++	inline void stq(u8* ls, u32 a, const v128& v) { const be_t<v128> raw = v; std::memcpy(ls + a, &raw, 16); }
++	inline v128 pshufb(const v128& a, const v128& c) { return _mm_shuffle_epi8(a, c); }
++	inline v128 vor(const v128& a, const v128& b) { return _mm_or_si128(a, b); }
++	inline v128 vand(const v128& a, const v128& b) { return _mm_and_si128(a, b); }
++	inline v128 vxor(const v128& a, const v128& b) { return _mm_xor_si128(a, b); }
++	inline v128 vnot(const v128& a) { return _mm_xor_si128(a, _mm_set1_epi32(-1)); }
++	inline v128 vadd32(const v128& a, const v128& b) { return _mm_add_epi32(a, b); }
++	inline v128 vadd16(const v128& a, const v128& b) { return _mm_add_epi16(a, b); }
++	inline v128 vsub32(const v128& a, const v128& b) { return _mm_sub_epi32(a, b); }
++	inline v128 ceq32(const v128& a, const v128& b) { return _mm_cmpeq_epi32(a, b); }
++	inline v128 ceq16(const v128& a, const v128& b) { return _mm_cmpeq_epi16(a, b); }
++	inline v128 ceq8(const v128& a, const v128& b) { return _mm_cmpeq_epi8(a, b); }
++	inline v128 cgt32(const v128& a, const v128& b) { return _mm_cmpgt_epi32(a, b); }
++	inline v128 clgt32(const v128& a, const v128& b) { const auto s = _mm_set1_epi32(0x80000000); return _mm_cmpgt_epi32(_mm_xor_si128(a, s), _mm_xor_si128(b, s)); }
++	inline v128 clgt8(const v128& a, const v128& b) { const auto s = _mm_set1_epi8(-128); return _mm_cmpgt_epi8(_mm_xor_si128(a, s), _mm_xor_si128(b, s)); }
++	inline v128 selb(const v128& a, const v128& b, const v128& c) { return _mm_or_si128(_mm_and_si128(c, b), _mm_andnot_si128(c, a)); }
++
++	inline v128 mpyui(const v128& a, u32 imm)
++	{
++		const auto i = _mm_set1_epi32(imm);
++		return _mm_or_si128(_mm_slli_epi32(_mm_mulhi_epu16(a, i), 16), _mm_mullo_epi16(a, i));
++	}
++
++	inline v128 rotqby(const v128& a, u32 n)
++	{
++		alignas(32) const v128 buf[2]{a, a};
++		v128 r;
++		std::memcpy(&r, reinterpret_cast<const u8*>(buf) + (16 - (n & 0xf)), 16);
++		return r;
++	}
++
++	inline v128 shlqby(const v128& a, u32 n)
++	{
++		alignas(64) const v128 buf[3]{v128{}, v128{}, a};
++		v128 r;
++		std::memcpy(&r, reinterpret_cast<const u8*>(buf) + (32 - (n & 0x1f)), 16);
++		return r;
++	}
++
++	inline v128 rotqmby(const v128& a, u32 n)
++	{
++		alignas(64) const v128 buf[3]{a, v128{}, v128{}};
++		v128 r;
++		std::memcpy(&r, reinterpret_cast<const u8*>(buf) + (n & 0x1f), 16);
++		return r;
++	}
++
++	inline v128 roti(const v128& a, s32 n) { return _mm_or_si128(_mm_slli_epi32(a, n), _mm_srli_epi32(a, 32 - n)); }
++
++	inline v128 fsm(const v128& a)
++	{
++		const auto bits = _mm_shuffle_epi32(a, 0xff);
++		const auto mask = _mm_set_epi32(8, 4, 2, 1);
++		return _mm_cmpeq_epi32(_mm_and_si128(bits, mask), mask);
++	}
++
++	inline v128 cntb(const v128& a)
++	{
++		const auto mask1 = _mm_set1_epi8(0x55);
++		const auto sum1 = _mm_add_epi8(_mm_and_si128(_mm_srli_epi64(a, 1), mask1), _mm_and_si128(a, mask1));
++		const auto mask2 = _mm_set1_epi8(0x33);
++		const auto sum2 = _mm_add_epi8(_mm_and_si128(_mm_srli_epi64(sum1, 2), mask2), _mm_and_si128(sum1, mask2));
++		const auto mask3 = _mm_set1_epi8(0x0f);
++		return _mm_add_epi8(_mm_and_si128(_mm_srli_epi64(sum2, 4), mask3), _mm_and_si128(sum2, mask3));
++	}
++
++	inline v128 cwd(u32 a)
++	{
++		v128 r = v128::from64(0x18191A1B1C1D1E1Full, 0x1011121314151617ull);
++		r._u32[(~a & 0xc) >> 2] = 0x00010203;
++		return r;
++	}
++
++	inline v128 chd(u32 a)
++	{
++		v128 r = v128::from64(0x18191A1B1C1D1E1Full, 0x1011121314151617ull);
++		r._u16[(~a & 0xe) >> 1] = 0x0203;
++		return r;
++	}
++
++	inline v128 shufb(const v128& ra, const v128& rb, const v128& c)
++	{
++		const __m128i x = _mm_andnot_si128(c, _mm_set1_epi8(0x1f));
++		const __m128i from_b = _mm_shuffle_epi8(rb, x);
++		const __m128i from_a = _mm_shuffle_epi8(ra, x);
++		const __m128i res = _mm_blendv_epi8(from_b, from_a, _mm_cmpgt_epi8(x, _mm_set1_epi8(15)));
++		const auto xc0 = _mm_set1_epi8(static_cast<s8>(0xc0));
++		const auto xe0 = _mm_set1_epi8(static_cast<s8>(0xe0));
++		const auto cmp0 = _mm_cmpgt_epi8(_mm_setzero_si128(), c);
++		const auto cmp1 = _mm_cmpeq_epi8(_mm_and_si128(c, xc0), xc0);
++		const auto cmp2 = _mm_cmpeq_epi8(_mm_and_si128(c, xe0), xc0);
++		return _mm_or_si128(_mm_andnot_si128(cmp0, res), _mm_avg_epu8(cmp1, cmp2));
++	}
++
++	inline v128 fm(const v128& ra, const v128& rb)
++	{
++		const auto zero = _mm_set1_ps(0.f);
++		const auto sign_bits = _mm_castsi128_ps(_mm_set1_epi32(0x80000000));
++		const auto all_exp_bits = _mm_castsi128_ps(_mm_set1_epi32(0x7f800000));
++		const auto denorm_check_a = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, ra));
++		const auto denorm_check_b = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, rb));
++		const auto denorm_operand_mask = _mm_or_ps(denorm_check_a, denorm_check_b);
++		const auto primary_result = _mm_mul_ps(ra, rb);
++		const auto denom_result_mask = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, primary_result));
++		const auto flushed_result = _mm_andnot_ps(_mm_or_ps(denom_result_mask, denorm_operand_mask), primary_result);
++		const auto nan_check = _mm_cmpeq_ps(_mm_and_ps(primary_result, all_exp_bits), all_exp_bits);
++		const auto sign_mask = _mm_xor_ps(_mm_and_ps(sign_bits, ra), _mm_and_ps(sign_bits, rb));
++		const auto extended_result = _mm_or_ps(sign_mask, _mm_andnot_ps(sign_bits, primary_result));
++		const auto final_extended = _mm_andnot_ps(denorm_operand_mask, extended_result);
++		const auto set1 = _mm_andnot_ps(nan_check, flushed_result);
++		const auto set2 = _mm_and_ps(nan_check, final_extended);
++		return _mm_or_ps(set1, set2);
++	}
++
++	inline v128 fma_like(const v128& ra, const v128& rb, const v128& rc, bool negate)
++	{
++		const auto mask = _mm_castsi128_ps(_mm_set1_epi32(0x7f800000));
++		const auto mask_a = _mm_cmpneq_ps(_mm_and_ps(ra, mask), mask);
++		const auto mask_b = _mm_cmpneq_ps(_mm_and_ps(rb, mask), mask);
++		const auto a = _mm_and_ps(ra, mask_a);
++		const auto b = _mm_and_ps(rb, mask_b);
++		return negate ? _mm_sub_ps(rc, _mm_mul_ps(a, b)) : _mm_add_ps(_mm_mul_ps(a, b), rc);
++	}
++
++	inline v128 fma(const v128& a, const v128& b, const v128& c) { return fma_like(a, b, c, false); }
++	inline v128 fnms(const v128& a, const v128& b, const v128& c) { return fma_like(a, b, c, true); }
++
++	inline v128 fcgt(const v128& ra, const v128& rb)
++	{
++		const auto zero = _mm_set1_ps(0.f);
++		const auto nan_check_a = _mm_cmpunord_ps(ra, zero);
++		const auto nan_check_b = _mm_cmpunord_ps(rb, zero);
++		const auto last_exp_bit = _mm_castsi128_ps(_mm_set1_epi32(0x00800000));
++		const auto lowered_a = _mm_andnot_ps(last_exp_bit, ra);
++		const auto lowered_b = _mm_andnot_ps(last_exp_bit, rb);
++		const auto all_exp_bits = _mm_castsi128_ps(_mm_set1_epi32(0x7f800000));
++		const auto denorm_check_a = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, ra));
++		const auto denorm_check_b = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, rb));
++		const auto a_final1 = _mm_or_ps(_mm_and_ps(nan_check_a, lowered_a), _mm_andnot_ps(nan_check_a, ra));
++		const auto b_final1 = _mm_or_ps(_mm_and_ps(nan_check_b, lowered_b), _mm_andnot_ps(nan_check_b, rb));
++		const auto final_a = _mm_andnot_ps(denorm_check_a, a_final1);
++		const auto final_b = _mm_andnot_ps(denorm_check_b, b_final1);
++		return _mm_cmplt_ps(final_b, final_a);
++	}
++
++	inline v128 fcmeq(const v128& ra, const v128& rb)
++	{
++		const auto mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
++		return _mm_cmpeq_ps(_mm_and_ps(rb, mask), _mm_and_ps(ra, mask));
++	}
++
++	inline v128 frest(const v128& ra)
++	{
++		const v128 fraction_index = v128(_mm_srli_epi32(ra, 18)) & v128(_mm_set1_epi32(0x1F));
++		const v128 exponent_index = v128(_mm_srli_epi32(ra, 23)) & v128(_mm_set1_epi32(0xFF));
++		const v128 sign = ra & v128(_mm_set1_epi32(0x80000000));
++		v128 result;
++		for (u32 index = 0; index < 4; index++)
++		{
++			u32 r = spu_frest_fraction_lut[fraction_index._u32[index]];
++			r |= spu_frest_exponent_lut[exponent_index._u32[index]];
++			r |= sign._u32[index];
++			result._u32[index] = r;
++		}
++		return result;
++	}
++
++	inline v128 fi(const v128& ra, const v128& rb)
++	{
++		const auto mask_se = _mm_castsi128_ps(_mm_set1_epi32(0xff800000));
++		const auto mask_bf = _mm_castsi128_ps(_mm_set1_epi32(0x007ffc00));
++		const auto mask_sf = _mm_set1_epi32(0x000003ff);
++		const auto mask_yf = _mm_set1_epi32(0x0007ffff);
++		const auto base = _mm_or_ps(_mm_and_ps(rb, mask_bf), _mm_castsi128_ps(_mm_set1_epi32(0x3f800000)));
++		const auto step = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(rb, mask_sf)), _mm_set1_ps(std::exp2(-13.f)));
++		const auto y = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(ra, mask_yf)), _mm_set1_ps(std::exp2(-19.f)));
++		return _mm_or_ps(_mm_and_ps(mask_se, rb), _mm_andnot_ps(mask_se, _mm_sub_ps(base, _mm_mul_ps(step, y))));
++	}
++
++	inline v128 cflts(const v128& ra, s32 scale)
++	{
++		const auto scaled = _mm_mul_ps(ra, g_spu_imm.scale[scale]);
++		return _mm_xor_si128(_mm_cvttps_epi32(scaled), _mm_castps_si128(_mm_cmpge_ps(scaled, _mm_set1_ps(0x80000000))));
++	}
++
++	inline v128 cuflt(const v128& a, s32 scale)
++	{
++		const auto fix = _mm_and_ps(_mm_castsi128_ps(_mm_srai_epi32(a, 31)), _mm_set1_ps(0x80000000));
++		return _mm_mul_ps(_mm_add_ps(_mm_cvtepi32_ps(_mm_and_si128(a, _mm_set1_epi32(0x7fffffff))), fix), g_spu_imm.scale[scale]);
++	}
++
++#ifdef __clang__
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunused-label"
++#pragma clang diagnostic ignored "-Wunused-variable"
++#endif
++	// ears_unpack: SPU 0x04198-0x0434c, generated by scripts/spu2cpp.py
++	void ears_unpack_gen(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++		v128 r0 = g[0]; v128 r1 = g[1]; v128 r2 = g[2]; v128 r3 = g[3]; v128 r4 = g[4]; v128 r5 = g[5]; v128 r6 = g[6]; v128 r7 = g[7]; v128 r8 = g[8]; v128 r9 = g[9]; v128 r10 = g[10]; v128 r11 = g[11]; v128 r12 = g[12]; v128 r13 = g[13]; v128 r14 = g[14]; v128 r15 = g[15]; v128 r16 = g[16]; v128 r17 = g[17]; v128 r18 = g[18]; v128 r19 = g[19]; v128 r20 = g[20]; v128 r21 = g[21]; v128 r22 = g[22]; v128 r23 = g[23]; v128 r24 = g[24]; v128 r25 = g[25]; v128 r26 = g[26]; v128 r27 = g[27]; v128 r28 = g[28]; v128 r29 = g[29]; v128 r30 = g[30]; v128 r31 = g[31]; v128 r32 = g[32]; v128 r33 = g[33]; v128 r35 = g[35]; v128 r37 = g[37]; v128 r38 = g[38]; v128 r39 = g[39]; v128 r40 = g[40]; v128 r41 = g[41]; v128 r42 = g[42]; v128 r43 = g[43]; v128 r45 = g[45]; v128 r46 = g[46]; v128 r47 = g[47]; v128 r48 = g[48];
++		u32 pc;
++	L04198:	r23 = vor(r4, splat32(0)); // 04198 ori
++	L0419c:	r6 = lsq(ls, (w0(r3) + 0) & 0x3fff0); // 0419c lqd
++	L041a0:	r17 = vor(r3, splat32(0)); // 041a0 ori
++	L041a4:	r9 = lsq(ls, (w0(r3) + 368) & 0x3fff0); // 041a4 lqd
++	L041a8:	r2 = v128::from64(0x0000ffff0000ffffull, 0x0000ffff0000ffffull); // 041a8 ila
++	L041ac:	r3 = ceq32(r5, splat32(12)); // 041ac ceqi
++	L041b0:	r4 = rotqby(r6, 6); // 041b0 rotqbyi
++	L041b4:	r27 = vor(r9, splat32(0)); // 041b4 ori
++	L041b8:	r4 = vand(r4, r2); // 041b8 and
++	L041bc:	if (w0(r3) != 0) goto L04208; // 041bc brnz
++	L041c0:	r7 = ceq32(r5, splat32(20)); // 041c0 ceqi
++	L041c4:	if (w0(r7) != 0) goto L042a0; // 041c4 brnz
++	L041c8:	r47 = lsq(ls, (w0(r17) + 80) & 0x3fff0); // 041c8 lqd
++	L041cc:	; // 041cc hbr
++	L041d0:	r48 = cwd(w0(r1) + 4); // 041d0 cwd
++	L041d4:	r24 = cwd(w0(r1) + 8); // 041d4 cwd
++	L041d8:	r45 = lsq(ls, (w0(r17) + 352) & 0x3fff0); // 041d8 lqd
++	L041dc:	r46 = cwd(w0(r1) + 0); // 041dc cwd
++	L041e0:	; // 041e0 nop
++	L041e4:	r22 = shufb(r23, r47, r48); // 041e4 shufb
++	L041e8:	r23 = v128::from64(0x0100000001000000ull, 0x0100000001000000ull); // 041e8 ilhu
++	L041ec:	r19 = cwd(w0(r1) + 12); // 041ec cwd
++	L041f0:	r18 = shufb(r27, r22, r24); // 041f0 shufb
++	L041f4:	r21 = shufb(r23, r45, r46); // 041f4 shufb
++	L041f8:	r16 = shufb(r9, r18, r19); // 041f8 shufb
++	L041fc:	stq(ls, (w0(r17) + 352) & 0x3fff0, r21); // 041fc stqd
++	L04200:	stq(ls, (w0(r17) + 80) & 0x3fff0, r16); // 04200 stqd
++	L04204:	{ pc = w0(r0) & 0x3fffc; goto out; } // 04204 bi
++	L04208:	r11 = vadd32(r4, splat32(3)); // 04208 ai
++	L0420c:	; // 0420c hbrr
++	L04210:	r12 = vor(r23, splat32(0)); // 04210 ori
++	L04214:	r16 = v128::from64(0x00000000ffffffffull, 0x0000000000000000ull); // 04214 fsmbi
++	L04218:	r8 = vand(r11, splat32(-4)); // 04218 andi
++	L0421c:	r13 = lsq(ls, (w0(r23) + 32) & 0x3fff0); // 0421c lqd
++	L04220:	r14 = v128::from64(0x3f8000003f800000ull, 0x3f8000003f800000ull); // 04220 ilhu
++	L04224:	r10 = lsq(ls, (w0(r23) + 16) & 0x3fff0); // 04224 lqd
++	L04228:	r5 = _mm_slli_epi32(r8, 4); // 04228 shli
++	L0422c:	r11 = lsq(ls, (w0(r23) + 0) & 0x3fff0); // 0422c lqd
++	L04230:	r24 = lsq(ls, 0x76d0); // 04230 lqr
++	L04234:	r22 = lsq(ls, 0x76e0); // 04234 lqr
++	L04238:	r21 = lsq(ls, 0x76f0); // 04238 lqr
++	L0423c:	r15 = vadd32(r5, r9); // 0423c a
++	L04240:	r6 = vsub32(splat32(0), r5); // 04240 sfi
++	L04244:	r20 = vadd32(r15, splat32(16)); // 04244 ai
++	L04248:	r19 = vadd32(r15, splat32(32)); // 04248 ai
++	L0424c:	r18 = vadd32(r15, splat32(48)); // 0424c ai
++	L04250:	r26 = vor(r6, splat32(0)); // 04250 ori
++	L04254:	r32 = shufb(r11, r10, r21); // 04254 shufb
++	L04258:	r12 = vadd32(r12, splat32(48)); // 04258 ai
++	L0425c:	r31 = shufb(r10, r13, r22); // 0425c shufb
++	L04260:	r33 = selb(r11, r14, r16); // 04260 selb
++	L04264:	r28 = shufb(r13, r14, r24); // 04264 shufb
++	L04268:	r6 = vadd32(r6, splat32(64)); // 04268 ai
++	L0426c:	r13 = lsq(ls, (w0(r12) + 32) & 0x3fff0); // 0426c lqd
++	L04270:	r30 = selb(r32, r14, r16); // 04270 selb
++	L04274:	r11 = lsq(ls, (w0(r12) + 0) & 0x3fff0); // 04274 lqd
++	L04278:	r29 = selb(r31, r14, r16); // 04278 selb
++	L0427c:	r10 = lsq(ls, (w0(r12) + 16) & 0x3fff0); // 0427c lqd
++	L04280:	stq(ls, (w0(r15) + w0(r26)) & 0x3fff0, r33); // 04280 stqx
++	L04284:	stq(ls, (w0(r20) + w0(r26)) & 0x3fff0, r30); // 04284 stqx
++	L04288:	stq(ls, (w0(r19) + w0(r26)) & 0x3fff0, r29); // 04288 stqx
++	L0428c:	stq(ls, (w0(r18) + w0(r26)) & 0x3fff0, r28); // 0428c stqx
++	L04290:	if (w0(r6) != 0) goto L04250; // 04290 brnz
++	L04294:	r9 = lsq(ls, (w0(r17) + 368) & 0x3fff0); // 04294 lqd
++	L04298:	; // 04298 nop
++	L0429c:	goto L041c8; // 0429c br
++	L042a0:	r14 = vadd32(r4, splat32(3)); // 042a0 ai
++	L042a4:	; // 042a4 hbrr
++	L042a8:	r11 = vor(r23, splat32(0)); // 042a8 ori
++	L042ac:	r15 = v128::from64(0x00000000ffffffffull, 0x0000000000000000ull); // 042ac fsmbi
++	L042b0:	r12 = vand(r14, splat32(-4)); // 042b0 andi
++	L042b4:	r19 = lsq(ls, (w0(r23) + 64) & 0x3fff0); // 042b4 lqd
++	L042b8:	; // 042b8 nop
++	L042bc:	r16 = lsq(ls, (w0(r23) + 0) & 0x3fff0); // 042bc lqd
++	L042c0:	r35 = _mm_slli_epi32(r12, 4); // 042c0 shli
++	L042c4:	r18 = lsq(ls, (w0(r23) + 16) & 0x3fff0); // 042c4 lqd
++	L042c8:	r12 = v128::from64(0x3f8000003f800000ull, 0x3f8000003f800000ull); // 042c8 ilhu
++	L042cc:	r14 = lsq(ls, (w0(r23) + 32) & 0x3fff0); // 042cc lqd
++	L042d0:	r10 = lsq(ls, (w0(r23) + 48) & 0x3fff0); // 042d0 lqd
++	L042d4:	r26 = lsq(ls, 0x76d0); // 042d4 lqr
++	L042d8:	r13 = vadd32(r35, r9); // 042d8 a
++	L042dc:	r25 = lsq(ls, 0x76e0); // 042dc lqr
++	L042e0:	r6 = vsub32(splat32(0), r35); // 042e0 sfi
++	L042e4:	r24 = lsq(ls, 0x76f0); // 042e4 lqr
++	L042e8:	r22 = vadd32(r13, splat32(16)); // 042e8 ai
++	L042ec:	r21 = vadd32(r13, splat32(32)); // 042ec ai
++	L042f0:	r20 = vadd32(r13, splat32(48)); // 042f0 ai
++	L042f4:	; // 042f4 lnop
++	L042f8:	r37 = vor(r6, splat32(0)); // 042f8 ori
++	L042fc:	r41 = shufb(r14, r10, r25); // 042fc shufb
++	L04300:	r11 = vadd32(r11, splat32(80)); // 04300 ai
++	L04304:	r40 = shufb(r10, r19, r24); // 04304 shufb
++	L04308:	r43 = selb(r16, r12, r15); // 04308 selb
++	L0430c:	r42 = shufb(r18, r12, r26); // 0430c shufb
++	L04310:	r6 = vadd32(r6, splat32(64)); // 04310 ai
++	L04314:	r19 = lsq(ls, (w0(r11) + 64) & 0x3fff0); // 04314 lqd
++	L04318:	r39 = selb(r41, r12, r15); // 04318 selb
++	L0431c:	r16 = lsq(ls, (w0(r11) + 0) & 0x3fff0); // 0431c lqd
++	L04320:	r38 = selb(r40, r12, r15); // 04320 selb
++	L04324:	r18 = lsq(ls, (w0(r11) + 16) & 0x3fff0); // 04324 lqd
++	L04328:	r14 = lsq(ls, (w0(r11) + 32) & 0x3fff0); // 04328 lqd
++	L0432c:	r10 = lsq(ls, (w0(r11) + 48) & 0x3fff0); // 0432c lqd
++	L04330:	stq(ls, (w0(r13) + w0(r37)) & 0x3fff0, r43); // 04330 stqx
++	L04334:	stq(ls, (w0(r22) + w0(r37)) & 0x3fff0, r42); // 04334 stqx
++	L04338:	stq(ls, (w0(r21) + w0(r37)) & 0x3fff0, r39); // 04338 stqx
++	L0433c:	stq(ls, (w0(r20) + w0(r37)) & 0x3fff0, r38); // 0433c stqx
++	L04340:	if (w0(r6) != 0) goto L042f8; // 04340 brnz
++	L04344:	r9 = lsq(ls, (w0(r17) + 368) & 0x3fff0); // 04344 lqd
++	L04348:	goto L041c8; // 04348 br
++	out:
++		g[2] = r2; g[3] = r3; g[4] = r4; g[5] = r5; g[6] = r6; g[7] = r7; g[8] = r8; g[9] = r9; g[10] = r10; g[11] = r11; g[12] = r12; g[13] = r13; g[14] = r14; g[15] = r15; g[16] = r16; g[17] = r17; g[18] = r18; g[19] = r19; g[20] = r20; g[21] = r21; g[22] = r22; g[23] = r23; g[24] = r24; g[25] = r25; g[26] = r26; g[27] = r27; g[28] = r28; g[29] = r29; g[30] = r30; g[31] = r31; g[32] = r32; g[33] = r33; g[35] = r35; g[37] = r37; g[38] = r38; g[39] = r39; g[40] = r40; g[41] = r41; g[42] = r42; g[43] = r43; g[45] = r45; g[46] = r46; g[47] = r47; g[48] = r48;
++		spu.pc = pc;
++	}
++
++	void ears_unpack_spec(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++		v128 r0 = g[0]; v128 r1 = g[1]; v128 r2 = g[2]; v128 r3 = g[3]; v128 r4 = g[4]; v128 r5 = g[5]; v128 r6 = g[6]; v128 r7 = g[7]; v128 r8 = g[8]; v128 r9 = g[9]; v128 r10 = g[10]; v128 r11 = g[11]; v128 r12 = g[12]; v128 r13 = g[13]; v128 r14 = g[14]; v128 r15 = g[15]; v128 r16 = g[16]; v128 r17 = g[17]; v128 r18 = g[18]; v128 r19 = g[19]; v128 r20 = g[20]; v128 r21 = g[21]; v128 r22 = g[22]; v128 r23 = g[23]; v128 r24 = g[24]; v128 r25 = g[25]; v128 r26 = g[26]; v128 r27 = g[27]; v128 r28 = g[28]; v128 r29 = g[29]; v128 r30 = g[30]; v128 r31 = g[31]; v128 r32 = g[32]; v128 r33 = g[33]; v128 r35 = g[35]; v128 r37 = g[37]; v128 r38 = g[38]; v128 r39 = g[39]; v128 r40 = g[40]; v128 r41 = g[41]; v128 r42 = g[42]; v128 r43 = g[43]; v128 r45 = g[45]; v128 r46 = g[46]; v128 r47 = g[47]; v128 r48 = g[48];
++		u32 pc;
++	L04198:	r23 = vor(r4, splat32(0)); // 04198 ori
++	L0419c:	r6 = lsq(ls, (w0(r3) + 0) & 0x3fff0); // 0419c lqd
++	L041a0:	r17 = vor(r3, splat32(0)); // 041a0 ori
++	L041a4:	r9 = lsq(ls, (w0(r3) + 368) & 0x3fff0); // 041a4 lqd
++	L041a8:	r2 = v128::from64(0x0000ffff0000ffffull, 0x0000ffff0000ffffull); // 041a8 ila
++	L041ac:	r3 = ceq32(r5, splat32(12)); // 041ac ceqi
++	L041b0:	r4 = rotqby(r6, 6); // 041b0 rotqbyi
++	L041b4:	r27 = vor(r9, splat32(0)); // 041b4 ori
++	L041b8:	r4 = vand(r4, r2); // 041b8 and
++	L041bc:	if (w0(r3) != 0) goto L04208; // 041bc brnz
++	L041c0:	r7 = ceq32(r5, splat32(20)); // 041c0 ceqi
++	L041c4:	if (w0(r7) != 0) goto L042a0; // 041c4 brnz
++	L041c8:	r47 = lsq(ls, (w0(r17) + 80) & 0x3fff0); // 041c8 lqd
++	L041cc:	; // 041cc hbr
++	L041d0:	r48 = cwd(w0(r1) + 4); // 041d0 cwd
++	L041d4:	r24 = cwd(w0(r1) + 8); // 041d4 cwd
++	L041d8:	r45 = lsq(ls, (w0(r17) + 352) & 0x3fff0); // 041d8 lqd
++	L041dc:	r46 = cwd(w0(r1) + 0); // 041dc cwd
++	L041e0:	; // 041e0 nop
++	L041e4:	r22 = shufb(r23, r47, r48); // 041e4 shufb
++	L041e8:	r23 = v128::from64(0x0100000001000000ull, 0x0100000001000000ull); // 041e8 ilhu
++	L041ec:	r19 = cwd(w0(r1) + 12); // 041ec cwd
++	L041f0:	r18 = shufb(r27, r22, r24); // 041f0 shufb
++	L041f4:	r21 = shufb(r23, r45, r46); // 041f4 shufb
++	L041f8:	r16 = shufb(r9, r18, r19); // 041f8 shufb
++	L041fc:	stq(ls, (w0(r17) + 352) & 0x3fff0, r21); // 041fc stqd
++	L04200:	stq(ls, (w0(r17) + 80) & 0x3fff0, r16); // 04200 stqd
++	L04204:	{ pc = w0(r0) & 0x3fffc; goto out; } // 04204 bi
++	L04208:	r11 = vadd32(r4, splat32(3)); // 04208 ai
++	L0420c:	; // 0420c hbrr
++	L04210:	r12 = vor(r23, splat32(0)); // 04210 ori
++	L04214:	r16 = v128::from64(0x00000000ffffffffull, 0x0000000000000000ull); // 04214 fsmbi
++	L04218:	r8 = vand(r11, splat32(-4)); // 04218 andi
++	L0421c:	r13 = lsq(ls, (w0(r23) + 32) & 0x3fff0); // 0421c lqd
++	L04220:	r14 = v128::from64(0x3f8000003f800000ull, 0x3f8000003f800000ull); // 04220 ilhu
++	L04224:	r10 = lsq(ls, (w0(r23) + 16) & 0x3fff0); // 04224 lqd
++	L04228:	r5 = _mm_slli_epi32(r8, 4); // 04228 shli
++	L0422c:	r11 = lsq(ls, (w0(r23) + 0) & 0x3fff0); // 0422c lqd
++	L04230:	r24 = v128::from64(0x0c0d0e0f10111213ull, 0x0405060708090a0bull); // 04230 lqr
++	L04234:	r22 = v128::from64(0x1011121314151617ull, 0x08090a0b0c0d0e0full); // 04234 lqr
++	L04238:	r21 = v128::from64(0x1415161718191a1bull, 0x0c0d0e0f10111213ull); // 04238 lqr
++	L0423c:	r15 = vadd32(r5, r9); // 0423c a
++	L04240:	r6 = vsub32(splat32(0), r5); // 04240 sfi
++	L04244:	r20 = vadd32(r15, splat32(16)); // 04244 ai
++	L04248:	r19 = vadd32(r15, splat32(32)); // 04248 ai
++	L0424c:	r18 = vadd32(r15, splat32(48)); // 0424c ai
++	L04250:	r26 = vor(r6, splat32(0)); // 04250 ori
++	L04254:	r32 = vor(pshufb(r10, v128::from64(0x0b0a090807060504ull, 0x808080800f0e0d0cull)), pshufb(r11, v128::from64(0x8080808080808080ull, 0x0302010080808080ull))); // 04254 shufb
++	L04258:	r12 = vadd32(r12, splat32(48)); // 04258 ai
++	L0425c:	r31 = vor(pshufb(r13, v128::from64(0x0f0e0d0c0b0a0908ull, 0x8080808080808080ull)), pshufb(r10, v128::from64(0x8080808080808080ull, 0x0706050403020100ull))); // 0425c shufb
++	L04260:	r33 = selb(r11, r14, r16); // 04260 selb
++	L04264:	r28 = vor(pshufb(r14, v128::from64(0x808080800f0e0d0cull, 0x8080808080808080ull)), pshufb(r13, v128::from64(0x0302010080808080ull, 0x0b0a090807060504ull))); // 04264 shufb
++	L04268:	r6 = vadd32(r6, splat32(64)); // 04268 ai
++	L0426c:	r13 = lsq(ls, (w0(r12) + 32) & 0x3fff0); // 0426c lqd
++	L04270:	r30 = selb(r32, r14, r16); // 04270 selb
++	L04274:	r11 = lsq(ls, (w0(r12) + 0) & 0x3fff0); // 04274 lqd
++	L04278:	r29 = selb(r31, r14, r16); // 04278 selb
++	L0427c:	r10 = lsq(ls, (w0(r12) + 16) & 0x3fff0); // 0427c lqd
++	L04280:	stq(ls, (w0(r15) + w0(r26)) & 0x3fff0, r33); // 04280 stqx
++	L04284:	stq(ls, (w0(r20) + w0(r26)) & 0x3fff0, r30); // 04284 stqx
++	L04288:	stq(ls, (w0(r19) + w0(r26)) & 0x3fff0, r29); // 04288 stqx
++	L0428c:	stq(ls, (w0(r18) + w0(r26)) & 0x3fff0, r28); // 0428c stqx
++	L04290:	if (w0(r6) != 0) goto L04250; // 04290 brnz
++	L04294:	r9 = lsq(ls, (w0(r17) + 368) & 0x3fff0); // 04294 lqd
++	L04298:	; // 04298 nop
++	L0429c:	goto L041c8; // 0429c br
++	L042a0:	r14 = vadd32(r4, splat32(3)); // 042a0 ai
++	L042a4:	; // 042a4 hbrr
++	L042a8:	r11 = vor(r23, splat32(0)); // 042a8 ori
++	L042ac:	r15 = v128::from64(0x00000000ffffffffull, 0x0000000000000000ull); // 042ac fsmbi
++	L042b0:	r12 = vand(r14, splat32(-4)); // 042b0 andi
++	L042b4:	r19 = lsq(ls, (w0(r23) + 64) & 0x3fff0); // 042b4 lqd
++	L042b8:	; // 042b8 nop
++	L042bc:	r16 = lsq(ls, (w0(r23) + 0) & 0x3fff0); // 042bc lqd
++	L042c0:	r35 = _mm_slli_epi32(r12, 4); // 042c0 shli
++	L042c4:	r18 = lsq(ls, (w0(r23) + 16) & 0x3fff0); // 042c4 lqd
++	L042c8:	r12 = v128::from64(0x3f8000003f800000ull, 0x3f8000003f800000ull); // 042c8 ilhu
++	L042cc:	r14 = lsq(ls, (w0(r23) + 32) & 0x3fff0); // 042cc lqd
++	L042d0:	r10 = lsq(ls, (w0(r23) + 48) & 0x3fff0); // 042d0 lqd
++	L042d4:	r26 = v128::from64(0x0c0d0e0f10111213ull, 0x0405060708090a0bull); // 042d4 lqr
++	L042d8:	r13 = vadd32(r35, r9); // 042d8 a
++	L042dc:	r25 = v128::from64(0x1011121314151617ull, 0x08090a0b0c0d0e0full); // 042dc lqr
++	L042e0:	r6 = vsub32(splat32(0), r35); // 042e0 sfi
++	L042e4:	r24 = v128::from64(0x1415161718191a1bull, 0x0c0d0e0f10111213ull); // 042e4 lqr
++	L042e8:	r22 = vadd32(r13, splat32(16)); // 042e8 ai
++	L042ec:	r21 = vadd32(r13, splat32(32)); // 042ec ai
++	L042f0:	r20 = vadd32(r13, splat32(48)); // 042f0 ai
++	L042f4:	; // 042f4 lnop
++	L042f8:	r37 = vor(r6, splat32(0)); // 042f8 ori
++	L042fc:	r41 = vor(pshufb(r10, v128::from64(0x0f0e0d0c0b0a0908ull, 0x8080808080808080ull)), pshufb(r14, v128::from64(0x8080808080808080ull, 0x0706050403020100ull))); // 042fc shufb
++	L04300:	r11 = vadd32(r11, splat32(80)); // 04300 ai
++	L04304:	r40 = vor(pshufb(r19, v128::from64(0x0b0a090807060504ull, 0x808080800f0e0d0cull)), pshufb(r10, v128::from64(0x8080808080808080ull, 0x0302010080808080ull))); // 04304 shufb
++	L04308:	r43 = selb(r16, r12, r15); // 04308 selb
++	L0430c:	r42 = vor(pshufb(r12, v128::from64(0x808080800f0e0d0cull, 0x8080808080808080ull)), pshufb(r18, v128::from64(0x0302010080808080ull, 0x0b0a090807060504ull))); // 0430c shufb
++	L04310:	r6 = vadd32(r6, splat32(64)); // 04310 ai
++	L04314:	r19 = lsq(ls, (w0(r11) + 64) & 0x3fff0); // 04314 lqd
++	L04318:	r39 = selb(r41, r12, r15); // 04318 selb
++	L0431c:	r16 = lsq(ls, (w0(r11) + 0) & 0x3fff0); // 0431c lqd
++	L04320:	r38 = selb(r40, r12, r15); // 04320 selb
++	L04324:	r18 = lsq(ls, (w0(r11) + 16) & 0x3fff0); // 04324 lqd
++	L04328:	r14 = lsq(ls, (w0(r11) + 32) & 0x3fff0); // 04328 lqd
++	L0432c:	r10 = lsq(ls, (w0(r11) + 48) & 0x3fff0); // 0432c lqd
++	L04330:	stq(ls, (w0(r13) + w0(r37)) & 0x3fff0, r43); // 04330 stqx
++	L04334:	stq(ls, (w0(r22) + w0(r37)) & 0x3fff0, r42); // 04334 stqx
++	L04338:	stq(ls, (w0(r21) + w0(r37)) & 0x3fff0, r39); // 04338 stqx
++	L0433c:	stq(ls, (w0(r20) + w0(r37)) & 0x3fff0, r38); // 0433c stqx
++	L04340:	if (w0(r6) != 0) goto L042f8; // 04340 brnz
++	L04344:	r9 = lsq(ls, (w0(r17) + 368) & 0x3fff0); // 04344 lqd
++	L04348:	goto L041c8; // 04348 br
++	out:
++		g[2] = r2; g[3] = r3; g[4] = r4; g[5] = r5; g[6] = r6; g[7] = r7; g[8] = r8; g[9] = r9; g[10] = r10; g[11] = r11; g[12] = r12; g[13] = r13; g[14] = r14; g[15] = r15; g[16] = r16; g[17] = r17; g[18] = r18; g[19] = r19; g[20] = r20; g[21] = r21; g[22] = r22; g[23] = r23; g[24] = r24; g[25] = r25; g[26] = r26; g[27] = r27; g[28] = r28; g[29] = r29; g[30] = r30; g[31] = r31; g[32] = r32; g[33] = r33; g[35] = r35; g[37] = r37; g[38] = r38; g[39] = r39; g[40] = r40; g[41] = r41; g[42] = r42; g[43] = r43; g[45] = r45; g[46] = r46; g[47] = r47; g[48] = r48;
++		spu.pc = pc;
++	}
++
++	void ears_unpack(spu_thread& spu, u8* ls)
++	{
++		static constexpr struct { u32 at; u8 bytes[16]; } c_data[]
++		{
++			{0x076d0, {0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13}},
++			{0x076e0, {0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17}},
++			{0x076f0, {0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b}},
++		};
++		for (const auto& c : c_data)
++		{
++			if (std::memcmp(ls + c.at, c.bytes, 16) != 0) return ears_unpack_gen(spu, ls);
++		}
++		ears_unpack_spec(spu, ls);
++	}
++	// ears_transform: SPU 0x043a0-0x04814, generated by scripts/spu2cpp.py
++	void ears_transform_gen(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++		v128 r0 = g[0]; v128 r2 = g[2]; v128 r3 = g[3]; v128 r4 = g[4]; v128 r5 = g[5]; v128 r6 = g[6]; v128 r7 = g[7]; v128 r8 = g[8]; v128 r9 = g[9]; v128 r10 = g[10]; v128 r11 = g[11]; v128 r12 = g[12]; v128 r13 = g[13]; v128 r14 = g[14]; v128 r15 = g[15]; v128 r16 = g[16]; v128 r17 = g[17]; v128 r18 = g[18]; v128 r19 = g[19]; v128 r20 = g[20]; v128 r21 = g[21]; v128 r22 = g[22]; v128 r23 = g[23]; v128 r24 = g[24]; v128 r25 = g[25]; v128 r26 = g[26]; v128 r27 = g[27]; v128 r28 = g[28]; v128 r29 = g[29]; v128 r30 = g[30]; v128 r31 = g[31]; v128 r32 = g[32]; v128 r33 = g[33]; v128 r34 = g[34]; v128 r35 = g[35]; v128 r36 = g[36]; v128 r37 = g[37]; v128 r38 = g[38]; v128 r39 = g[39]; v128 r40 = g[40]; v128 r41 = g[41]; v128 r42 = g[42]; v128 r43 = g[43]; v128 r44 = g[44]; v128 r45 = g[45]; v128 r46 = g[46]; v128 r47 = g[47]; v128 r48 = g[48]; v128 r49 = g[49]; v128 r50 = g[50]; v128 r51 = g[51]; v128 r52 = g[52]; v128 r53 = g[53]; v128 r54 = g[54]; v128 r55 = g[55]; v128 r56 = g[56]; v128 r57 = g[57]; v128 r58 = g[58]; v128 r59 = g[59]; v128 r60 = g[60]; v128 r61 = g[61]; v128 r62 = g[62]; v128 r63 = g[63]; v128 r64 = g[64]; v128 r65 = g[65]; v128 r66 = g[66]; v128 r67 = g[67]; v128 r68 = g[68]; v128 r69 = g[69]; v128 r70 = g[70]; v128 r71 = g[71]; v128 r72 = g[72]; v128 r73 = g[73]; v128 r74 = g[74]; v128 r75 = g[75]; v128 r76 = g[76]; v128 r77 = g[77]; v128 r78 = g[78]; v128 r79 = g[79];
++		u32 pc;
++	L043a0:	r47 = vadd32(r3, splat32(224)); // 043a0 ai
++	L043a4:	r37 = lsq(ls, (w0(r3) + 0) & 0x3fff0); // 043a4 lqd
++	L043a8:	r19 = v128::from64(0x0809000008090000ull, 0x0809000008090000ull); // 043a8 ilhu
++	L043ac:	r48 = lsq(ls, (w0(r3) + 304) & 0x3fff0); // 043ac lqd
++	L043b0:	r38 = v128::from64(0x0001020300010203ull, 0x0001020300010203ull); // 043b0 ila
++	L043b4:	r16 = lsq(ls, (w0(r47) + 48) & 0x3fff0); // 043b4 lqd
++	L043b8:	r19 = v128::from64(0x08090a0b08090a0bull, 0x08090a0b08090a0bull); // 043b8 iohl
++	L043bc:	r27 = lsq(ls, (w0(r3) + 288) & 0x3fff0); // 043bc lqd
++	L043c0:	r46 = vadd32(r3, splat32(160)); // 043c0 ai
++	L043c4:	r43 = lsq(ls, (w0(r47) + 0) & 0x3fff0); // 043c4 lqd
++	L043c8:	r39 = v128::from64(0x0000ffff0000ffffull, 0x0000ffff0000ffffull); // 043c8 ila
++	L043cc:	r67 = lsq(ls, (w0(r47) + 16) & 0x3fff0); // 043cc lqd
++	L043d0:	r62 = rotqby(r37, 6); // 043d0 rotqbyi
++	L043d4:	r22 = rotqby(r37, 13); // 043d4 rotqbyi
++	L043d8:	r37 = v128::from64(0x0405000004050000ull, 0x0405000004050000ull); // 043d8 ilhu
++	L043dc:	r44 = pshufb(r48, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 043dc shufb
++	L043e0:	; // 043e0 nop
++	L043e4:	r45 = pshufb(r48, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 043e4 shufb
++	L043e8:	r37 = v128::from64(0x0405060704050607ull, 0x0405060704050607ull); // 043e8 iohl
++	L043ec:	r65 = lsq(ls, (w0(r47) + 32) & 0x3fff0); // 043ec lqd
++	L043f0:	r77 = vand(r22, splat32(255)); // 043f0 andi
++	L043f4:	r63 = pshufb(r27, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 043f4 shufb
++	L043f8:	r64 = fm(r16, r44); // 043f8 fm
++	L043fc:	r29 = pshufb(r48, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 043fc shufb
++	L04400:	r41 = fm(r16, r45); // 04400 fm
++	L04404:	r40 = pshufb(r27, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04404 shufb
++	L04408:	r59 = vand(r62, r39); // 04408 and
++	L0440c:	r68 = pshufb(r27, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0440c shufb
++	L04410:	r57 = vand(r77, splat32(15)); // 04410 andi
++	L04414:	r17 = lsq(ls, (w0(r46) + 0) & 0x3fff0); // 04414 lqd
++	L04418:	r66 = fm(r16, r29); // 04418 fm
++	L0441c:	r24 = pshufb(r16, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0441c shufb
++	L04420:	r36 = vadd32(r59, splat32(3)); // 04420 ai
++	L04424:	r20 = lsq(ls, (w0(r46) + 16) & 0x3fff0); // 04424 lqd
++	L04428:	r7 = fma(r63, r65, r64); // 04428 fma
++	L0442c:	r78 = lsq(ls, (w0(r3) + 208) & 0x3fff0); // 0442c lqd
++	L04430:	r5 = fma(r68, r43, r41); // 04430 fma
++	L04434:	r60 = pshufb(r16, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04434 shufb
++	L04438:	r14 = _mm_slli_epi32(r57, 2); // 04438 shli
++	L0443c:	r15 = lsq(ls, (w0(r46) + 32) & 0x3fff0); // 0443c lqd
++	L04440:	r61 = fm(r24, r17); // 04440 fm
++	L04444:	r8 = lsq(ls, 0x79e0); // 04444 lqr
++	L04448:	r6 = fma(r40, r67, r66); // 04448 fma
++	L0444c:	r28 = pshufb(r16, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 0444c shufb
++	L04450:	r9 = _mm_srai_epi32(r36, 2); // 04450 rotmai
++	L04454:	r31 = lsq(ls, (w0(r3) + 80) & 0x3fff0); // 04454 lqd
++	L04458:	r39 = v128::from64(0x0c0d00000c0d0000ull, 0x0c0d00000c0d0000ull); // 04458 ilhu
++	L0445c:	r53 = pshufb(r7, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0445c shufb
++	L04460:	r71 = vadd32(r14, r3); // 04460 a
++	L04464:	r55 = pshufb(r5, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 04464 shufb
++	L04468:	r39 = v128::from64(0x0c0d0e0f0c0d0e0full, 0x0c0d0e0f0c0d0e0full); // 04468 iohl
++	L0446c:	r51 = pshufb(r5, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 0446c shufb
++	L04470:	r26 = fma(r60, r20, r61); // 04470 fma
++	L04474:	r18 = pshufb(r7, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04474 shufb
++	L04478:	r2 = fm(r53, r17); // 04478 fm
++	L0447c:	r54 = pshufb(r6, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0447c shufb
++	L04480:	r52 = fm(r55, r17); // 04480 fm
++	L04484:	r13 = pshufb(r6, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04484 shufb
++	L04488:	r58 = _mm_slli_epi32(r9, 6); // 04488 shli
++	L0448c:	r30 = rotqmby(r78, 4); // 0448c rotqmbyi
++	L04490:	r46 = v128::from64(0x0001020300010203ull, 0x0001020300010203ull); // 04490 ila
++	L04494:	r23 = pshufb(r5, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 04494 shufb
++	L04498:	r25 = fm(r54, r17); // 04498 fm
++	L0449c:	r4 = pshufb(r6, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 0449c shufb
++	L044a0:	r56 = fma(r28, r15, r26); // 044a0 fma
++	L044a4:	r21 = pshufb(r7, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 044a4 shufb
++	L044a8:	r10 = fma(r18, r20, r2); // 044a8 fma
++	L044ac:	r35 = lsq(ls, (w0(r3) + 320) & 0x3fff0); // 044ac lqd
++	L044b0:	r12 = fma(r51, r20, r52); // 044b0 fma
++	L044b4:	r44 = lsq(ls, 0x7700); // 044b4 lqr
++	L044b8:	r79 = vadd16(r78, r30); // 044b8 ah
++	L044bc:	r69 = lsq(ls, (w0(r71) + 16) & 0x3fff0); // 044bc lqd
++	L044c0:	r14 = vadd32(r58, splat32(192)); // 044c0 ai
++	L044c4:	r50 = pshufb(r16, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044c4 shufb
++	L044c8:	r11 = fma(r13, r20, r25); // 044c8 fma
++	L044cc:	r41 = shufb(r78, r79, r8); // 044cc shufb
++	L044d0:	r25 = vand(r77, splat32(16)); // 044d0 andi
++	L044d4:	r47 = pshufb(r5, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044d4 shufb
++	L044d8:	r24 = fma(r21, r15, r10); // 044d8 fma
++	L044dc:	r45 = pshufb(r6, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044dc shufb
++	L044e0:	r48 = fma(r23, r15, r12); // 044e0 fma
++	L044e4:	r43 = pshufb(r7, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044e4 shufb
++	L044e8:	r21 = cuflt(r41, 0); // 044e8 cuflt
++	L044ec:	r29 = pshufb(r78, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 044ec shufb
++	L044f0:	r49 = ceq32(r25, splat32(0)); // 044f0 ceqi
++	L044f4:	r20 = pshufb(r78, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044f4 shufb
++	L044f8:	r27 = fma(r4, r15, r11); // 044f8 fma
++	L044fc:	r33 = rotqby(r31, 12); // 044fc rotqbyi
++	L04500:	r40 = fma(r50, r44, r56); // 04500 fma
++	L04504:	r32 = rotqby(r35, 13); // 04504 rotqbyi
++	L04508:	r26 = fma(r43, r44, r24); // 04508 fma
++	L0450c:	r3 = lsq(ls, 0x7a60); // 0450c lqr
++	L04510:	r36 = fma(r47, r44, r48); // 04510 fma
++	L04514:	r74 = lsq(ls, 0x79f0); // 04514 lqr
++	L04518:	r22 = ceq32(r25, splat32(0)); // 04518 ceqi
++	L0451c:	r75 = lsq(ls, 0x7a00); // 0451c lqr
++	L04520:	r23 = fcgt(r29, r20); // 04520 fcgt
++	L04524:	r76 = lsq(ls, 0x7a40); // 04524 lqr
++	L04528:	r28 = fma(r45, r44, r27); // 04528 fma
++	L0452c:	r42 = lsq(ls, 0x7a70); // 0452c lqr
++	L04530:	r6 = clgt8(r32, splat8(2)); // 04530 clgtbi
++	L04534:	r13 = lsq(ls, 0x7a10); // 04534 lqr
++	L04538:	r2 = selb(r33, r33, r22); // 04538 selb
++	L0453c:	r17 = rotqby(r69, w0(r71) & 0xf); // 0453c rotqby
++	L04540:	r16 = selb(r29, r20, r23); // 04540 selb
++	L04544:	r18 = fsm(r49); // 04544 fsm
++	L04548:	r15 = selb(r20, r29, r23); // 04548 selb
++	L0454c:	r11 = pshufb(r14, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0454c shufb
++	L04550:	r5 = _mm_srai_epi16(_mm_slli_epi16(r6, 8), 8); // 04550 xsbh
++	L04554:	r62 = pshufb(r26, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 04554 shufb
++	L04558:	r30 = vsub32(splat32(0), r14); // 04558 sfi
++	L0455c:	r59 = pshufb(r26, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0455c shufb
++	L04560:	r4 = selb(r33, r17, r18); // 04560 selb
++	L04564:	r54 = pshufb(r26, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04564 shufb
++	L04568:	r11 = vadd32(r11, r2); // 04568 a
++	L0456c:	r51 = pshufb(r26, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 0456c shufb
++	L04570:	r12 = vadd32(r4, splat32(16)); // 04570 ai
++	L04574:	r26 = shufb(r21, r15, r3); // 04574 shufb
++	L04578:	r10 = vadd32(r4, splat32(32)); // 04578 ai
++	L0457c:	r73 = rotqby(r74, 8); // 0457c rotqbyi
++	L04580:	r9 = vadd32(r4, splat32(48)); // 04580 ai
++	L04584:	r72 = rotqby(r75, 8); // 04584 rotqbyi
++	L04588:	r8 = vadd32(r11, splat32(16)); // 04588 ai
++	L0458c:	r70 = rotqby(r76, 8); // 0458c rotqbyi
++	L04590:	r7 = vadd32(r11, splat32(32)); // 04590 ai
++	L04594:	r34 = rotqby(r42, 8); // 04594 rotqbyi
++	L04598:	r3 = vadd32(r11, splat32(48)); // 04598 ai
++	L0459c:	r68 = pshufb(r40, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 0459c shufb
++	L045a0:	r71 = v128::from64(0x3f8000003f800000ull, 0x3f8000003f800000ull); // 045a0 ilhu
++	L045a4:	r67 = pshufb(r40, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 045a4 shufb
++	L045a8:	r69 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 045a8 il
++	L045ac:	r66 = pshufb(r40, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 045ac shufb
++	L045b0:	r50 = v128::from64(0x8000000080000000ull, 0x8000000080000000ull); // 045b0 ilhu
++	L045b4:	r65 = pshufb(r40, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 045b4 shufb
++	L045b8:	r64 = pshufb(r36, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 045b8 shufb
++	L045bc:	r63 = pshufb(r28, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 045bc shufb
++	L045c0:	r61 = pshufb(r36, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 045c0 shufb
++	L045c4:	r60 = pshufb(r28, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 045c4 shufb
++	L045c8:	r57 = pshufb(r36, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 045c8 shufb
++	L045cc:	r55 = pshufb(r28, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 045cc shufb
++	L045d0:	r53 = pshufb(r36, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 045d0 shufb
++	L045d4:	r52 = pshufb(r28, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 045d4 shufb
++	L045d8:	r27 = shufb(r21, r16, r13); // 045d8 shufb
++	L045dc:	if (h0(r5) == 0) goto L0480c; // 045dc brhz
++	L045e0:	r49 = clgt8(r32, splat8(4)); // 045e0 clgtbi
++	L045e4:	r6 = v128::from64(0x0000000100000001ull, 0x0000000100000001ull); // 045e4 il
++	L045e8:	r38 = _mm_srai_epi16(_mm_slli_epi16(r49, 8), 8); // 045e8 xsbh
++	L045ec:	if (h0(r38) != 0) goto L047fc; // 045ec brhnz
++	L045f0:	r21 = v128::from64(0x0001020300010203ull, 0x0001020300010203ull); // 045f0 ila
++	L045f4:	; // 045f4 hbrr
++	L045f8:	r48 = vor(r8, splat32(0)); // 045f8 ori
++	L045fc:	r77 = v128::from64(0x0000000000000000ull, 0x00000000000000ffull); // 045fc fsmbi
++	L04600:	r8 = v128::from64(0xfffffffcfffffffcull, 0xfffffffcfffffffcull); // 04600 il
++	L04604:	r15 = pshufb(r6, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 04604 shufb
++	L04608:	r43 = vor(r10, splat32(0)); // 04608 ori
++	L0460c:	r46 = lsq(ls, 0x7a50); // 0460c lqr
++	L04610:	r20 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04610 il
++	L04614:	r33 = lsq(ls, 0x7a80); // 04614 lqr
++	L04618:	r49 = vor(r3, splat32(0)); // 04618 ori
++	L0461c:	r32 = lsq(ls, 0x7a30); // 0461c lqr
++	L04620:	r10 = ceq32(r15, splat32(0)); // 04620 ceqi
++	L04624:	r58 = lsq(ls, 0x7710); // 04624 lqr
++	L04628:	r78 = ceq32(r15, splat32(1)); // 04628 ceqi
++	L0462c:	r56 = lsq(ls, 0x7720); // 0462c lqr
++	L04630:	r3 = vor(r8, vnot(r10)); // 04630 orc
++	L04634:	r22 = shlqby(r11, 0); // 04634 shlqbyi
++	L04638:	r79 = v128::from64(0xfffffffefffffffeull, 0xfffffffefffffffeull); // 04638 il
++	L0463c:	r45 = shlqby(r9, 0); // 0463c shlqbyi
++	L04640:	r44 = vor(r12, splat32(0)); // 04640 ori
++	L04644:	r21 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04644 shlqbyi
++	L04648:	r15 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04648 ori
++	L0464c:	r8 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0464c shlqbyi
++	L04650:	r11 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04650 ori
++	L04654:	r9 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04654 shlqbyi
++	L04658:	r12 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04658 ori
++	L0465c:	r47 = shlqby(r7, 0); // 0465c shlqbyi
++	L04660:	r31 = vor(r4, splat32(0)); // 04660 ori
++	L04664:	r5 = shlqby(r30, 0); // 04664 shlqbyi
++	L04668:	r23 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04668 ori
++	L0466c:	r14 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0466c shlqbyi
++	L04670:	r35 = selb(r3, r79, r78); // 04670 selb
++	L04674:	r29 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04674 shlqbyi
++	L04678:	r41 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04678 ori
++	L0467c:	r28 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0467c shlqbyi
++	L04680:	r37 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04680 ori
++	L04684:	r25 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04684 shlqbyi
++	L04688:	r36 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04688 ori
++	L0468c:	r38 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0468c shlqbyi
++	L04690:	r39 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04690 ori
++	L04694:	r40 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04694 shlqbyi
++	L04698:	r24 = vand(r77, splat8(64)); // 04698 andbi
++	L0469c:	; // 0469c lnop
++	L046a0:	r10 = fnms(r12, r23, r71); // 046a0 fnms
++	L046a4:	r4 = shufb(r9, r8, r58); // 046a4 shufb
++	L046a8:	r2 = fma(r25, r67, r68); // 046a8 fma
++	L046ac:	r7 = lsq(ls, (w0(r48) + w0(r5)) & 0x3fff0); // 046ac lqx
++	L046b0:	r16 = fma(r25, r61, r64); // 046b0 fma
++	L046b4:	r13 = lsq(ls, (w0(r49) + w0(r5)) & 0x3fff0); // 046b4 lqx
++	L046b8:	r20 = vadd32(r20, r24); // 046b8 a
++	L046bc:	r19 = lsq(ls, (w0(r22) + w0(r5)) & 0x3fff0); // 046bc lqx
++	L046c0:	r18 = selb(r4, r15, r50); // 046c0 selb
++	L046c4:	r79 = lsq(ls, (w0(r47) + w0(r5)) & 0x3fff0); // 046c4 lqx
++	L046c8:	; // 046c8 nop
++	L046cc:	r17 = shufb(r39, r41, r34); // 046cc shufb
++	L046d0:	r39 = fma(r25, r59, r62); // 046d0 fma
++	L046d4:	r8 = shufb(r14, r18, r70); // 046d4 shufb
++	L046d8:	r41 = fma(r25, r60, r63); // 046d8 fma
++	L046dc:	r5 = shufb(r14, r18, r72); // 046dc shufb
++	L046e0:	r10 = fma(r10, r12, r12); // 046e0 fma
++	L046e4:	r24 = shufb(r24, r24, r56); // 046e4 shufb
++	L046e8:	r12 = fma(r21, r66, r2); // 046e8 fma
++	L046ec:	r78 = shufb(r19, r7, r74); // 046ec shufb
++	L046f0:	r16 = fma(r21, r57, r16); // 046f0 fma
++	L046f4:	r25 = shufb(r79, r13, r73); // 046f4 shufb
++	L046f8:	; // 046f8 nop
++	L046fc:	r14 = shufb(r11, r5, r34); // 046fc shufb
++	L04700:	r18 = fma(r21, r54, r39); // 04700 fma
++	L04704:	r39 = shufb(r19, r7, r46); // 04704 shufb
++	L04708:	r19 = fma(r21, r55, r41); // 04708 fma
++	L0470c:	r41 = shufb(r79, r13, r46); // 0470c shufb
++	L04710:	r7 = fm(r37, r10); // 04710 fm
++	L04714:	r79 = shufb(r8, r29, r42); // 04714 shufb
++	L04718:	r4 = fcgt(r27, r14); // 04718 fcgt
++	L0471c:	r8 = shufb(r29, r8, r34); // 0471c shufb
++	L04720:	r23 = fma(r17, r65, r12); // 04720 fma
++	L04724:	r5 = shufb(r5, r11, r42); // 04724 shufb
++	L04728:	r11 = fm(r36, r10); // 04728 fm
++	L0472c:	r21 = shufb(r25, r78, r42); // 0472c shufb
++	L04730:	r77 = fcgt(r79, r26); // 04730 fcgt
++	L04734:	r25 = shufb(r78, r25, r34); // 04734 shufb
++	L04738:	r3 = fcgt(r27, r79); // 04738 fcgt
++	L0473c:	r29 = fcgt(r27, r8); // 0473c fcgt
++	L04740:	r6 = fcgt(r8, r26); // 04740 fcgt
++	L04744:	r9 = shufb(r3, r77, r33); // 04744 shufb
++	L04748:	r36 = fcgt(r14, r26); // 04748 fcgt
++	L0474c:	r12 = frest(r23); // 0474c frest
++	L04750:	r13 = fcgt(r5, r26); // 04750 fcgt
++	L04754:	r15 = shufb(r29, r6, r33); // 04754 shufb
++	L04758:	r78 = fcgt(r27, r5); // 04758 fcgt
++	L0475c:	r77 = shufb(r4, r36, r33); // 0475c shufb
++	L04760:	r11 = vxor(r28, r11); // 04760 xor
++	L04764:	r2 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r9, 15), _mm_setzero_si128()))); // 04764 gbh
++	L04768:	r9 = vxor(r28, r7); // 04768 xor
++	L0476c:	r29 = shufb(r78, r13, r33); // 0476c shufb
++	L04770:	r78 = cflts(r11, 3); // 04770 cflts
++	L04774:	r3 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r15, 15), _mm_setzero_si128()))); // 04774 gbh
++	L04778:	r13 = cflts(r9, 3); // 04778 cflts
++	L0477c:	r37 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r77, 15), _mm_setzero_si128()))); // 0477c gbh
++	L04780:	; // 04780 nop
++	L04784:	r15 = shufb(r79, r2, r32); // 04784 shufb
++	L04788:	r77 = fm(r38, r10); // 04788 fm
++	L0478c:	r6 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r29, 15), _mm_setzero_si128()))); // 0478c gbh
++	L04790:	r12 = fi(r23, r12); // 04790 fi
++	L04794:	r79 = shufb(r8, r3, r32); // 04794 shufb
++	L04798:	; // 04798 nop
++	L0479c:	r29 = shufb(r11, r9, r76); // 0479c shufb
++	L047a0:	r36 = fma(r17, r53, r16); // 047a0 fma
++	L047a4:	r2 = shufb(r14, r37, r32); // 047a4 shufb
++	L047a8:	r38 = fma(r17, r51, r18); // 047a8 fma
++	L047ac:	r4 = shufb(r5, r6, r32); // 047ac shufb
++	L047b0:	r37 = fma(r17, r52, r19); // 047b0 fma
++	L047b4:	stq(ls, (w0(r45) + w0(r20)) & 0x3fff0, r15); // 047b4 stqx
++	L047b8:	r16 = vadd32(r30, splat32(64)); // 047b8 ai
++	L047bc:	r11 = shufb(r11, r9, r75); // 047bc shufb
++	L047c0:	r9 = vand(r35, r78); // 047c0 and
++	L047c4:	stq(ls, (w0(r44) + w0(r20)) & 0x3fff0, r79); // 047c4 stqx
++	L047c8:	r14 = vxor(r28, r77); // 047c8 xor
++	L047cc:	stq(ls, (w0(r31) + w0(r20)) & 0x3fff0, r2); // 047cc stqx
++	L047d0:	r15 = vor(r40, splat32(0)); // 047d0 ori
++	L047d4:	r9 = shlqby(r9, 2); // 047d4 shlqbyi
++	L047d8:	r30 = vor(r16, splat32(0)); // 047d8 ori
++	L047dc:	stq(ls, (w0(r43) + w0(r20)) & 0x3fff0, r4); // 047dc stqx
++	L047e0:	r5 = vor(r16, splat32(0)); // 047e0 ori
++	L047e4:	r8 = vand(r35, r13); // 047e4 and
++	L047e8:	r40 = fcgt(r23, r69); // 047e8 fcgt
++	L047ec:	; // 047ec lnop
++	L047f0:	r28 = vand(r23, r50); // 047f0 and
++	L047f4:	if (w0(r16) != 0) goto L046a0; // 047f4 brnz
++	L047f8:	{ pc = w0(r0) & 0x3fffc; goto out; } // 047f8 bi
++	L047fc:	r58 = ceq8(r32, splat8(5)); // 047fc ceqbi
++	L04800:	r6 = v128::from64(0x0000000200000002ull, 0x0000000200000002ull); // 04800 il
++	L04804:	r56 = _mm_srai_epi16(_mm_slli_epi16(r58, 8), 8); // 04804 xsbh
++	L04808:	if (h0(r56) != 0) goto L045f0; // 04808 brhnz
++	L0480c:	r6 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0480c il
++	L04810:	goto L045f0; // 04810 br
++	out:
++		g[2] = r2; g[3] = r3; g[4] = r4; g[5] = r5; g[6] = r6; g[7] = r7; g[8] = r8; g[9] = r9; g[10] = r10; g[11] = r11; g[12] = r12; g[13] = r13; g[14] = r14; g[15] = r15; g[16] = r16; g[17] = r17; g[18] = r18; g[19] = r19; g[20] = r20; g[21] = r21; g[22] = r22; g[23] = r23; g[24] = r24; g[25] = r25; g[26] = r26; g[27] = r27; g[28] = r28; g[29] = r29; g[30] = r30; g[31] = r31; g[32] = r32; g[33] = r33; g[34] = r34; g[35] = r35; g[36] = r36; g[37] = r37; g[38] = r38; g[39] = r39; g[40] = r40; g[41] = r41; g[42] = r42; g[43] = r43; g[44] = r44; g[45] = r45; g[46] = r46; g[47] = r47; g[48] = r48; g[49] = r49; g[50] = r50; g[51] = r51; g[52] = r52; g[53] = r53; g[54] = r54; g[55] = r55; g[56] = r56; g[57] = r57; g[58] = r58; g[59] = r59; g[60] = r60; g[61] = r61; g[62] = r62; g[63] = r63; g[64] = r64; g[65] = r65; g[66] = r66; g[67] = r67; g[68] = r68; g[69] = r69; g[70] = r70; g[71] = r71; g[72] = r72; g[73] = r73; g[74] = r74; g[75] = r75; g[76] = r76; g[77] = r77; g[78] = r78; g[79] = r79;
++		spu.pc = pc;
++	}
++
++	void ears_transform_spec(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++		v128 r0 = g[0]; v128 r2 = g[2]; v128 r3 = g[3]; v128 r4 = g[4]; v128 r5 = g[5]; v128 r6 = g[6]; v128 r7 = g[7]; v128 r8 = g[8]; v128 r9 = g[9]; v128 r10 = g[10]; v128 r11 = g[11]; v128 r12 = g[12]; v128 r13 = g[13]; v128 r14 = g[14]; v128 r15 = g[15]; v128 r16 = g[16]; v128 r17 = g[17]; v128 r18 = g[18]; v128 r19 = g[19]; v128 r20 = g[20]; v128 r21 = g[21]; v128 r22 = g[22]; v128 r23 = g[23]; v128 r24 = g[24]; v128 r25 = g[25]; v128 r26 = g[26]; v128 r27 = g[27]; v128 r28 = g[28]; v128 r29 = g[29]; v128 r30 = g[30]; v128 r31 = g[31]; v128 r32 = g[32]; v128 r33 = g[33]; v128 r34 = g[34]; v128 r35 = g[35]; v128 r36 = g[36]; v128 r37 = g[37]; v128 r38 = g[38]; v128 r39 = g[39]; v128 r40 = g[40]; v128 r41 = g[41]; v128 r42 = g[42]; v128 r43 = g[43]; v128 r44 = g[44]; v128 r45 = g[45]; v128 r46 = g[46]; v128 r47 = g[47]; v128 r48 = g[48]; v128 r49 = g[49]; v128 r50 = g[50]; v128 r51 = g[51]; v128 r52 = g[52]; v128 r53 = g[53]; v128 r54 = g[54]; v128 r55 = g[55]; v128 r56 = g[56]; v128 r57 = g[57]; v128 r58 = g[58]; v128 r59 = g[59]; v128 r60 = g[60]; v128 r61 = g[61]; v128 r62 = g[62]; v128 r63 = g[63]; v128 r64 = g[64]; v128 r65 = g[65]; v128 r66 = g[66]; v128 r67 = g[67]; v128 r68 = g[68]; v128 r69 = g[69]; v128 r70 = g[70]; v128 r71 = g[71]; v128 r72 = g[72]; v128 r73 = g[73]; v128 r74 = g[74]; v128 r75 = g[75]; v128 r76 = g[76]; v128 r77 = g[77]; v128 r78 = g[78]; v128 r79 = g[79];
++		u32 pc;
++	L043a0:	r47 = vadd32(r3, splat32(224)); // 043a0 ai
++	L043a4:	r37 = lsq(ls, (w0(r3) + 0) & 0x3fff0); // 043a4 lqd
++	L043a8:	r19 = v128::from64(0x0809000008090000ull, 0x0809000008090000ull); // 043a8 ilhu
++	L043ac:	r48 = lsq(ls, (w0(r3) + 304) & 0x3fff0); // 043ac lqd
++	L043b0:	r38 = v128::from64(0x0001020300010203ull, 0x0001020300010203ull); // 043b0 ila
++	L043b4:	r16 = lsq(ls, (w0(r47) + 48) & 0x3fff0); // 043b4 lqd
++	L043b8:	r19 = v128::from64(0x08090a0b08090a0bull, 0x08090a0b08090a0bull); // 043b8 iohl
++	L043bc:	r27 = lsq(ls, (w0(r3) + 288) & 0x3fff0); // 043bc lqd
++	L043c0:	r46 = vadd32(r3, splat32(160)); // 043c0 ai
++	L043c4:	r43 = lsq(ls, (w0(r47) + 0) & 0x3fff0); // 043c4 lqd
++	L043c8:	r39 = v128::from64(0x0000ffff0000ffffull, 0x0000ffff0000ffffull); // 043c8 ila
++	L043cc:	r67 = lsq(ls, (w0(r47) + 16) & 0x3fff0); // 043cc lqd
++	L043d0:	r62 = rotqby(r37, 6); // 043d0 rotqbyi
++	L043d4:	r22 = rotqby(r37, 13); // 043d4 rotqbyi
++	L043d8:	r37 = v128::from64(0x0405000004050000ull, 0x0405000004050000ull); // 043d8 ilhu
++	L043dc:	r44 = pshufb(r48, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 043dc shufb
++	L043e0:	; // 043e0 nop
++	L043e4:	r45 = pshufb(r48, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 043e4 shufb
++	L043e8:	r37 = v128::from64(0x0405060704050607ull, 0x0405060704050607ull); // 043e8 iohl
++	L043ec:	r65 = lsq(ls, (w0(r47) + 32) & 0x3fff0); // 043ec lqd
++	L043f0:	r77 = vand(r22, splat32(255)); // 043f0 andi
++	L043f4:	r63 = pshufb(r27, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 043f4 shufb
++	L043f8:	r64 = fm(r16, r44); // 043f8 fm
++	L043fc:	r29 = pshufb(r48, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 043fc shufb
++	L04400:	r41 = fm(r16, r45); // 04400 fm
++	L04404:	r40 = pshufb(r27, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04404 shufb
++	L04408:	r59 = vand(r62, r39); // 04408 and
++	L0440c:	r68 = pshufb(r27, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0440c shufb
++	L04410:	r57 = vand(r77, splat32(15)); // 04410 andi
++	L04414:	r17 = lsq(ls, (w0(r46) + 0) & 0x3fff0); // 04414 lqd
++	L04418:	r66 = fm(r16, r29); // 04418 fm
++	L0441c:	r24 = pshufb(r16, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0441c shufb
++	L04420:	r36 = vadd32(r59, splat32(3)); // 04420 ai
++	L04424:	r20 = lsq(ls, (w0(r46) + 16) & 0x3fff0); // 04424 lqd
++	L04428:	r7 = fma(r63, r65, r64); // 04428 fma
++	L0442c:	r78 = lsq(ls, (w0(r3) + 208) & 0x3fff0); // 0442c lqd
++	L04430:	r5 = fma(r68, r43, r41); // 04430 fma
++	L04434:	r60 = pshufb(r16, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04434 shufb
++	L04438:	r14 = _mm_slli_epi32(r57, 2); // 04438 shli
++	L0443c:	r15 = lsq(ls, (w0(r46) + 32) & 0x3fff0); // 0443c lqd
++	L04440:	r61 = fm(r24, r17); // 04440 fm
++	L04444:	r8 = v128::from64(0x8080141580801617ull, 0x8080000180800203ull); // 04444 lqr
++	L04448:	r6 = fma(r40, r67, r66); // 04448 fma
++	L0444c:	r28 = pshufb(r16, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 0444c shufb
++	L04450:	r9 = _mm_srai_epi32(r36, 2); // 04450 rotmai
++	L04454:	r31 = lsq(ls, (w0(r3) + 80) & 0x3fff0); // 04454 lqd
++	L04458:	r39 = v128::from64(0x0c0d00000c0d0000ull, 0x0c0d00000c0d0000ull); // 04458 ilhu
++	L0445c:	r53 = pshufb(r7, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0445c shufb
++	L04460:	r71 = vadd32(r14, r3); // 04460 a
++	L04464:	r55 = pshufb(r5, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 04464 shufb
++	L04468:	r39 = v128::from64(0x0c0d0e0f0c0d0e0full, 0x0c0d0e0f0c0d0e0full); // 04468 iohl
++	L0446c:	r51 = pshufb(r5, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 0446c shufb
++	L04470:	r26 = fma(r60, r20, r61); // 04470 fma
++	L04474:	r18 = pshufb(r7, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04474 shufb
++	L04478:	r2 = fm(r53, r17); // 04478 fm
++	L0447c:	r54 = pshufb(r6, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0447c shufb
++	L04480:	r52 = fm(r55, r17); // 04480 fm
++	L04484:	r13 = pshufb(r6, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04484 shufb
++	L04488:	r58 = _mm_slli_epi32(r9, 6); // 04488 shli
++	L0448c:	r30 = rotqmby(r78, 4); // 0448c rotqmbyi
++	L04490:	r46 = v128::from64(0x0001020300010203ull, 0x0001020300010203ull); // 04490 ila
++	L04494:	r23 = pshufb(r5, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 04494 shufb
++	L04498:	r25 = fm(r54, r17); // 04498 fm
++	L0449c:	r4 = pshufb(r6, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 0449c shufb
++	L044a0:	r56 = fma(r28, r15, r26); // 044a0 fma
++	L044a4:	r21 = pshufb(r7, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 044a4 shufb
++	L044a8:	r10 = fma(r18, r20, r2); // 044a8 fma
++	L044ac:	r35 = lsq(ls, (w0(r3) + 320) & 0x3fff0); // 044ac lqd
++	L044b0:	r12 = fma(r51, r20, r52); // 044b0 fma
++	L044b4:	r44 = v128::from64(0x000000003f800000ull, 0x0000000000000000ull); // 044b4 lqr
++	L044b8:	r79 = vadd16(r78, r30); // 044b8 ah
++	L044bc:	r69 = lsq(ls, (w0(r71) + 16) & 0x3fff0); // 044bc lqd
++	L044c0:	r14 = vadd32(r58, splat32(192)); // 044c0 ai
++	L044c4:	r50 = pshufb(r16, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044c4 shufb
++	L044c8:	r11 = fma(r13, r20, r25); // 044c8 fma
++	L044cc:	r41 = vor(pshufb(r79, v128::from64(0x80800b0a80800908ull, 0x8080808080808080ull)), pshufb(r78, v128::from64(0x8080808080808080ull, 0x80800f0e80800d0cull))); // 044cc shufb
++	L044d0:	r25 = vand(r77, splat32(16)); // 044d0 andi
++	L044d4:	r47 = pshufb(r5, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044d4 shufb
++	L044d8:	r24 = fma(r21, r15, r10); // 044d8 fma
++	L044dc:	r45 = pshufb(r6, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044dc shufb
++	L044e0:	r48 = fma(r23, r15, r12); // 044e0 fma
++	L044e4:	r43 = pshufb(r7, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044e4 shufb
++	L044e8:	r21 = cuflt(r41, 0); // 044e8 cuflt
++	L044ec:	r29 = pshufb(r78, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 044ec shufb
++	L044f0:	r49 = ceq32(r25, splat32(0)); // 044f0 ceqi
++	L044f4:	r20 = pshufb(r78, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 044f4 shufb
++	L044f8:	r27 = fma(r4, r15, r11); // 044f8 fma
++	L044fc:	r33 = rotqby(r31, 12); // 044fc rotqbyi
++	L04500:	r40 = fma(r50, r44, r56); // 04500 fma
++	L04504:	r32 = rotqby(r35, 13); // 04504 rotqbyi
++	L04508:	r26 = fma(r43, r44, r24); // 04508 fma
++	L0450c:	r3 = v128::from64(0x1011121380808080ull, 0x08090a0b0c0d0e0full); // 0450c lqr
++	L04510:	r36 = fma(r47, r44, r48); // 04510 fma
++	L04514:	r74 = v128::from64(0x0405060714151617ull, 0x0001020310111213ull); // 04514 lqr
++	L04518:	r22 = ceq32(r25, splat32(0)); // 04518 ceqi
++	L0451c:	r75 = v128::from64(0x08090a0b18191a1bull, 0x0001020310111213ull); // 0451c lqr
++	L04520:	r23 = fcgt(r29, r20); // 04520 fcgt
++	L04524:	r76 = v128::from64(0x0c0d0e0f1c1d1e1full, 0x0405060714151617ull); // 04524 lqr
++	L04528:	r28 = fma(r45, r44, r27); // 04528 fma
++	L0452c:	r42 = v128::from64(0x0001020304050607ull, 0x18191a1b1c1d1e1full); // 0452c lqr
++	L04530:	r6 = clgt8(r32, splat8(2)); // 04530 clgtbi
++	L04534:	r13 = v128::from64(0x1011121380808080ull, 0x0001020304050607ull); // 04534 lqr
++	L04538:	r2 = selb(r33, r33, r22); // 04538 selb
++	L0453c:	r17 = rotqby(r69, w0(r71) & 0xf); // 0453c rotqby
++	L04540:	r16 = selb(r29, r20, r23); // 04540 selb
++	L04544:	r18 = fsm(r49); // 04544 fsm
++	L04548:	r15 = selb(r20, r29, r23); // 04548 selb
++	L0454c:	r11 = pshufb(r14, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0454c shufb
++	L04550:	r5 = _mm_srai_epi16(_mm_slli_epi16(r6, 8), 8); // 04550 xsbh
++	L04554:	r62 = pshufb(r26, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 04554 shufb
++	L04558:	r30 = vsub32(splat32(0), r14); // 04558 sfi
++	L0455c:	r59 = pshufb(r26, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 0455c shufb
++	L04560:	r4 = selb(r33, r17, r18); // 04560 selb
++	L04564:	r54 = pshufb(r26, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 04564 shufb
++	L04568:	r11 = vadd32(r11, r2); // 04568 a
++	L0456c:	r51 = pshufb(r26, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 0456c shufb
++	L04570:	r12 = vadd32(r4, splat32(16)); // 04570 ai
++	L04574:	r26 = vor(pshufb(r15, v128::from64(0x0f0e0d0c80808080ull, 0x8080808080808080ull)), pshufb(r21, v128::from64(0x8080808080808080ull, 0x0706050403020100ull))); // 04574 shufb
++	L04578:	r10 = vadd32(r4, splat32(32)); // 04578 ai
++	L0457c:	r73 = rotqby(r74, 8); // 0457c rotqbyi
++	L04580:	r9 = vadd32(r4, splat32(48)); // 04580 ai
++	L04584:	r72 = rotqby(r75, 8); // 04584 rotqbyi
++	L04588:	r8 = vadd32(r11, splat32(16)); // 04588 ai
++	L0458c:	r70 = rotqby(r76, 8); // 0458c rotqbyi
++	L04590:	r7 = vadd32(r11, splat32(32)); // 04590 ai
++	L04594:	r34 = rotqby(r42, 8); // 04594 rotqbyi
++	L04598:	r3 = vadd32(r11, splat32(48)); // 04598 ai
++	L0459c:	r68 = pshufb(r40, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 0459c shufb
++	L045a0:	r71 = v128::from64(0x3f8000003f800000ull, 0x3f8000003f800000ull); // 045a0 ilhu
++	L045a4:	r67 = pshufb(r40, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 045a4 shufb
++	L045a8:	r69 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 045a8 il
++	L045ac:	r66 = pshufb(r40, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 045ac shufb
++	L045b0:	r50 = v128::from64(0x8000000080000000ull, 0x8000000080000000ull); // 045b0 ilhu
++	L045b4:	r65 = pshufb(r40, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 045b4 shufb
++	L045b8:	r64 = pshufb(r36, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 045b8 shufb
++	L045bc:	r63 = pshufb(r28, v128::from64(0x0302010003020100ull, 0x0302010003020100ull)); // 045bc shufb
++	L045c0:	r61 = pshufb(r36, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 045c0 shufb
++	L045c4:	r60 = pshufb(r28, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 045c4 shufb
++	L045c8:	r57 = pshufb(r36, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 045c8 shufb
++	L045cc:	r55 = pshufb(r28, v128::from64(0x0b0a09080b0a0908ull, 0x0b0a09080b0a0908ull)); // 045cc shufb
++	L045d0:	r53 = pshufb(r36, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 045d0 shufb
++	L045d4:	r52 = pshufb(r28, v128::from64(0x0706050407060504ull, 0x0706050407060504ull)); // 045d4 shufb
++	L045d8:	r27 = vor(pshufb(r16, v128::from64(0x0f0e0d0c80808080ull, 0x8080808080808080ull)), pshufb(r21, v128::from64(0x8080808080808080ull, 0x0f0e0d0c0b0a0908ull))); // 045d8 shufb
++	L045dc:	if (h0(r5) == 0) goto L0480c; // 045dc brhz
++	L045e0:	r49 = clgt8(r32, splat8(4)); // 045e0 clgtbi
++	L045e4:	r6 = v128::from64(0x0000000100000001ull, 0x0000000100000001ull); // 045e4 il
++	L045e8:	r38 = _mm_srai_epi16(_mm_slli_epi16(r49, 8), 8); // 045e8 xsbh
++	L045ec:	if (h0(r38) != 0) goto L047fc; // 045ec brhnz
++	L045f0:	r21 = v128::from64(0x0001020300010203ull, 0x0001020300010203ull); // 045f0 ila
++	L045f4:	; // 045f4 hbrr
++	L045f8:	r48 = vor(r8, splat32(0)); // 045f8 ori
++	L045fc:	r77 = v128::from64(0x0000000000000000ull, 0x00000000000000ffull); // 045fc fsmbi
++	L04600:	r8 = v128::from64(0xfffffffcfffffffcull, 0xfffffffcfffffffcull); // 04600 il
++	L04604:	r15 = pshufb(r6, v128::from64(0x0f0e0d0c0f0e0d0cull, 0x0f0e0d0c0f0e0d0cull)); // 04604 shufb
++	L04608:	r43 = vor(r10, splat32(0)); // 04608 ori
++	L0460c:	r46 = v128::from64(0x08090a0b18191a1bull, 0x08090a0b18191a1bull); // 0460c lqr
++	L04610:	r20 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04610 il
++	L04614:	r33 = v128::from64(0x16171a1b80808080ull, 0x0a0b020306071213ull); // 04614 lqr
++	L04618:	r49 = vor(r3, splat32(0)); // 04618 ori
++	L0461c:	r32 = v128::from64(0x138080800c0d0e0full, 0x0001020304050607ull); // 0461c lqr
++	L04620:	r10 = ceq32(r15, splat32(0)); // 04620 ceqi
++	L04624:	r58 = v128::from64(0x08091a1b0c0d1e1full, 0x0001121304051617ull); // 04624 lqr
++	L04628:	r78 = ceq32(r15, splat32(1)); // 04628 ceqi
++	L0462c:	r56 = v128::from64(0x8080808080808080ull, 0x8080800405060707ull); // 0462c lqr
++	L04630:	r3 = vor(r8, vnot(r10)); // 04630 orc
++	L04634:	r22 = shlqby(r11, 0); // 04634 shlqbyi
++	L04638:	r79 = v128::from64(0xfffffffefffffffeull, 0xfffffffefffffffeull); // 04638 il
++	L0463c:	r45 = shlqby(r9, 0); // 0463c shlqbyi
++	L04640:	r44 = vor(r12, splat32(0)); // 04640 ori
++	L04644:	r21 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04644 shlqbyi
++	L04648:	r15 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04648 ori
++	L0464c:	r8 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0464c shlqbyi
++	L04650:	r11 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04650 ori
++	L04654:	r9 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04654 shlqbyi
++	L04658:	r12 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04658 ori
++	L0465c:	r47 = shlqby(r7, 0); // 0465c shlqbyi
++	L04660:	r31 = vor(r4, splat32(0)); // 04660 ori
++	L04664:	r5 = shlqby(r30, 0); // 04664 shlqbyi
++	L04668:	r23 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04668 ori
++	L0466c:	r14 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0466c shlqbyi
++	L04670:	r35 = selb(r3, r79, r78); // 04670 selb
++	L04674:	r29 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04674 shlqbyi
++	L04678:	r41 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04678 ori
++	L0467c:	r28 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0467c shlqbyi
++	L04680:	r37 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04680 ori
++	L04684:	r25 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04684 shlqbyi
++	L04688:	r36 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04688 ori
++	L0468c:	r38 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0468c shlqbyi
++	L04690:	r39 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04690 ori
++	L04694:	r40 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04694 shlqbyi
++	L04698:	r24 = vand(r77, splat8(64)); // 04698 andbi
++	L0469c:	; // 0469c lnop
++	L046a0:	r10 = fnms(r12, r23, r71); // 046a0 fnms
++	L046a4:	r4 = vor(pshufb(r8, v128::from64(0x8080050480800100ull, 0x80800d0c80800908ull)), pshufb(r9, v128::from64(0x0706808003028080ull, 0x0f0e80800b0a8080ull))); // 046a4 shufb
++	L046a8:	r2 = fma(r25, r67, r68); // 046a8 fma
++	L046ac:	r7 = lsq(ls, (w0(r48) + w0(r5)) & 0x3fff0); // 046ac lqx
++	L046b0:	r16 = fma(r25, r61, r64); // 046b0 fma
++	L046b4:	r13 = lsq(ls, (w0(r49) + w0(r5)) & 0x3fff0); // 046b4 lqx
++	L046b8:	r20 = vadd32(r20, r24); // 046b8 a
++	L046bc:	r19 = lsq(ls, (w0(r22) + w0(r5)) & 0x3fff0); // 046bc lqx
++	L046c0:	r18 = selb(r4, r15, r50); // 046c0 selb
++	L046c4:	r79 = lsq(ls, (w0(r47) + w0(r5)) & 0x3fff0); // 046c4 lqx
++	L046c8:	; // 046c8 nop
++	L046cc:	r17 = shufb(r39, r41, r34); // 046cc shufb
++	L046d0:	r39 = fma(r25, r59, r62); // 046d0 fma
++	L046d4:	r8 = shufb(r14, r18, r70); // 046d4 shufb
++	L046d8:	r41 = fma(r25, r60, r63); // 046d8 fma
++	L046dc:	r5 = shufb(r14, r18, r72); // 046dc shufb
++	L046e0:	r10 = fma(r10, r12, r12); // 046e0 fma
++	L046e4:	r24 = pshufb(r24, v128::from64(0x8080808080808080ull, 0x8080800b0a090808ull)); // 046e4 shufb
++	L046e8:	r12 = fma(r21, r66, r2); // 046e8 fma
++	L046ec:	r78 = vor(pshufb(r7, v128::from64(0x808080800b0a0908ull, 0x808080800f0e0d0cull)), pshufb(r19, v128::from64(0x0b0a090880808080ull, 0x0f0e0d0c80808080ull))); // 046ec shufb
++	L046f0:	r16 = fma(r21, r57, r16); // 046f0 fma
++	L046f4:	r25 = shufb(r79, r13, r73); // 046f4 shufb
++	L046f8:	; // 046f8 nop
++	L046fc:	r14 = shufb(r11, r5, r34); // 046fc shufb
++	L04700:	r18 = fma(r21, r54, r39); // 04700 fma
++	L04704:	r39 = vor(pshufb(r7, v128::from64(0x8080808007060504ull, 0x8080808007060504ull)), pshufb(r19, v128::from64(0x0706050480808080ull, 0x0706050480808080ull))); // 04704 shufb
++	L04708:	r19 = fma(r21, r55, r41); // 04708 fma
++	L0470c:	r41 = vor(pshufb(r13, v128::from64(0x8080808007060504ull, 0x8080808007060504ull)), pshufb(r79, v128::from64(0x0706050480808080ull, 0x0706050480808080ull))); // 0470c shufb
++	L04710:	r7 = fm(r37, r10); // 04710 fm
++	L04714:	r79 = vor(pshufb(r29, v128::from64(0x8080808080808080ull, 0x0706050403020100ull)), pshufb(r8, v128::from64(0x0f0e0d0c0b0a0908ull, 0x8080808080808080ull))); // 04714 shufb
++	L04718:	r4 = fcgt(r27, r14); // 04718 fcgt
++	L0471c:	r8 = shufb(r29, r8, r34); // 0471c shufb
++	L04720:	r23 = fma(r17, r65, r12); // 04720 fma
++	L04724:	r5 = vor(pshufb(r11, v128::from64(0x8080808080808080ull, 0x0706050403020100ull)), pshufb(r5, v128::from64(0x0f0e0d0c0b0a0908ull, 0x8080808080808080ull))); // 04724 shufb
++	L04728:	r11 = fm(r36, r10); // 04728 fm
++	L0472c:	r21 = vor(pshufb(r78, v128::from64(0x8080808080808080ull, 0x0706050403020100ull)), pshufb(r25, v128::from64(0x0f0e0d0c0b0a0908ull, 0x8080808080808080ull))); // 0472c shufb
++	L04730:	r77 = fcgt(r79, r26); // 04730 fcgt
++	L04734:	r25 = shufb(r78, r25, r34); // 04734 shufb
++	L04738:	r3 = fcgt(r27, r79); // 04738 fcgt
++	L0473c:	r29 = fcgt(r27, r8); // 0473c fcgt
++	L04740:	r6 = fcgt(r8, r26); // 04740 fcgt
++	L04744:	r9 = vor(pshufb(r77, v128::from64(0x0908050480808080ull, 0x8080808080800d0cull)), pshufb(r3, v128::from64(0x8080808080808080ull, 0x05040d0c09088080ull))); // 04744 shufb
++	L04748:	r36 = fcgt(r14, r26); // 04748 fcgt
++	L0474c:	r12 = frest(r23); // 0474c frest
++	L04750:	r13 = fcgt(r5, r26); // 04750 fcgt
++	L04754:	r15 = vor(pshufb(r6, v128::from64(0x0908050480808080ull, 0x8080808080800d0cull)), pshufb(r29, v128::from64(0x8080808080808080ull, 0x05040d0c09088080ull))); // 04754 shufb
++	L04758:	r78 = fcgt(r27, r5); // 04758 fcgt
++	L0475c:	r77 = vor(pshufb(r36, v128::from64(0x0908050480808080ull, 0x8080808080800d0cull)), pshufb(r4, v128::from64(0x8080808080808080ull, 0x05040d0c09088080ull))); // 0475c shufb
++	L04760:	r11 = vxor(r28, r11); // 04760 xor
++	L04764:	r2 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r9, 15), _mm_setzero_si128()))); // 04764 gbh
++	L04768:	r9 = vxor(r28, r7); // 04768 xor
++	L0476c:	r29 = vor(pshufb(r13, v128::from64(0x0908050480808080ull, 0x8080808080800d0cull)), pshufb(r78, v128::from64(0x8080808080808080ull, 0x05040d0c09088080ull))); // 0476c shufb
++	L04770:	r78 = cflts(r11, 3); // 04770 cflts
++	L04774:	r3 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r15, 15), _mm_setzero_si128()))); // 04774 gbh
++	L04778:	r13 = cflts(r9, 3); // 04778 cflts
++	L0477c:	r37 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r77, 15), _mm_setzero_si128()))); // 0477c gbh
++	L04780:	; // 04780 nop
++	L04784:	r15 = vor(pshufb(r2, v128::from64(0x0c80808080808080ull, 0x8080808080808080ull)), pshufb(r79, v128::from64(0x8080808003020100ull, 0x0f0e0d0c0b0a0908ull))); // 04784 shufb
++	L04788:	r77 = fm(r38, r10); // 04788 fm
++	L0478c:	r6 = v128::from32r(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(r29, 15), _mm_setzero_si128()))); // 0478c gbh
++	L04790:	r12 = fi(r23, r12); // 04790 fi
++	L04794:	r79 = vor(pshufb(r3, v128::from64(0x0c80808080808080ull, 0x8080808080808080ull)), pshufb(r8, v128::from64(0x8080808003020100ull, 0x0f0e0d0c0b0a0908ull))); // 04794 shufb
++	L04798:	; // 04798 nop
++	L0479c:	r29 = vor(pshufb(r9, v128::from64(0x8080808003020100ull, 0x808080800b0a0908ull)), pshufb(r11, v128::from64(0x0302010080808080ull, 0x0b0a090880808080ull))); // 0479c shufb
++	L047a0:	r36 = fma(r17, r53, r16); // 047a0 fma
++	L047a4:	r2 = vor(pshufb(r37, v128::from64(0x0c80808080808080ull, 0x8080808080808080ull)), pshufb(r14, v128::from64(0x8080808003020100ull, 0x0f0e0d0c0b0a0908ull))); // 047a4 shufb
++	L047a8:	r38 = fma(r17, r51, r18); // 047a8 fma
++	L047ac:	r4 = vor(pshufb(r6, v128::from64(0x0c80808080808080ull, 0x8080808080808080ull)), pshufb(r5, v128::from64(0x8080808003020100ull, 0x0f0e0d0c0b0a0908ull))); // 047ac shufb
++	L047b0:	r37 = fma(r17, r52, r19); // 047b0 fma
++	L047b4:	stq(ls, (w0(r45) + w0(r20)) & 0x3fff0, r15); // 047b4 stqx
++	L047b8:	r16 = vadd32(r30, splat32(64)); // 047b8 ai
++	L047bc:	r11 = vor(pshufb(r9, v128::from64(0x8080808007060504ull, 0x808080800f0e0d0cull)), pshufb(r11, v128::from64(0x0706050480808080ull, 0x0f0e0d0c80808080ull))); // 047bc shufb
++	L047c0:	r9 = vand(r35, r78); // 047c0 and
++	L047c4:	stq(ls, (w0(r44) + w0(r20)) & 0x3fff0, r79); // 047c4 stqx
++	L047c8:	r14 = vxor(r28, r77); // 047c8 xor
++	L047cc:	stq(ls, (w0(r31) + w0(r20)) & 0x3fff0, r2); // 047cc stqx
++	L047d0:	r15 = vor(r40, splat32(0)); // 047d0 ori
++	L047d4:	r9 = shlqby(r9, 2); // 047d4 shlqbyi
++	L047d8:	r30 = vor(r16, splat32(0)); // 047d8 ori
++	L047dc:	stq(ls, (w0(r43) + w0(r20)) & 0x3fff0, r4); // 047dc stqx
++	L047e0:	r5 = vor(r16, splat32(0)); // 047e0 ori
++	L047e4:	r8 = vand(r35, r13); // 047e4 and
++	L047e8:	r40 = fcgt(r23, r69); // 047e8 fcgt
++	L047ec:	; // 047ec lnop
++	L047f0:	r28 = vand(r23, r50); // 047f0 and
++	L047f4:	if (w0(r16) != 0) goto L046a0; // 047f4 brnz
++	L047f8:	{ pc = w0(r0) & 0x3fffc; goto out; } // 047f8 bi
++	L047fc:	r58 = ceq8(r32, splat8(5)); // 047fc ceqbi
++	L04800:	r6 = v128::from64(0x0000000200000002ull, 0x0000000200000002ull); // 04800 il
++	L04804:	r56 = _mm_srai_epi16(_mm_slli_epi16(r58, 8), 8); // 04804 xsbh
++	L04808:	if (h0(r56) != 0) goto L045f0; // 04808 brhnz
++	L0480c:	r6 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 0480c il
++	L04810:	goto L045f0; // 04810 br
++	out:
++		g[2] = r2; g[3] = r3; g[4] = r4; g[5] = r5; g[6] = r6; g[7] = r7; g[8] = r8; g[9] = r9; g[10] = r10; g[11] = r11; g[12] = r12; g[13] = r13; g[14] = r14; g[15] = r15; g[16] = r16; g[17] = r17; g[18] = r18; g[19] = r19; g[20] = r20; g[21] = r21; g[22] = r22; g[23] = r23; g[24] = r24; g[25] = r25; g[26] = r26; g[27] = r27; g[28] = r28; g[29] = r29; g[30] = r30; g[31] = r31; g[32] = r32; g[33] = r33; g[34] = r34; g[35] = r35; g[36] = r36; g[37] = r37; g[38] = r38; g[39] = r39; g[40] = r40; g[41] = r41; g[42] = r42; g[43] = r43; g[44] = r44; g[45] = r45; g[46] = r46; g[47] = r47; g[48] = r48; g[49] = r49; g[50] = r50; g[51] = r51; g[52] = r52; g[53] = r53; g[54] = r54; g[55] = r55; g[56] = r56; g[57] = r57; g[58] = r58; g[59] = r59; g[60] = r60; g[61] = r61; g[62] = r62; g[63] = r63; g[64] = r64; g[65] = r65; g[66] = r66; g[67] = r67; g[68] = r68; g[69] = r69; g[70] = r70; g[71] = r71; g[72] = r72; g[73] = r73; g[74] = r74; g[75] = r75; g[76] = r76; g[77] = r77; g[78] = r78; g[79] = r79;
++		spu.pc = pc;
++	}
++
++	void ears_transform(spu_thread& spu, u8* ls)
++	{
++		static constexpr struct { u32 at; u8 bytes[16]; } c_data[]
++		{
++			{0x07700, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x80, 0x00, 0x00}},
++			{0x07710, {0x00, 0x01, 0x12, 0x13, 0x04, 0x05, 0x16, 0x17, 0x08, 0x09, 0x1a, 0x1b, 0x0c, 0x0d, 0x1e, 0x1f}},
++			{0x07720, {0x80, 0x80, 0x80, 0x04, 0x05, 0x06, 0x07, 0x07, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}},
++			{0x079e0, {0x80, 0x80, 0x00, 0x01, 0x80, 0x80, 0x02, 0x03, 0x80, 0x80, 0x14, 0x15, 0x80, 0x80, 0x16, 0x17}},
++			{0x079f0, {0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13, 0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17}},
++			{0x07a00, {0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13, 0x08, 0x09, 0x0a, 0x0b, 0x18, 0x19, 0x1a, 0x1b}},
++			{0x07a10, {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x80, 0x80, 0x80, 0x80}},
++			{0x07a30, {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x13, 0x80, 0x80, 0x80, 0x0c, 0x0d, 0x0e, 0x0f}},
++			{0x07a40, {0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17, 0x0c, 0x0d, 0x0e, 0x0f, 0x1c, 0x1d, 0x1e, 0x1f}},
++			{0x07a50, {0x08, 0x09, 0x0a, 0x0b, 0x18, 0x19, 0x1a, 0x1b, 0x08, 0x09, 0x0a, 0x0b, 0x18, 0x19, 0x1a, 0x1b}},
++			{0x07a60, {0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x80, 0x80, 0x80, 0x80}},
++			{0x07a70, {0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}},
++			{0x07a80, {0x0a, 0x0b, 0x02, 0x03, 0x06, 0x07, 0x12, 0x13, 0x16, 0x17, 0x1a, 0x1b, 0x80, 0x80, 0x80, 0x80}},
++		};
++		for (const auto& c : c_data)
++		{
++			if (std::memcmp(ls + c.at, c.bytes, 16) != 0) return ears_transform_gen(spu, ls);
++		}
++		ears_transform_spec(spu, ls);
++	}
++	// ears_cull: SPU 0x04b00-0x04e1c, generated by scripts/spu2cpp.py
++	void ears_cull_gen(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++		v128 r2 = g[2]; v128 r3 = g[3]; v128 r4 = g[4]; v128 r5 = g[5]; v128 r6 = g[6]; v128 r7 = g[7]; v128 r8 = g[8]; v128 r9 = g[9]; v128 r10 = g[10]; v128 r11 = g[11]; v128 r12 = g[12]; v128 r13 = g[13]; v128 r14 = g[14]; v128 r15 = g[15]; v128 r16 = g[16]; v128 r17 = g[17]; v128 r18 = g[18]; v128 r19 = g[19]; v128 r20 = g[20]; v128 r21 = g[21]; v128 r22 = g[22]; v128 r23 = g[23]; v128 r24 = g[24]; v128 r25 = g[25]; v128 r26 = g[26]; v128 r27 = g[27]; v128 r28 = g[28]; v128 r29 = g[29]; v128 r30 = g[30]; v128 r31 = g[31]; v128 r32 = g[32]; v128 r33 = g[33]; v128 r34 = g[34]; v128 r35 = g[35]; v128 r36 = g[36]; v128 r37 = g[37]; v128 r38 = g[38]; v128 r39 = g[39]; v128 r40 = g[40]; v128 r41 = g[41]; v128 r42 = g[42]; v128 r43 = g[43]; v128 r44 = g[44]; v128 r45 = g[45]; v128 r46 = g[46]; v128 r47 = g[47]; v128 r48 = g[48]; v128 r49 = g[49]; v128 r50 = g[50]; v128 r51 = g[51]; v128 r52 = g[52]; v128 r53 = g[53]; v128 r54 = g[54]; v128 r55 = g[55]; v128 r56 = g[56]; v128 r57 = g[57]; v128 r58 = g[58]; v128 r59 = g[59]; v128 r60 = g[60]; v128 r61 = g[61]; v128 r62 = g[62]; v128 r63 = g[63]; v128 r64 = g[64]; v128 r65 = g[65]; v128 r66 = g[66]; v128 r67 = g[67]; v128 r68 = g[68]; v128 r69 = g[69]; v128 r70 = g[70]; v128 r71 = g[71]; v128 r72 = g[72]; v128 r73 = g[73]; v128 r74 = g[74]; v128 r75 = g[75]; v128 r76 = g[76]; v128 r77 = g[77]; v128 r78 = g[78]; v128 r79 = g[79]; v128 r80 = g[80]; v128 r81 = g[81]; v128 r82 = g[82];
++		u32 pc;
++	L04b00:	r70 = v128::from64(0xffffffffffffffffull, 0xffffffffffffffffull); // 04b00 il
++	L04b04:	; // 04b04 lnop
++	L04b08:	r59 = vor(r6, splat32(0)); // 04b08 ori
++	L04b0c:	r20 = lsq(ls, (w0(r81) + 0) & 0x3fff0); // 04b0c lqd
++	L04b10:	r58 = vor(r4, splat32(0)); // 04b10 ori
++	L04b14:	; // 04b14 hbrr
++	L04b18:	r16 = v128::from64(0x0303030303030303ull, 0x0303030303030303ull); // 04b18 ilh
++	L04b1c:	r42 = lsq(ls, 0x7a20); // 04b1c lqr
++	L04b20:	r34 = vadd32(r11, splat32(2)); // 04b20 ai
++	L04b24:	r47 = lsq(ls, (w0(r12) + 0) & 0x3fff0); // 04b24 lqd
++	L04b28:	r14 = v128::from64(0x8000000080000000ull, 0x8000000080000000ull); // 04b28 ilhu
++	L04b2c:	r32 = lsq(ls, (w0(r8) + 0) & 0x3fff0); // 04b2c lqd
++	L04b30:	r5 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b30 il
++	L04b34:	r13 = v128::from64(0x0000000000000000ull, 0x000000ff000000ffull); // 04b34 fsmbi
++	L04b38:	r55 = vor(r12, splat32(0)); // 04b38 ori
++	L04b3c:	r6 = rotqby(r20, 3); // 04b3c rotqbyi
++	L04b40:	r54 = vor(r8, splat32(0)); // 04b40 ori
++	L04b44:	r63 = lsq(ls, 0x7860); // 04b44 lqr
++	L04b48:	r56 = vor(r42, splat32(0)); // 04b48 ori
++	L04b4c:	r62 = lsq(ls, 0x7870); // 04b4c lqr
++	L04b50:	r12 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b50 ori
++	L04b54:	r69 = lsq(ls, 0x7880); // 04b54 lqr
++	L04b58:	r19 = vand(r6, splat32(255)); // 04b58 andi
++	L04b5c:	r66 = lsq(ls, 0x7740); // 04b5c lqr
++	L04b60:	r8 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b60 ori
++	L04b64:	r57 = shlqby(r3, 0); // 04b64 shlqbyi
++	L04b68:	r4 = _mm_srli_epi16(r19, 4); // 04b68 rothmi
++	L04b6c:	r31 = shlqby(r9, 0); // 04b6c shlqbyi
++	L04b70:	r33 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b70 ori
++	L04b74:	r46 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b74 shlqbyi
++	L04b78:	r36 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b78 ori
++	L04b7c:	r38 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b7c shlqbyi
++	L04b80:	r53 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b80 ori
++	L04b84:	r45 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b84 shlqbyi
++	L04b88:	r17 = ceq32(r4, splat32(2)); // 04b88 ceqi
++	L04b8c:	r20 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b8c shlqbyi
++	L04b90:	r18 = ceq32(r4, splat32(0)); // 04b90 ceqi
++	L04b94:	r25 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b94 shlqbyi
++	L04b98:	r4 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b98 ori
++	L04b9c:	r28 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b9c shlqbyi
++	L04ba0:	r15 = vor(r17, r18); // 04ba0 or
++	L04ba4:	r29 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04ba4 shlqbyi
++	L04ba8:	r17 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04ba8 ori
++	L04bac:	r18 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bac shlqbyi
++	L04bb0:	r22 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bb0 ori
++	L04bb4:	r11 = pshufb(r15, v128::from64(0x0c0c0c0c0c0c0c0cull, 0x0c0c0c0c0c0c0c0cull)); // 04bb4 shufb
++	L04bb8:	r24 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bb8 ori
++	L04bbc:	r15 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bbc shlqbyi
++	L04bc0:	r23 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bc0 ori
++	L04bc4:	r51 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bc4 shlqbyi
++	L04bc8:	r50 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bc8 ori
++	L04bcc:	; // 04bcc lnop
++	L04bd0:	r7 = vand(r11, r14); // 04bd0 and
++	L04bd4:	r14 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bd4 shlqbyi
++	L04bd8:	r11 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bd8 ori
++	L04bdc:	; // 04bdc lnop
++	L04be0:	r52 = vxor(r10, r7); // 04be0 xor
++	L04be4:	r7 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04be4 shlqbyi
++	L04be8:	r37 = vand(r13, splat8(15)); // 04be8 andbi
++	L04bec:	goto L04bf8; // 04bec br
++	L04bf0:	r53 = vor(r43, splat32(0)); // 04bf0 ori
++	L04bf4:	r33 = shlqby(r41, 0); // 04bf4 shlqbyi
++	L04bf8:	r9 = vor(r37, r7); // 04bf8 or
++	L04bfc:	r6 = shufb(r14, r12, r63); // 04bfc shufb
++	L04c00:	r7 = vadd32(r35, r36); // 04c00 a
++	L04c04:	r78 = shufb(r18, r15, r63); // 04c04 shufb
++	L04c08:	r71 = _mm_slli_epi32(r9, 4); // 04c08 shli
++	L04c0c:	r35 = shufb(r45, r17, r62); // 04c0c shufb
++	L04c10:	r19 = vand(r28, r29); // 04c10 and
++	L04c14:	r8 = shufb(r8, r20, r62); // 04c14 shufb
++	L04c18:	r72 = cgt32(r7, r60); // 04c18 cgt
++	L04c1c:	r75 = lsq(ls, (w0(r57) + w0(r5)) & 0x3fff0); // 04c1c lqx
++	L04c20:	r41 = vand(r25, r19); // 04c20 and
++	L04c24:	r26 = lsq(ls, (w0(r7) + 0) & 0x3fff0); // 04c24 lqd
++	L04c28:	r76 = fm(r6, r35); // 04c28 fm
++	L04c2c:	r27 = lsq(ls, (w0(r59) + w0(r71)) & 0x3fff0); // 04c2c lqx
++	L04c30:	r74 = fm(r78, r8); // 04c30 fm
++	L04c34:	r77 = lsq(ls, (w0(r58) + w0(r71)) & 0x3fff0); // 04c34 lqx
++	L04c38:	r35 = vor(r7, splat32(0)); // 04c38 ori
++	L04c3c:	r29 = rotqmby(r68, (0 - w0(r4)) & 0x1f); // 04c3c rotqmby
++	L04c40:	r7 = clgt32(r67, r23); // 04c40 clgt
++	L04c44:	r43 = shufb(r47, r32, r42); // 04c44 shufb
++	L04c48:	r36 = selb(r35, r65, r72); // 04c48 selb
++	L04c4c:	; // 04c4c hbrr
++	L04c50:	r9 = cntb(r71); // 04c50 cntb
++	L04c54:	r2 = shlqby(r37, 4); // 04c54 shlqbyi
++	L04c58:	r28 = selb(r56, r75, r29); // 04c58 selb
++	L04c5c:	r25 = shlqby(r76, 4); // 04c5c shlqbyi
++	L04c60:	r45 = roti(r43, 4); // 04c60 roti
++	L04c64:	r5 = shlqby(r74, 4); // 04c64 shlqbyi
++	L04c68:	; // 04c68 nop
++	L04c6c:	r73 = shufb(r22, r11, r27); // 04c6c shufb
++	L04c70:	r37 = vor(r2, splat32(0)); // 04c70 ori
++	L04c74:	r3 = shufb(r11, r11, r77); // 04c74 shufb
++	L04c78:	r10 = _mm_sub_ps(r76, r25); // 04c78 fs
++	L04c7c:	r17 = rotqby(r36, 4); // 04c7c rotqbyi
++	L04c80:	r13 = _mm_sub_ps(r74, r5); // 04c80 fs
++	L04c84:	r6 = shlqby(r45, 8); // 04c84 shlqbyi
++	L04c88:	r77 = _mm_srai_epi32(r41, 31); // 04c88 rotmai
++	L04c8c:	r41 = shufb(r32, r32, r42); // 04c8c shufb
++	L04c90:	r32 = vadd32(r46, splat32(24)); // 04c90 ai
++	L04c94:	r23 = shufb(r26, r73, r28); // 04c94 shufb
++	L04c98:	r12 = roti(r45, 16); // 04c98 roti
++	L04c9c:	r14 = shufb(r73, r3, r75); // 04c9c shufb
++	L04ca0:	r46 = vor(r32, splat32(0)); // 04ca0 ori
++	L04ca4:	r78 = shlqby(r45, 12); // 04ca4 shlqbyi
++	L04ca8:	r73 = roti(r41, 4); // 04ca8 roti
++	L04cac:	r22 = shufb(r3, r3, r75); // 04cac shufb
++	L04cb0:	r8 = roti(r6, 16); // 04cb0 roti
++	L04cb4:	r72 = shufb(r10, r13, r69); // 04cb4 shufb
++	L04cb8:	r76 = clgt32(r24, splat32(0)); // 04cb8 clgti
++	L04cbc:	r75 = shlqby(r45, 4); // 04cbc shlqbyi
++	L04cc0:	r27 = roti(r78, 16); // 04cc0 roti
++	L04cc4:	r71 = shufb(r9, r44, r44); // 04cc4 shufb
++	L04cc8:	r24 = roti(r73, 16); // 04cc8 roti
++	L04ccc:	r29 = shlqby(r73, 4); // 04ccc shlqbyi
++	L04cd0:	r16 = vxor(r72, r52); // 04cd0 xor
++	L04cd4:	r32 = lsq(ls, (w0(r54) + w0(r32)) & 0x3fff0); // 04cd4 lqx
++	L04cd8:	r74 = roti(r75, 16); // 04cd8 roti
++	L04cdc:	r47 = lsq(ls, (w0(r55) + w0(r46)) & 0x3fff0); // 04cdc lqx
++	L04ce0:	r15 = fcgt(r16, r64); // 04ce0 fcgt
++	L04ce4:	stq(ls, (w0(r35) + 0) & 0x3fff0, r23); // 04ce4 stqd
++	L04ce8:	r28 = roti(r29, 16); // 04ce8 roti
++	L04cec:	stq(ls, (w0(r36) + 16) & 0x3fff0, r14); // 04cec stqd
++	L04cf0:	r26 = vand(r15, r7); // 04cf0 and
++	L04cf4:	stq(ls, (w0(r17) + 32) & 0x3fff0, r22); // 04cf4 stqd
++	L04cf8:	r4 = fcmeq(r72, r64); // 04cf8 fcmeq
++	L04cfc:	r21 = lsq(ls, (w0(r31) + w0(r75)) & 0x3fff0); // 04cfc lqx
++	L04d00:	r25 = vand(r26, r77); // 04d00 and
++	L04d04:	r22 = lsq(ls, (w0(r31) + w0(r12)) & 0x3fff0); // 04d04 lqx
++	L04d08:	r72 = vsub32(splat32(4), r71); // 04d08 sfi
++	L04d0c:	r82 = lsq(ls, (w0(r31) + w0(r73)) & 0x3fff0); // 04d0c lqx
++	L04d10:	r5 = vand(r51, r50); // 04d10 and
++	L04d14:	; // 04d14 hbr
++	L04d18:	r51 = fnms(r25, r70, r76); // 04d18 fnms
++	L04d1c:	r7 = lsq(ls, (w0(r31) + w0(r28)) & 0x3fff0); // 04d1c lqx
++	L04d20:	r36 = mpyui(r72, 6); // 04d20 mpyui
++	L04d24:	r14 = lsq(ls, (w0(r31) + w0(r45)) & 0x3fff0); // 04d24 lqx
++	L04d28:	r23 = clgt32(r5, splat32(0)); // 04d28 clgti
++	L04d2c:	r18 = lsq(ls, (w0(r31) + w0(r78)) & 0x3fff0); // 04d2c lqx
++	L04d30:	r3 = vadd32(r34, splat32(-1)); // 04d30 ai
++	L04d34:	r12 = lsq(ls, (w0(r31) + w0(r8)) & 0x3fff0); // 04d34 lqx
++	L04d38:	r30 = vor(r4, r23); // 04d38 or
++	L04d3c:	r16 = lsq(ls, (w0(r31) + w0(r27)) & 0x3fff0); // 04d3c lqx
++	L04d40:	r75 = ceq32(r3, splat32(1)); // 04d40 ceqi
++	L04d44:	r20 = lsq(ls, (w0(r31) + w0(r74)) & 0x3fff0); // 04d44 lqx
++	L04d48:	r10 = vor(r30, r51); // 04d48 or
++	L04d4c:	r17 = lsq(ls, (w0(r31) + w0(r6)) & 0x3fff0); // 04d4c lqx
++	L04d50:	r15 = _mm_sub_ps(r7, r82); // 04d50 fs
++	L04d54:	r79 = lsq(ls, (w0(r31) + w0(r29)) & 0x3fff0); // 04d54 lqx
++	L04d58:	r2 = vadd32(r38, r36); // 04d58 a
++	L04d5c:	; // 04d5c hbr
++	L04d60:	r9 = vadd32(r80, r72); // 04d60 a
++	L04d64:	r6 = lsq(ls, (w0(r31) + w0(r24)) & 0x3fff0); // 04d64 lqx
++	L04d68:	r38 = vand(r2, splat32(15)); // 04d68 andi
++	L04d6c:	r50 = shufb(r18, r7, r40); // 04d6c shufb
++	L04d70:	r45 = _mm_sub_ps(r20, r22); // 04d70 fs
++	L04d74:	r13 = shufb(r22, r21, r49); // 04d74 shufb
++	L04d78:	r24 = vand(r61, r75); // 04d78 and
++	L04d7c:	r19 = shufb(r14, r12, r49); // 04d7c shufb
++	L04d80:	r5 = _mm_slli_epi32(r38, 4); // 04d80 shli
++	L04d84:	r11 = shufb(r16, r82, r40); // 04d84 shufb
++	L04d88:	r80 = vor(r9, splat32(0)); // 04d88 ori
++	L04d8c:	r29 = shufb(r22, r21, r48); // 04d8c shufb
++	L04d90:	r8 = _mm_sub_ps(r6, r16); // 04d90 fs
++	L04d94:	r28 = shufb(r14, r12, r48); // 04d94 shufb
++	L04d98:	r74 = vor(r19, r50); // 04d98 or
++	L04d9c:	r26 = shufb(r18, r7, r39); // 04d9c shufb
++	L04da0:	r73 = vor(r13, r11); // 04da0 or
++	L04da4:	r25 = shufb(r20, r17, r48); // 04da4 shufb
++	L04da8:	r14 = _mm_sub_ps(r14, r22); // 04da8 fs
++	L04dac:	r77 = shufb(r20, r17, r49); // 04dac shufb
++	L04db0:	r12 = _mm_sub_ps(r12, r21); // 04db0 fs
++	L04db4:	r27 = shufb(r16, r82, r39); // 04db4 shufb
++	L04db8:	r17 = _mm_sub_ps(r17, r21); // 04db8 fs
++	L04dbc:	r76 = shufb(r6, r79, r39); // 04dbc shufb
++	L04dc0:	r18 = _mm_sub_ps(r18, r16); // 04dc0 fs
++	L04dc4:	r78 = shufb(r6, r79, r40); // 04dc4 shufb
++	L04dc8:	r20 = _mm_sub_ps(r79, r82); // 04dc8 fs
++	L04dcc:	r71 = v128::from32r(_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(r10, 31)))); // 04dcc gb
++	L04dd0:	r29 = vor(r29, r27); // 04dd0 or
++	L04dd4:	r34 = shlqby(r3, 0); // 04dd4 shlqbyi
++	L04dd8:	r22 = vand(r73, r74); // 04dd8 and
++	L04ddc:	r11 = shlqby(r33, 0); // 04ddc shlqbyi
++	L04de0:	r21 = vor(r77, r78); // 04de0 or
++	L04de4:	r23 = vor(r73, r74); // 04de4 or
++	L04de8:	r28 = vor(r28, r26); // 04de8 or
++	L04dec:	r25 = vor(r25, r76); // 04dec or
++	L04df0:	r7 = vor(r24, r71); // 04df0 or
++	L04df4:	r23 = vor(r23, r21); // 04df4 or
++	L04df8:	r24 = vand(r22, r21); // 04df8 and
++	L04dfc:	r22 = shlqby(r53, 0); // 04dfc shlqbyi
++	L04e00:	r42 = vxor(r42, r66); // 04e00 xor
++	L04e04:	r4 = vsub32(splat32(0), r38); // 04e04 sfi
++	L04e08:	r51 = ceq16(r29, r28); // 04e08 ceqh
++	L04e0c:	; // 04e0c lnop
++	L04e10:	r50 = ceq16(r29, r25); // 04e10 ceqh
++	L04e14:	if (w0(r3) != 0) goto L04bf0; // 04e14 brnz
++	L04e18:	{ pc = 0x04a60; goto out; } // 04e18 br
++	out:
++		g[2] = r2; g[3] = r3; g[4] = r4; g[5] = r5; g[6] = r6; g[7] = r7; g[8] = r8; g[9] = r9; g[10] = r10; g[11] = r11; g[12] = r12; g[13] = r13; g[14] = r14; g[15] = r15; g[16] = r16; g[17] = r17; g[18] = r18; g[19] = r19; g[20] = r20; g[21] = r21; g[22] = r22; g[23] = r23; g[24] = r24; g[25] = r25; g[26] = r26; g[27] = r27; g[28] = r28; g[29] = r29; g[30] = r30; g[31] = r31; g[32] = r32; g[33] = r33; g[34] = r34; g[35] = r35; g[36] = r36; g[37] = r37; g[38] = r38; g[41] = r41; g[42] = r42; g[43] = r43; g[45] = r45; g[46] = r46; g[47] = r47; g[50] = r50; g[51] = r51; g[52] = r52; g[53] = r53; g[54] = r54; g[55] = r55; g[56] = r56; g[57] = r57; g[58] = r58; g[59] = r59; g[62] = r62; g[63] = r63; g[66] = r66; g[69] = r69; g[70] = r70; g[71] = r71; g[72] = r72; g[73] = r73; g[74] = r74; g[75] = r75; g[76] = r76; g[77] = r77; g[78] = r78; g[79] = r79; g[80] = r80; g[82] = r82;
++		spu.pc = pc;
++	}
++
++	void ears_cull_spec(spu_thread& spu, u8* ls)
++	{
++		auto& g = spu.gpr;
++		v128 r2 = g[2]; v128 r3 = g[3]; v128 r4 = g[4]; v128 r5 = g[5]; v128 r6 = g[6]; v128 r7 = g[7]; v128 r8 = g[8]; v128 r9 = g[9]; v128 r10 = g[10]; v128 r11 = g[11]; v128 r12 = g[12]; v128 r13 = g[13]; v128 r14 = g[14]; v128 r15 = g[15]; v128 r16 = g[16]; v128 r17 = g[17]; v128 r18 = g[18]; v128 r19 = g[19]; v128 r20 = g[20]; v128 r21 = g[21]; v128 r22 = g[22]; v128 r23 = g[23]; v128 r24 = g[24]; v128 r25 = g[25]; v128 r26 = g[26]; v128 r27 = g[27]; v128 r28 = g[28]; v128 r29 = g[29]; v128 r30 = g[30]; v128 r31 = g[31]; v128 r32 = g[32]; v128 r33 = g[33]; v128 r34 = g[34]; v128 r35 = g[35]; v128 r36 = g[36]; v128 r37 = g[37]; v128 r38 = g[38]; v128 r39 = g[39]; v128 r40 = g[40]; v128 r41 = g[41]; v128 r42 = g[42]; v128 r43 = g[43]; v128 r44 = g[44]; v128 r45 = g[45]; v128 r46 = g[46]; v128 r47 = g[47]; v128 r48 = g[48]; v128 r49 = g[49]; v128 r50 = g[50]; v128 r51 = g[51]; v128 r52 = g[52]; v128 r53 = g[53]; v128 r54 = g[54]; v128 r55 = g[55]; v128 r56 = g[56]; v128 r57 = g[57]; v128 r58 = g[58]; v128 r59 = g[59]; v128 r60 = g[60]; v128 r61 = g[61]; v128 r62 = g[62]; v128 r63 = g[63]; v128 r64 = g[64]; v128 r65 = g[65]; v128 r66 = g[66]; v128 r67 = g[67]; v128 r68 = g[68]; v128 r69 = g[69]; v128 r70 = g[70]; v128 r71 = g[71]; v128 r72 = g[72]; v128 r73 = g[73]; v128 r74 = g[74]; v128 r75 = g[75]; v128 r76 = g[76]; v128 r77 = g[77]; v128 r78 = g[78]; v128 r79 = g[79]; v128 r80 = g[80]; v128 r81 = g[81]; v128 r82 = g[82];
++		u32 pc;
++	L04b00:	r70 = v128::from64(0xffffffffffffffffull, 0xffffffffffffffffull); // 04b00 il
++	L04b04:	; // 04b04 lnop
++	L04b08:	r59 = vor(r6, splat32(0)); // 04b08 ori
++	L04b0c:	r20 = lsq(ls, (w0(r81) + 0) & 0x3fff0); // 04b0c lqd
++	L04b10:	r58 = vor(r4, splat32(0)); // 04b10 ori
++	L04b14:	; // 04b14 hbrr
++	L04b18:	r16 = v128::from64(0x0303030303030303ull, 0x0303030303030303ull); // 04b18 ilh
++	L04b1c:	r42 = v128::from64(0x08090a0b0c0d0e0full, 0x0001020304050607ull); // 04b1c lqr
++	L04b20:	r34 = vadd32(r11, splat32(2)); // 04b20 ai
++	L04b24:	r47 = lsq(ls, (w0(r12) + 0) & 0x3fff0); // 04b24 lqd
++	L04b28:	r14 = v128::from64(0x8000000080000000ull, 0x8000000080000000ull); // 04b28 ilhu
++	L04b2c:	r32 = lsq(ls, (w0(r8) + 0) & 0x3fff0); // 04b2c lqd
++	L04b30:	r5 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b30 il
++	L04b34:	r13 = v128::from64(0x0000000000000000ull, 0x000000ff000000ffull); // 04b34 fsmbi
++	L04b38:	r55 = vor(r12, splat32(0)); // 04b38 ori
++	L04b3c:	r6 = rotqby(r20, 3); // 04b3c rotqbyi
++	L04b40:	r54 = vor(r8, splat32(0)); // 04b40 ori
++	L04b44:	r63 = v128::from64(0x1011121314151617ull, 0x0001020304050607ull); // 04b44 lqr
++	L04b48:	r56 = v128::from64(0x08090a0b0c0d0e0full, 0x0001020304050607ull); // 04b48 ori
++	L04b4c:	r62 = v128::from64(0x1415161710111213ull, 0x0405060700010203ull); // 04b4c lqr
++	L04b50:	r12 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b50 ori
++	L04b54:	r69 = v128::from64(0x1011121318191a1bull, 0x0001020308090a0bull); // 04b54 lqr
++	L04b58:	r19 = vand(r6, splat32(255)); // 04b58 andi
++	L04b5c:	r66 = v128::from64(0x1818181818181818ull, 0x0808080808080808ull); // 04b5c lqr
++	L04b60:	r8 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b60 ori
++	L04b64:	r57 = shlqby(r3, 0); // 04b64 shlqbyi
++	L04b68:	r4 = _mm_srli_epi16(r19, 4); // 04b68 rothmi
++	L04b6c:	r31 = shlqby(r9, 0); // 04b6c shlqbyi
++	L04b70:	r33 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b70 ori
++	L04b74:	r46 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b74 shlqbyi
++	L04b78:	r36 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b78 ori
++	L04b7c:	r38 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b7c shlqbyi
++	L04b80:	r53 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b80 ori
++	L04b84:	r45 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b84 shlqbyi
++	L04b88:	r17 = ceq32(r4, splat32(2)); // 04b88 ceqi
++	L04b8c:	r20 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b8c shlqbyi
++	L04b90:	r18 = ceq32(r4, splat32(0)); // 04b90 ceqi
++	L04b94:	r25 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b94 shlqbyi
++	L04b98:	r4 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b98 ori
++	L04b9c:	r28 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04b9c shlqbyi
++	L04ba0:	r15 = vor(r17, r18); // 04ba0 or
++	L04ba4:	r29 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04ba4 shlqbyi
++	L04ba8:	r17 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04ba8 ori
++	L04bac:	r18 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bac shlqbyi
++	L04bb0:	r22 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bb0 ori
++	L04bb4:	r11 = pshufb(r15, v128::from64(0x0c0c0c0c0c0c0c0cull, 0x0c0c0c0c0c0c0c0cull)); // 04bb4 shufb
++	L04bb8:	r24 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bb8 ori
++	L04bbc:	r15 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bbc shlqbyi
++	L04bc0:	r23 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bc0 ori
++	L04bc4:	r51 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bc4 shlqbyi
++	L04bc8:	r50 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bc8 ori
++	L04bcc:	; // 04bcc lnop
++	L04bd0:	r7 = vand(r11, r14); // 04bd0 and
++	L04bd4:	r14 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bd4 shlqbyi
++	L04bd8:	r11 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04bd8 ori
++	L04bdc:	; // 04bdc lnop
++	L04be0:	r52 = vxor(r10, r7); // 04be0 xor
++	L04be4:	r7 = v128::from64(0x0000000000000000ull, 0x0000000000000000ull); // 04be4 shlqbyi
++	L04be8:	r37 = vand(r13, splat8(15)); // 04be8 andbi
++	L04bec:	goto L04bf8; // 04bec br
++	L04bf0:	r53 = vor(r43, splat32(0)); // 04bf0 ori
++	L04bf4:	r33 = shlqby(r41, 0); // 04bf4 shlqbyi
++	L04bf8:	r9 = vor(r37, r7); // 04bf8 or
++	L04bfc:	r6 = vor(pshufb(r12, v128::from64(0x0f0e0d0c0b0a0908ull, 0x8080808080808080ull)), pshufb(r14, v128::from64(0x8080808080808080ull, 0x0f0e0d0c0b0a0908ull))); // 04bfc shufb
++	L04c00:	r7 = vadd32(r35, r36); // 04c00 a
++	L04c04:	r78 = vor(pshufb(r15, v128::from64(0x0f0e0d0c0b0a0908ull, 0x8080808080808080ull)), pshufb(r18, v128::from64(0x8080808080808080ull, 0x0f0e0d0c0b0a0908ull))); // 04c04 shufb
++	L04c08:	r71 = _mm_slli_epi32(r9, 4); // 04c08 shli
++	L04c0c:	r35 = vor(pshufb(r17, v128::from64(0x0b0a09080f0e0d0cull, 0x8080808080808080ull)), pshufb(r45, v128::from64(0x8080808080808080ull, 0x0b0a09080f0e0d0cull))); // 04c0c shufb
++	L04c10:	r19 = vand(r28, r29); // 04c10 and
++	L04c14:	r8 = vor(pshufb(r20, v128::from64(0x0b0a09080f0e0d0cull, 0x8080808080808080ull)), pshufb(r8, v128::from64(0x8080808080808080ull, 0x0b0a09080f0e0d0cull))); // 04c14 shufb
++	L04c18:	r72 = cgt32(r7, r60); // 04c18 cgt
++	L04c1c:	r75 = lsq(ls, (w0(r57) + w0(r5)) & 0x3fff0); // 04c1c lqx
++	L04c20:	r41 = vand(r25, r19); // 04c20 and
++	L04c24:	r26 = lsq(ls, (w0(r7) + 0) & 0x3fff0); // 04c24 lqd
++	L04c28:	r76 = fm(r6, r35); // 04c28 fm
++	L04c2c:	r27 = lsq(ls, (w0(r59) + w0(r71)) & 0x3fff0); // 04c2c lqx
++	L04c30:	r74 = fm(r78, r8); // 04c30 fm
++	L04c34:	r77 = lsq(ls, (w0(r58) + w0(r71)) & 0x3fff0); // 04c34 lqx
++	L04c38:	r35 = vor(r7, splat32(0)); // 04c38 ori
++	L04c3c:	r29 = rotqmby(r68, (0 - w0(r4)) & 0x1f); // 04c3c rotqmby
++	L04c40:	r7 = clgt32(r67, r23); // 04c40 clgt
++	L04c44:	r43 = shufb(r47, r32, r42); // 04c44 shufb
++	L04c48:	r36 = selb(r35, r65, r72); // 04c48 selb
++	L04c4c:	; // 04c4c hbrr
++	L04c50:	r9 = cntb(r71); // 04c50 cntb
++	L04c54:	r2 = shlqby(r37, 4); // 04c54 shlqbyi
++	L04c58:	r28 = selb(r56, r75, r29); // 04c58 selb
++	L04c5c:	r25 = shlqby(r76, 4); // 04c5c shlqbyi
++	L04c60:	r45 = roti(r43, 4); // 04c60 roti
++	L04c64:	r5 = shlqby(r74, 4); // 04c64 shlqbyi
++	L04c68:	; // 04c68 nop
++	L04c6c:	r73 = shufb(r22, r11, r27); // 04c6c shufb
++	L04c70:	r37 = vor(r2, splat32(0)); // 04c70 ori
++	L04c74:	r3 = shufb(r11, r11, r77); // 04c74 shufb
++	L04c78:	r10 = _mm_sub_ps(r76, r25); // 04c78 fs
++	L04c7c:	r17 = rotqby(r36, 4); // 04c7c rotqbyi
++	L04c80:	r13 = _mm_sub_ps(r74, r5); // 04c80 fs
++	L04c84:	r6 = shlqby(r45, 8); // 04c84 shlqbyi
++	L04c88:	r77 = _mm_srai_epi32(r41, 31); // 04c88 rotmai
++	L04c8c:	r41 = shufb(r32, r32, r42); // 04c8c shufb
++	L04c90:	r32 = vadd32(r46, splat32(24)); // 04c90 ai
++	L04c94:	r23 = shufb(r26, r73, r28); // 04c94 shufb
++	L04c98:	r12 = roti(r45, 16); // 04c98 roti
++	L04c9c:	r14 = shufb(r73, r3, r75); // 04c9c shufb
++	L04ca0:	r46 = vor(r32, splat32(0)); // 04ca0 ori
++	L04ca4:	r78 = shlqby(r45, 12); // 04ca4 shlqbyi
++	L04ca8:	r73 = roti(r41, 4); // 04ca8 roti
++	L04cac:	r22 = shufb(r3, r3, r75); // 04cac shufb
++	L04cb0:	r8 = roti(r6, 16); // 04cb0 roti
++	L04cb4:	r72 = vor(pshufb(r13, v128::from64(0x0f0e0d0c07060504ull, 0x8080808080808080ull)), pshufb(r10, v128::from64(0x8080808080808080ull, 0x0f0e0d0c07060504ull))); // 04cb4 shufb
++	L04cb8:	r76 = clgt32(r24, splat32(0)); // 04cb8 clgti
++	L04cbc:	r75 = shlqby(r45, 4); // 04cbc shlqbyi
++	L04cc0:	r27 = roti(r78, 16); // 04cc0 roti
++	L04cc4:	r71 = shufb(r9, r44, r44); // 04cc4 shufb
++	L04cc8:	r24 = roti(r73, 16); // 04cc8 roti
++	L04ccc:	r29 = shlqby(r73, 4); // 04ccc shlqbyi
++	L04cd0:	r16 = vxor(r72, r52); // 04cd0 xor
++	L04cd4:	r32 = lsq(ls, (w0(r54) + w0(r32)) & 0x3fff0); // 04cd4 lqx
++	L04cd8:	r74 = roti(r75, 16); // 04cd8 roti
++	L04cdc:	r47 = lsq(ls, (w0(r55) + w0(r46)) & 0x3fff0); // 04cdc lqx
++	L04ce0:	r15 = fcgt(r16, r64); // 04ce0 fcgt
++	L04ce4:	stq(ls, (w0(r35) + 0) & 0x3fff0, r23); // 04ce4 stqd
++	L04ce8:	r28 = roti(r29, 16); // 04ce8 roti
++	L04cec:	stq(ls, (w0(r36) + 16) & 0x3fff0, r14); // 04cec stqd
++	L04cf0:	r26 = vand(r15, r7); // 04cf0 and
++	L04cf4:	stq(ls, (w0(r17) + 32) & 0x3fff0, r22); // 04cf4 stqd
++	L04cf8:	r4 = fcmeq(r72, r64); // 04cf8 fcmeq
++	L04cfc:	r21 = lsq(ls, (w0(r31) + w0(r75)) & 0x3fff0); // 04cfc lqx
++	L04d00:	r25 = vand(r26, r77); // 04d00 and
++	L04d04:	r22 = lsq(ls, (w0(r31) + w0(r12)) & 0x3fff0); // 04d04 lqx
++	L04d08:	r72 = vsub32(splat32(4), r71); // 04d08 sfi
++	L04d0c:	r82 = lsq(ls, (w0(r31) + w0(r73)) & 0x3fff0); // 04d0c lqx
++	L04d10:	r5 = vand(r51, r50); // 04d10 and
++	L04d14:	; // 04d14 hbr
++	L04d18:	r51 = fnms(r25, r70, r76); // 04d18 fnms
++	L04d1c:	r7 = lsq(ls, (w0(r31) + w0(r28)) & 0x3fff0); // 04d1c lqx
++	L04d20:	r36 = mpyui(r72, 6); // 04d20 mpyui
++	L04d24:	r14 = lsq(ls, (w0(r31) + w0(r45)) & 0x3fff0); // 04d24 lqx
++	L04d28:	r23 = clgt32(r5, splat32(0)); // 04d28 clgti
++	L04d2c:	r18 = lsq(ls, (w0(r31) + w0(r78)) & 0x3fff0); // 04d2c lqx
++	L04d30:	r3 = vadd32(r34, splat32(-1)); // 04d30 ai
++	L04d34:	r12 = lsq(ls, (w0(r31) + w0(r8)) & 0x3fff0); // 04d34 lqx
++	L04d38:	r30 = vor(r4, r23); // 04d38 or
++	L04d3c:	r16 = lsq(ls, (w0(r31) + w0(r27)) & 0x3fff0); // 04d3c lqx
++	L04d40:	r75 = ceq32(r3, splat32(1)); // 04d40 ceqi
++	L04d44:	r20 = lsq(ls, (w0(r31) + w0(r74)) & 0x3fff0); // 04d44 lqx
++	L04d48:	r10 = vor(r30, r51); // 04d48 or
++	L04d4c:	r17 = lsq(ls, (w0(r31) + w0(r6)) & 0x3fff0); // 04d4c lqx
++	L04d50:	r15 = _mm_sub_ps(r7, r82); // 04d50 fs
++	L04d54:	r79 = lsq(ls, (w0(r31) + w0(r29)) & 0x3fff0); // 04d54 lqx
++	L04d58:	r2 = vadd32(r38, r36); // 04d58 a
++	L04d5c:	; // 04d5c hbr
++	L04d60:	r9 = vadd32(r80, r72); // 04d60 a
++	L04d64:	r6 = lsq(ls, (w0(r31) + w0(r24)) & 0x3fff0); // 04d64 lqx
++	L04d68:	r38 = vand(r2, splat32(15)); // 04d68 andi
++	L04d6c:	r50 = shufb(r18, r7, r40); // 04d6c shufb
++	L04d70:	r45 = _mm_sub_ps(r20, r22); // 04d70 fs
++	L04d74:	r13 = shufb(r22, r21, r49); // 04d74 shufb
++	L04d78:	r24 = vand(r61, r75); // 04d78 and
++	L04d7c:	r19 = shufb(r14, r12, r49); // 04d7c shufb
++	L04d80:	r5 = _mm_slli_epi32(r38, 4); // 04d80 shli
++	L04d84:	r11 = shufb(r16, r82, r40); // 04d84 shufb
++	L04d88:	r80 = vor(r9, splat32(0)); // 04d88 ori
++	L04d8c:	r29 = shufb(r22, r21, r48); // 04d8c shufb
++	L04d90:	r8 = _mm_sub_ps(r6, r16); // 04d90 fs
++	L04d94:	r28 = shufb(r14, r12, r48); // 04d94 shufb
++	L04d98:	r74 = vor(r19, r50); // 04d98 or
++	L04d9c:	r26 = shufb(r18, r7, r39); // 04d9c shufb
++	L04da0:	r73 = vor(r13, r11); // 04da0 or
++	L04da4:	r25 = shufb(r20, r17, r48); // 04da4 shufb
++	L04da8:	r14 = _mm_sub_ps(r14, r22); // 04da8 fs
++	L04dac:	r77 = shufb(r20, r17, r49); // 04dac shufb
++	L04db0:	r12 = _mm_sub_ps(r12, r21); // 04db0 fs
++	L04db4:	r27 = shufb(r16, r82, r39); // 04db4 shufb
++	L04db8:	r17 = _mm_sub_ps(r17, r21); // 04db8 fs
++	L04dbc:	r76 = shufb(r6, r79, r39); // 04dbc shufb
++	L04dc0:	r18 = _mm_sub_ps(r18, r16); // 04dc0 fs
++	L04dc4:	r78 = shufb(r6, r79, r40); // 04dc4 shufb
++	L04dc8:	r20 = _mm_sub_ps(r79, r82); // 04dc8 fs
++	L04dcc:	r71 = v128::from32r(_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(r10, 31)))); // 04dcc gb
++	L04dd0:	r29 = vor(r29, r27); // 04dd0 or
++	L04dd4:	r34 = shlqby(r3, 0); // 04dd4 shlqbyi
++	L04dd8:	r22 = vand(r73, r74); // 04dd8 and
++	L04ddc:	r11 = shlqby(r33, 0); // 04ddc shlqbyi
++	L04de0:	r21 = vor(r77, r78); // 04de0 or
++	L04de4:	r23 = vor(r73, r74); // 04de4 or
++	L04de8:	r28 = vor(r28, r26); // 04de8 or
++	L04dec:	r25 = vor(r25, r76); // 04dec or
++	L04df0:	r7 = vor(r24, r71); // 04df0 or
++	L04df4:	r23 = vor(r23, r21); // 04df4 or
++	L04df8:	r24 = vand(r22, r21); // 04df8 and
++	L04dfc:	r22 = shlqby(r53, 0); // 04dfc shlqbyi
++	L04e00:	r42 = vxor(r42, r66); // 04e00 xor
++	L04e04:	r4 = vsub32(splat32(0), r38); // 04e04 sfi
++	L04e08:	r51 = ceq16(r29, r28); // 04e08 ceqh
++	L04e0c:	; // 04e0c lnop
++	L04e10:	r50 = ceq16(r29, r25); // 04e10 ceqh
++	L04e14:	if (w0(r3) != 0) goto L04bf0; // 04e14 brnz
++	L04e18:	{ pc = 0x04a60; goto out; } // 04e18 br
++	out:
++		g[2] = r2; g[3] = r3; g[4] = r4; g[5] = r5; g[6] = r6; g[7] = r7; g[8] = r8; g[9] = r9; g[10] = r10; g[11] = r11; g[12] = r12; g[13] = r13; g[14] = r14; g[15] = r15; g[16] = r16; g[17] = r17; g[18] = r18; g[19] = r19; g[20] = r20; g[21] = r21; g[22] = r22; g[23] = r23; g[24] = r24; g[25] = r25; g[26] = r26; g[27] = r27; g[28] = r28; g[29] = r29; g[30] = r30; g[31] = r31; g[32] = r32; g[33] = r33; g[34] = r34; g[35] = r35; g[36] = r36; g[37] = r37; g[38] = r38; g[41] = r41; g[42] = r42; g[43] = r43; g[45] = r45; g[46] = r46; g[47] = r47; g[50] = r50; g[51] = r51; g[52] = r52; g[53] = r53; g[54] = r54; g[55] = r55; g[56] = r56; g[57] = r57; g[58] = r58; g[59] = r59; g[62] = r62; g[63] = r63; g[66] = r66; g[69] = r69; g[70] = r70; g[71] = r71; g[72] = r72; g[73] = r73; g[74] = r74; g[75] = r75; g[76] = r76; g[77] = r77; g[78] = r78; g[79] = r79; g[80] = r80; g[82] = r82;
++		spu.pc = pc;
++	}
++
++	void ears_cull(spu_thread& spu, u8* ls)
++	{
++		static constexpr struct { u32 at; u8 bytes[16]; } c_data[]
++		{
++			{0x07740, {0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18}},
++			{0x07860, {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17}},
++			{0x07870, {0x04, 0x05, 0x06, 0x07, 0x00, 0x01, 0x02, 0x03, 0x14, 0x15, 0x16, 0x17, 0x10, 0x11, 0x12, 0x13}},
++			{0x07880, {0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x1a, 0x1b}},
++			{0x07a20, {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}},
++		};
++		for (const auto& c : c_data)
++		{
++			if (std::memcmp(ls + c.at, c.bytes, 16) != 0) return ears_cull_gen(spu, ls);
++		}
++		ears_cull_spec(spu, ls);
++	}
++#ifdef __clang__
++#pragma clang diagnostic pop
++#endif
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 index c444e5e98..b6267c8eb 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
