@@ -1,4 +1,4 @@
 Core:
   Max LLVM Compile Threads: 3
 Video:
-  Write Color Buffers: true
+  Shader Mode: Async Recompiler with Shader Interpreter
