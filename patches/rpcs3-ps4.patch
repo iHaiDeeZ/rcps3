@@ -1250,7 +1250,7 @@ index e694d44e7..dff47f88d 100644
  	jit_write_guard jit_guard;
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..5e2abb5cc
+index 000000000..10a532e26
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
 @@ -0,0 +1,466 @@
@@ -1573,7 +1573,7 @@ index 000000000..5e2abb5cc
 +
 +	hle_entry s_table[]
 +	{
-+		{"EA ears_job strip to list", 0x51d0, "qs0kLH8hXVQRTVh0tPNZ4CRinExG", 0x5408, ears_strip_to_list_fast, s_ears_strip_regs},
++		{"EA ears_job strip to list", 0x51d0, "qs0kLH8hXVQRTVh0tPNZ4CRinExG", 0x5408, ears_strip_to_list, s_ears_strip_regs},
 +		{"EA ears_job vertex unpack", 0x4198, "aEUX3FGew4dsM6Smj0wUE3noqPRA", 0, ears_unpack, nullptr, 0x4198 + 109 * 4},
 +		{"EA ears_job transform", 0x43a0, "PngHy6yEXfVNkwybhiVrvVfEjnt1", 0, ears_transform, nullptr, 0x43a0 + 285 * 4},
 +		{"EA ears_job triangle cull", 0x4b00, "iVq0R97tGPMhNK6XX0Acj8sicyrd", 0, ears_cull, nullptr, 0x4b00 + 199 * 4},
@@ -4111,7 +4111,7 @@ index 62d986e05..be54fda51 100644
  
  	if (!cause)
 diff --git a/rpcs3/Emu/Cell/lv2/sys_timer.cpp b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
-index e65fa1043..d880f5a2a 100644
+index e65fa1043..8d0cb1a3b 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_timer.cpp
 +++ b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
 @@ -1,4 +1,5 @@
@@ -4131,6 +4131,36 @@ index e65fa1043..d880f5a2a 100644
  	sys_timer.trace("sys_timer_usleep(sleep_time=0x%llx)", sleep_time);
  
  	if (sleep_time)
+@@ -476,7 +481,29 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
+ 	}
+ 	else
+ 	{
++#ifdef __ORBIS__
++		// PS4 (rpcs3): a thread calling usleep(0) in a loop (Dante's Inferno's "Presentation" thread,
++		// ~50% CPU in yield() system calls while the SPU threads needed the cores) sleeps 100 us once it
++		// has done so 64 times in a row with under 20 us of its own code between calls
++		thread_local u64 s_left = 0;
++		thread_local u32 s_spins = 0;
++
++		s_spins = get_system_time() - s_left < 20 ? s_spins + 1 : 0;
++
++		extern void ps4_spin_sleep(u64 us);
++		if (s_spins < 64)
++		{
++			std::this_thread::yield();
++		}
++		else
++		{
++			ps4_spin_sleep(100);
++		}
++
++		s_left = get_system_time();
++#else
+ 		std::this_thread::yield();
++#endif
+ 	}
+ 
+ 	return CELL_OK;
 diff --git a/rpcs3/Emu/Io/pad_config.cpp b/rpcs3/Emu/Io/pad_config.cpp
 index 7d042bddb..e8144550d 100644
 --- a/rpcs3/Emu/Io/pad_config.cpp
@@ -6434,10 +6464,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..3d868cc59
+index 000000000..2d901866e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1405 @@
+@@ -0,0 +1,1415 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -6664,6 +6694,16 @@ index 000000000..3d868cc59
 +{
 +	static const bool s_on = fs::is_file(ps4::c_data_root + "/rsx-idle-sleep.txt");
 +	return s_on && hr_sleep(us);
++}
++
++// A short sleep for a spinning thread (usleep(0) loops): the high-resolution timer when it was
++// measured precise, whatever the game; the kernel sleep (~1 ms) otherwise
++void ps4_spin_sleep(u64 us)
++{
++	if (!g_hr_sleep_precise.load(std::memory_order_relaxed) || !hr_sleep(us))
++	{
++		std::this_thread::sleep_for(std::chrono::microseconds(us));
++	}
 +}
 +
 +bool ps4_precise_sleep(u64 us)
