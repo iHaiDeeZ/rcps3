@@ -3921,7 +3921,7 @@ index c444e5e98..febd261fe 100644
  		addr.value = m_interp_magn ? m_ir->CreateZExt(m_interp_pc, get_type<u64>()) : get_pc_as_u64(m_pos);
  		addr = eval(((get_imm<u64>(op.i16, false) << 2) + addr) & (m_interp_magn ? 0x3fff0 : ~0xf));
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..26a8c394c 100644
+index 9c8064979..091ccccf8 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -3947,7 +3947,25 @@ index 9c8064979..26a8c394c 100644
  #ifdef __APPLE__
  	pthread_jit_write_protect_np(true);
  #endif
-@@ -4743,6 +4754,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4326,7 +4337,16 @@ bool spu_thread::process_mfc_cmd()
+ 						if ([&]() -> bool
+ 						{
+ 							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
+-							if (last_getllar_addr != addr || last_getllar_gpr1 != gpr[1]._u32[3] || perf0.get() - last_gtsc >= 5'000 || (interrupts_enabled && ch_events.load().mask))
++#ifdef __ORBIS__
++							// PS4 (rpcs3): 5,000 TSC ticks are ~3 us at 1.6 GHz - less than one pass of a polling
++							// loop that also reads the decrementer (a yield() system call): EA's Job Manager SPUs in
++							// Dante's Inferno never counted as spinning and polled their job queue at 60-98% of a
++							// core each (v02.12: 60,000 ticks, ~38 us)
++							constexpr u64 getllar_spin_window = 60'000;
++#else
++							constexpr u64 getllar_spin_window = 5'000;
++#endif
++							if (last_getllar_addr != addr || last_getllar_gpr1 != gpr[1]._u32[3] || perf0.get() - last_gtsc >= getllar_spin_window || (interrupts_enabled && ch_events.load().mask))
+ 							{
+ 								// Seemingly not
+ 								getllar_busy_waiting_switch = umax;
+@@ -4743,6 +4763,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -3960,7 +3978,7 @@ index 9c8064979..26a8c394c 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5850,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5859,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
