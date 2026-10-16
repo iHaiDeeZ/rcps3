@@ -2,7 +2,3 @@ Core:
   SPU loop detection: true
   SPU XFloat Accuracy: Relaxed
   PPU Vector NaN Handling: false
-  Accurate SPU Reservations: false
-Video:
-  Relaxed ZCULL Sync: true
-  Accurate ZCULL stats: false
