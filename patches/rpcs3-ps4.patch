@@ -294,10 +294,10 @@ index 962f347bf..8ee964fc7 100644
  #if 0
  	static const struct tmp_perf_map
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..6000d84fc 100644
+index 322333c11..2e784c659 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
-@@ -43,8 +43,20 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
+@@ -43,8 +43,22 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
  #endif
  #if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
  #include <pthread_np.h>
@@ -314,11 +314,13 @@ index 322333c11..6000d84fc 100644
 +using ps4_set_prio_fn = s32 (*)(OrbisPthread, int);
 +// PS4 (rpcs3): this thread produces sound (thread_base::set_name): never below priority 600
 +static thread_local bool ps4_tls_audio_thread = false;
++static thread_local bool ps4_tls_low_thread = false;
++bool ps4_is_low_prio_thread(const std::string& name); // ps4_main.cpp: low-prio-<title ID>.txt
 +#endif
  #include <errno.h>
  #include <signal.h>
  #ifndef __OpenBSD__
-@@ -64,7 +76,7 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
+@@ -64,7 +78,7 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
  #if defined(__APPLE__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
  # include <sys/sysctl.h>
  # include <unistd.h>
@@ -327,7 +329,7 @@ index 322333c11..6000d84fc 100644
  #  include <sys/user.h>
  # endif
  # if defined(__OpenBSD__)
-@@ -138,7 +150,9 @@ std::string dump_useful_thread_info()
+@@ -138,7 +152,9 @@ std::string dump_useful_thread_info()
  #ifndef _WIN32
  bool IsDebuggerPresent()
  {
@@ -338,7 +340,7 @@ index 322333c11..6000d84fc 100644
  	int mib[] = {
  		CTL_KERN,
  		KERN_PROC,
-@@ -2522,7 +2536,18 @@ const bool s_exception_handler_set = []() -> bool
+@@ -2522,7 +2538,18 @@ const bool s_exception_handler_set = []() -> bool
  
  #else
  
@@ -358,7 +360,7 @@ index 322333c11..6000d84fc 100644
  {
  	ucontext_t* context = static_cast<ucontext_t*>(uct);
  
-@@ -2583,11 +2608,23 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+@@ -2583,11 +2610,23 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
  	const u64 seg_off = (reinterpret_cast<u64>(info->si_addr) - reinterpret_cast<u64>(vm::g_exec_addr)) - vm::g_exec_addr_seg_offset;
  	const auto cause = is_executing ? "executing" : is_writing ? "writing" : "reading";
  
@@ -382,7 +384,7 @@ index 322333c11..6000d84fc 100644
  			return;
  		}
  	}
-@@ -2596,6 +2633,7 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+@@ -2596,6 +2635,7 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
  	{
  		if (thread_ctrl::get_current() && handle_access_violation(static_cast<u32>(exec64), is_writing, true, context))
  		{
@@ -390,7 +392,7 @@ index 322333c11..6000d84fc 100644
  			return;
  		}
  	}
-@@ -2603,6 +2641,7 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+@@ -2603,6 +2643,7 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
  	{
  		if (thread_ctrl::get_current() && handle_access_violation(static_cast<u32>(seg_off * 2), is_writing, true, context))
  		{
@@ -398,7 +400,7 @@ index 322333c11..6000d84fc 100644
  			return;
  		}
  	}
-@@ -2651,6 +2690,13 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
+@@ -2651,6 +2692,13 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
  	sys_log.notice("\n%s", dump_useful_thread_info());
  	logs::listener::sync_all();
  
@@ -412,7 +414,7 @@ index 322333c11..6000d84fc 100644
  	if (IsDebuggerPresent())
  	{
  		// Convert to SIGTRAP
-@@ -2692,13 +2738,21 @@ const bool s_exception_handler_set = []() -> bool
+@@ -2692,13 +2740,21 @@ const bool s_exception_handler_set = []() -> bool
  	sigemptyset(&sa.sa_mask);
  	sa.sa_sigaction = signal_handler;
  
@@ -435,7 +437,7 @@ index 322333c11..6000d84fc 100644
  	if (::sigaction(SIGBUS, &sa, NULL) == -1)
  	{
  		std::fprintf(stderr, "sigaction(SIGBUS) failed (%d).\n", errno);
-@@ -2726,6 +2780,13 @@ const bool s_exception_handler_set = []() -> bool
+@@ -2726,6 +2782,13 @@ const bool s_exception_handler_set = []() -> bool
  
  #endif
  
@@ -449,7 +451,7 @@ index 322333c11..6000d84fc 100644
  const bool s_terminate_handler_set = []() -> bool
  {
  	std::set_terminate([]()
-@@ -2736,6 +2797,24 @@ const bool s_terminate_handler_set = []() -> bool
+@@ -2736,6 +2799,24 @@ const bool s_terminate_handler_set = []() -> bool
  			utils::trap();
  		}
  
@@ -474,7 +476,7 @@ index 322333c11..6000d84fc 100644
  		report_fatal_error("RPCS3 has abnormally terminated.");
  	});
  
-@@ -2773,6 +2852,20 @@ void thread_base::start()
+@@ -2773,6 +2854,20 @@ void thread_base::start()
  	pthread_attr_setschedpolicy(&attrs, SCHED_RR);
  	pthread_attr_setschedparam(&attrs, &sp);
  	ensure(pthread_create(&thread_id, &attrs, entry_point, this) == 0);
@@ -495,7 +497,7 @@ index 322333c11..6000d84fc 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -2846,8 +2939,63 @@ void thread_base::initialize(void (*error_cb)())
+@@ -2846,8 +2941,73 @@ void thread_base::initialize(void (*error_cb)())
  	set_name(thread_ctrl::get_name_cached());
  }
  
@@ -541,12 +543,22 @@ index 322333c11..6000d84fc 100644
 +		}
 +	}
 +
++	// Per game, threads that mostly poll (/data/rpcs3/low-prio-<title ID>.txt, one name part per
++	// line) run at 740, below the emulation: they get a core only when the busy threads leave one.
++	// Dante's Inferno: EA's Job Manager SPUs and the Presentation thread used ~1.5 cores waiting
++	// while its geometry SPUs, the game's critical path, shared the rest (v02.07).
++	if (!ps4_tls_audio_thread && !ps4_tls_low_thread && ps4_is_low_prio_thread(name))
++	{
++		ps4_tls_low_thread = true;
++		reinterpret_cast<ps4_set_prio_fn>(&scePthreadSetprio)(scePthreadSelf(), 740);
++	}
++
 +	// The sampling profiler (port/ps4_sampler.cpp, on with /data/rpcs3/profile.txt): the graphics
 +	// thread and the game's main PPU thread, the two that set the frame rate (God of War: 75-85%
 +	// and 50-95%). Its thread table keeps the name pointer: a copy that lives on.
 +	// The emulated SPUs too (the first ones to start; the profiler keeps 12 threads): God of War's
 +	// main thread mostly sleeps polling - for SPU jobs? (v01.38)
-+	if (name == "rsx::thread" || name.starts_with("PPU[0x1000000]") || name.starts_with("SPU["))
++	if (name == "rsx::thread" || name.starts_with("PPU[0x1000000]") || name.starts_with("SPU[") || name.find("Presentation") != umax)
 +	{
 +		static thread_local bool s_registered = false;
 +		if (!s_registered)
@@ -559,7 +571,7 @@ index 322333c11..6000d84fc 100644
  #ifdef _WIN32
  	if (SetThreadDescriptionImport)
  	{
-@@ -3267,6 +3415,14 @@ thread_base::~thread_base() noexcept
+@@ -3267,6 +3427,14 @@ thread_base::~thread_base() noexcept
  		pthread_join(reinterpret_cast<pthread_t>(m_thread.load()), nullptr);
  #endif
  	}
@@ -574,7 +586,7 @@ index 322333c11..6000d84fc 100644
  }
  
  bool thread_base::join(bool dtor) const
-@@ -3429,6 +3585,14 @@ void thread_base::exec()
+@@ -3429,6 +3597,14 @@ void thread_base::exec()
  
  void thread_ctrl::set_name(std::string name)
  {
@@ -589,7 +601,7 @@ index 322333c11..6000d84fc 100644
  	ensure(g_tls_this_thread);
  	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
  	g_tls_this_thread->set_name(std::move(name));
-@@ -3843,6 +4007,15 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3843,6 +4019,19 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -601,11 +613,15 @@ index 322333c11..6000d84fc 100644
 +	{
 +		native_priority = std::min(native_priority, 600);
 +	}
++	else if (ps4_tls_low_thread)
++	{
++		native_priority = std::max(native_priority, 740);
++	}
 +	reinterpret_cast<ps4_set_prio_fn>(&scePthreadSetprio)(scePthreadSelf(), native_priority);
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +4047,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +4063,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -615,7 +631,7 @@ index 322333c11..6000d84fc 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +4076,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +4092,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -633,7 +649,7 @@ index 322333c11..6000d84fc 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4139,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4155,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -649,7 +665,7 @@ index 322333c11..6000d84fc 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4201,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4217,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
@@ -6464,10 +6480,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..2d901866e
+index 000000000..46a2c51d0
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1415 @@
+@@ -0,0 +1,1458 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -6694,6 +6710,49 @@ index 000000000..2d901866e
 +{
 +	static const bool s_on = fs::is_file(ps4::c_data_root + "/rsx-idle-sleep.txt");
 +	return s_on && hr_sleep(us);
++}
++
++// /data/rpcs3/low-prio-<title ID>.txt: parts of thread names that run below the emulation (Thread.cpp)
++bool ps4_is_low_prio_thread(const std::string& name)
++{
++	static std::mutex s_mutex;
++	static std::string s_title;
++	static std::vector<std::string> s_words;
++
++	const std::string title = Emu.GetTitleID();
++	if (title.empty())
++	{
++		return false;
++	}
++
++	std::lock_guard lock(s_mutex);
++
++	if (title != s_title)
++	{
++		s_title = title;
++		s_words.clear();
++
++		if (fs::file f{ps4::c_data_root + "/low-prio-" + title + ".txt"})
++		{
++			for (std::string line : fmt::split(f.to_string(), {"\n", "\r"}))
++			{
++				if (!line.empty()) s_words.push_back(std::move(line));
++			}
++
++			ps4_trace("low priority threads for %s: %zu name parts", title.c_str(), s_words.size());
++		}
++	}
++
++	for (const auto& w : s_words)
++	{
++		if (name.find(w) != umax)
++		{
++			ps4_trace("low priority: %s", name.c_str());
++			return true;
++		}
++	}
++
++	return false;
 +}
 +
 +// A short sleep for a spinning thread (usleep(0) loops): the high-resolution timer when it was
