@@ -1056,20 +1056,34 @@ index 0c023471e..e653e05d3 100644
  	}
  
 diff --git a/rpcs3/Emu/Cell/Modules/cellVdec.cpp b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
-index d6471ab00..d185d0b7d 100644
+index d6471ab00..e46564264 100644
 --- a/rpcs3/Emu/Cell/Modules/cellVdec.cpp
 +++ b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
-@@ -313,6 +313,15 @@ struct vdec_context final
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include "Emu/System.h"
+ #include "Emu/IdManager.h"
+ #include "Emu/perf_meter.hpp"
+ #include "Emu/Cell/PPUModule.h"
+@@ -313,6 +314,23 @@ struct vdec_context final
  		// Carry the AU userdata from each packet to the picture decoded from it, across the frame reordering
  		ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
  
 +#ifdef __ORBIS__
 +		// PS4 (rpcs3): FFmpeg's default is one decoding thread - enough on a desktop core, not on a 1.6 GHz
-+		// Jaguar: God of War's cutscenes fell to 40 fps and their sound stuttered (v01.20). Frame threads
-+		// (a little more latency, which the picture queue absorbs) and the speed-over-spec shortcuts
++		// Jaguar: God of War's cutscenes fell to 40 fps and their sound stuttered (v01.20). Slice threads
++		// and the speed-over-spec shortcuts for all games; frame threads only per game
++		// (/data/rpcs3/vdec-frame-threads-<title ID>.txt): they hold the first pictures back until a few
++		// more AUs come in, and a game that waits for each picture before it sends the next AU never
++		// gets one (Sonic's Ultimate Genesis Collection: the SEGA logo froze, v02.13)
 +		ctx->thread_count = 3;
-+		ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
++		ctx->thread_type = FF_THREAD_SLICE;
 +		ctx->flags2 |= AV_CODEC_FLAG2_FAST;
++
++		if (fs::is_file(fs::get_config_dir() + "vdec-frame-threads-" + Emu.GetTitleID() + ".txt"))
++		{
++			ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
++		}
 +#endif
 +
  		AVDictionary* opts = nullptr;
