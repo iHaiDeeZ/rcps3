@@ -5276,7 +5276,7 @@ index bc04cb611..ccbf1e834 100644
  				}
  
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..700c9ce1f 100644
+index cae668571..755169530 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
 @@ -1254,7 +1254,14 @@ namespace rsx
@@ -5293,6 +5293,27 @@ index cae668571..700c9ce1f 100644
 +#endif
  
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
+ 		{
+@@ -3395,6 +3402,20 @@ namespace rsx
+ 		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
+ 		rsx::mm_flush_lazy();
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): no hotkey - /data/rpcs3/capture-frame.txt (checked every 60 frames) records the next
++		// frame's RSX commands to captures/<title>_<time>_capture.rrc.gz, to replay in RPCS3 on a PC
++		if (static u32 s_capture_poll = 0; ++s_capture_poll % 60 == 0 && !capture_current_frame)
++		{
++			const std::string request = fs::get_config_dir() + "capture-frame.txt";
++			if (fs::is_file(request) && fs::remove_file(request))
++			{
++				rsx_log.success("Frame capture requested (capture-frame.txt)");
++				g_user_asked_for_frame_capture = true;
++			}
++		}
++#endif
++
+ 		// Marks the end of a frame scope GPU-side
+ 		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 index 5621c6519..b1673bb9e 100644

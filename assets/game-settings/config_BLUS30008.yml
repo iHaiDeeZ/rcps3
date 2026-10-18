@@ -1,4 +1,2 @@
 Core:
   Max LLVM Compile Threads: 3
-Video:
-  Disable ZCull Occlusion Queries: true
