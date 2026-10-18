@@ -1,4 +1,4 @@
 Core:
   Max LLVM Compile Threads: 3
 Video:
-  Shader Mode: Async Recompiler with Shader Interpreter
+  Strict Rendering Mode: true
