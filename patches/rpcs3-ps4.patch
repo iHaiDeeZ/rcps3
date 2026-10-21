@@ -6907,10 +6907,10 @@ index 000000000..ea43f8f98
 +}
 diff --git a/rpcs3/ps4/ps4_gs_frame.cpp b/rpcs3/ps4/ps4_gs_frame.cpp
 new file mode 100644
-index 000000000..45b1f8a0a
+index 000000000..a47cb053e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_gs_frame.cpp
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,96 @@
 +#include "stdafx.h"
 +#include "ps4_gs_frame.h"
 +#include "ps4_platform.h"
@@ -6963,10 +6963,13 @@ index 000000000..45b1f8a0a
 +	// RGBA rows as a PNG in /data/rpcs3/screenshots
 +	const std::string dir = rpcs3::utils::get_screenshots_dir();
 +	fs::create_path(dir);
-+	const std::time_t now = std::time(nullptr);
++	// milliseconds in the name: a burst of screenshots (remote.txt "screenshot 8 50") in one second
++	const auto now_tp = std::chrono::system_clock::now();
++	const std::time_t now = std::chrono::system_clock::to_time_t(now_tp);
++	const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now_tp.time_since_epoch()).count() % 1000);
 +	char name[64];
-+	std::strftime(name, sizeof(name), "screenshot-%Y%m%d-%H%M%S.png", std::localtime(&now));
-+	const std::string path = dir + name;
++	std::strftime(name, sizeof(name), "screenshot-%Y%m%d-%H%M%S", std::localtime(&now));
++	const std::string path = dir + name + fmt::format("-%03d.png", ms);
 +
 +	if (is_bgra)
 +	{
@@ -7050,10 +7053,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..447dea0c4
+index 000000000..aec914a39
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1482 @@
+@@ -0,0 +1,1681 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -7204,6 +7207,14 @@ index 000000000..447dea0c4
 +// killed by the system (v01.58, v01.63). So every game after the first gets a fresh process: the
 +// game goes into launch.txt and the app restarts into it (Big Picture comes back when it ends).
 +std::atomic<bool> g_ps4_game_ran{false};
++
++// remote control (remote.txt): ps4_pad_handler.cpp, Emu/RSX/RSXThread.cpp
++extern std::atomic<bool> g_ps4_remote_pad;
++extern std::atomic<u32> g_ps4_remote_buttons;
++extern std::atomic<u32> g_ps4_remote_sticks;
++u32 ps4_remote_button_mask(std::string_view name);
++extern atomic_t<bool> g_user_asked_for_screenshot;
++extern atomic_t<bool> g_user_asked_for_frame_capture;
 +atomic_t<bool> g_ps4_spurs_upstream{false}; // Emu/Cell/SPUThread.cpp
 +
 +// exitspawn of a disc game in a fresh process: launch.txt holds the disc, "spawn", then the
@@ -7602,7 +7613,17 @@ index 000000000..447dea0c4
 +		{
 +			Emu.BlockingCallFromMainThread([]()
 +			{
++				// Big Picture mode turns the on-disk shader cache off in memory while no game runs:
++				// saved from its menus, that went into config.yml and every game recompiled all its
++				// shaders at every start (v02.15). Saved as off only if a game itself has it off.
++				const bool no_cache = g_cfg.video.disable_on_disk_shader_cache.get();
++				if (Emu.GetTitleID().empty())
++				{
++					g_cfg.video.disable_on_disk_shader_cache.set(false);
++				}
++
 +				Emulator::SaveSettings(g_cfg.to_string(), Emu.GetTitleID());
++				g_cfg.video.disable_on_disk_shader_cache.set(no_cache);
 +			});
 +		};
 +
@@ -7910,6 +7931,23 @@ index 000000000..447dea0c4
 +	// - Multithreaded RSX: part of the graphics thread's work (70-85% busy) on the idle cores
 +	// - Relaxed ZCULL sync: fewer stalls waiting on GPU occlusion queries
 +	// Changing DFMA changes the compiled PPU code: every game (and the firmware) compiles once again.
++	// PS4 defaults v11: RPCS3's on-disk shader cache back on (see save_emu_settings: Big Picture's
++	// temporary "off" had been saved into config.yml). With it, a game's shaders seen before are built
++	// while it loads instead of while it plays (pop-in, missing objects, hitches on every run).
++	void apply_defaults_v11()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v11";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.video.disable_on_disk_shader_cache.set(false);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v11 written\n"));
++		ps4_trace("defaults v11: on-disk shader cache on");
++	}
++
 +	void apply_defaults_v4()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v4";
@@ -8156,6 +8194,168 @@ index 000000000..447dea0c4
 +		}
 +
 +		return target;
++	}
++
++	// Remote control for testing, over FTP: /data/rpcs3/remote.txt is read (and deleted) once a second
++	// and its lines run in order (v02.15):
++	//   boot <path>        restart the app into a game, disc folder or .SAVESTAT.zst (Big Picture first)
++	//   boot-direct <path> the same, booted as the first thing in the new process
++	//   quit               end the game (back to Big Picture)
++	//   savestate          save the game's state and end it (savestates/<title>/...SAVESTAT.zst)
++	//   pad on|off         player 1 may be driven without a controller connected
++	//   press <b>[+<b>] [ms]  press buttons (cross circle square triangle up down left right l1..r3
++	//                      start select), 150 ms by default; hold <b>[+<b>] / release
++	//   stick <lx> <ly> [<rx> <ry>]  stick positions 0..255 (128 centre); "stick off"
++	//   screenshot [n] [ms]  n screenshots (default 1), ms apart, of the frames shown (screenshots/)
++	//   capture            record the next frame's RSX commands (captures/, replays in RPCS3 on a PC)
++	//   wait <ms>          wait
++	//   log <text>         a line in boot-trace.log
++	void run_remote_line(const std::string& line)
++	{
++		const std::vector<std::string> t = fmt::split(line, {" ", "\t"});
++		if (t.empty())
++		{
++			return;
++		}
++
++		const std::string& cmd = t[0];
++		ps4_trace("remote: %s", line.c_str());
++
++		auto buttons = [&](usz i) -> u32
++		{
++			u32 mask = 0;
++			if (i < t.size())
++			{
++				for (const auto& b : fmt::split(t[i], {"+"}))
++				{
++					const u32 m = ps4_remote_button_mask(fmt::to_lower(b));
++					if (!m) ps4_trace("remote: unknown button '%s'", b.c_str());
++					mask |= m;
++				}
++			}
++			return mask;
++		};
++
++		auto number = [&](usz i, u64 def) -> u64
++		{
++			if (i >= t.size() || t[i].empty() || t[i].find_first_not_of("0123456789") != umax) return def;
++			return std::strtoull(t[i].c_str(), nullptr, 10);
++		};
++
++		if ((cmd == "boot" || cmd == "boot-direct") && t.size() >= 2)
++		{
++			const std::string path = line.substr(line.find(' ') + 1);
++			if (fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + (cmd == "boot-direct" ? "\ndirect\n" : "\n")))
++			{
++				logs::listener::sync_all();
++				const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
++				ps4_trace("remote: sceSystemServiceLoadExec failed: 0x%x", r);
++				fs::remove_file(ps4::c_data_root + "/launch.txt");
++			}
++		}
++		else if (cmd == "quit")
++		{
++			Emu.CallFromMainThread([]() { Emu.GracefulShutdown(false); });
++		}
++		else if (cmd == "savestate")
++		{
++			Emu.CallFromMainThread([]() { Emu.Kill(false, true); });
++		}
++		else if (cmd == "pad")
++		{
++			g_ps4_remote_pad = t.size() < 2 || t[1] != "off";
++			if (!g_ps4_remote_pad) { g_ps4_remote_buttons = 0; g_ps4_remote_sticks = 0x80808080; }
++		}
++		else if (cmd == "press")
++		{
++			g_ps4_remote_buttons |= buttons(1);
++			std::this_thread::sleep_for(std::chrono::milliseconds(number(2, 150)));
++			g_ps4_remote_buttons &= ~buttons(1);
++		}
++		else if (cmd == "hold")
++		{
++			g_ps4_remote_buttons |= buttons(1);
++		}
++		else if (cmd == "release")
++		{
++			g_ps4_remote_buttons = t.size() >= 2 ? (g_ps4_remote_buttons & ~buttons(1)) : 0u;
++		}
++		else if (cmd == "stick")
++		{
++			if (t.size() >= 2 && t[1] == "off")
++			{
++				g_ps4_remote_sticks = 0x80808080;
++			}
++			else
++			{
++				const u32 lx = static_cast<u32>(number(1, 128)) & 0xff, ly = static_cast<u32>(number(2, 128)) & 0xff;
++				const u32 rx = static_cast<u32>(number(3, 128)) & 0xff, ry = static_cast<u32>(number(4, 128)) & 0xff;
++				g_ps4_remote_sticks = lx << 24 | ly << 16 | rx << 8 | ry;
++			}
++		}
++		else if (cmd == "screenshot")
++		{
++			const u64 n = number(1, 1), interval = number(2, 0);
++			for (u64 i = 0; i < n; i++)
++			{
++				g_user_asked_for_screenshot = true;
++				for (int w = 0; w < 200 && g_user_asked_for_screenshot; w++)
++				{
++					std::this_thread::sleep_for(std::chrono::milliseconds(5));
++				}
++				if (interval) std::this_thread::sleep_for(std::chrono::milliseconds(interval));
++			}
++		}
++		else if (cmd == "capture")
++		{
++			g_user_asked_for_frame_capture = true;
++		}
++		else if (cmd == "wait")
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(number(1, 1000)));
++		}
++		else if (cmd == "log")
++		{
++			// already in the trace line above
++		}
++		else
++		{
++			ps4_trace("remote: unknown command '%s'", cmd.c_str());
++		}
++	}
++
++	void start_remote_control()
++	{
++		std::thread([]()
++		{
++			const std::string path = ps4::c_data_root + "/remote.txt";
++
++			while (true)
++			{
++				std::this_thread::sleep_for(std::chrono::seconds(1));
++
++				std::string text;
++				{
++					fs::file f(path);
++					if (!f)
++					{
++						continue;
++					}
++
++					text = f.to_string();
++				}
++
++				fs::remove_file(path);
++
++				for (const std::string& line : fmt::split(text, {"\r\n", "\n"}))
++				{
++					if (!line.empty() && line[0] != '#')
++					{
++						run_remote_line(line);
++					}
++				}
++			}
++		}).detach();
 +	}
 +
 +	// Every 5 s a line in boot-trace.log: frames presented, free memory, and each named thread at
@@ -8438,6 +8638,7 @@ index 000000000..447dea0c4
 +	apply_defaults_v8();
 +	apply_defaults_v9();
 +	apply_defaults_v10();
++	apply_defaults_v11();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
@@ -8447,6 +8648,7 @@ index 000000000..447dea0c4
 +
 +	start_perf_monitor();
 +	measure_sleep_accuracy();
++	start_remote_control();
 +
 +	// What to run: a game from launch.txt, else Big Picture mode (the game list).
 +	// A game from launch.txt starts from Big Picture too: Big Picture runs until it has drawn some
@@ -8538,10 +8740,10 @@ index 000000000..447dea0c4
 +}
 diff --git a/rpcs3/ps4/ps4_pad_handler.cpp b/rpcs3/ps4/ps4_pad_handler.cpp
 new file mode 100644
-index 000000000..5bcf15196
+index 000000000..5835b1804
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_pad_handler.cpp
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,497 @@
 +#include "stdafx.h"
 +#include "ps4_pad_handler.h"
 +#include "ps4_platform.h"
@@ -8551,6 +8753,36 @@ index 000000000..5bcf15196
 +#include <orbis/UserService.h>
 +
 +LOG_CHANNEL(ps4_pad_log, "PS4Pad");
++
++// Remote input for player 1 (ps4_main.cpp, /data/rpcs3/remote.txt): buttons pressed on top of the
++// real pad, and a stand-in pad while none is connected, so tests can run without anyone holding one
++std::atomic<bool> g_ps4_remote_pad{false};
++std::atomic<u32> g_ps4_remote_buttons{0};
++std::atomic<u32> g_ps4_remote_sticks{0x80808080}; // left x, left y, right x, right y (0x80 = centre)
++
++u32 ps4_remote_button_mask(std::string_view name)
++{
++	static constexpr std::pair<std::string_view, u32> s_names[]
++	{
++		{"cross", ORBIS_PAD_BUTTON_CROSS}, {"x", ORBIS_PAD_BUTTON_CROSS},
++		{"circle", ORBIS_PAD_BUTTON_CIRCLE}, {"o", ORBIS_PAD_BUTTON_CIRCLE},
++		{"square", ORBIS_PAD_BUTTON_SQUARE}, {"triangle", ORBIS_PAD_BUTTON_TRIANGLE},
++		{"up", ORBIS_PAD_BUTTON_UP}, {"down", ORBIS_PAD_BUTTON_DOWN},
++		{"left", ORBIS_PAD_BUTTON_LEFT}, {"right", ORBIS_PAD_BUTTON_RIGHT},
++		{"l1", ORBIS_PAD_BUTTON_L1}, {"r1", ORBIS_PAD_BUTTON_R1},
++		{"l2", ORBIS_PAD_BUTTON_L2}, {"r2", ORBIS_PAD_BUTTON_R2},
++		{"l3", ORBIS_PAD_BUTTON_L3}, {"r3", ORBIS_PAD_BUTTON_R3},
++		{"start", ORBIS_PAD_BUTTON_OPTIONS}, {"options", ORBIS_PAD_BUTTON_OPTIONS},
++		{"select", ORBIS_PAD_BUTTON_TOUCH_PAD}, {"touchpad", ORBIS_PAD_BUTTON_TOUCH_PAD},
++	};
++
++	for (const auto& [n, mask] : s_names)
++	{
++		if (n == name) return mask;
++	}
++
++	return 0;
++}
 +
 +namespace
 +{
@@ -8799,6 +9031,22 @@ index 000000000..5bcf15196
 +		return connection::disconnected;
 +	}
 +
++	if (dev->slot == 0 && g_ps4_remote_pad.load())
++	{
++		// remote input: the real pad's state if there is one, else a centred pad with nothing pressed
++		OrbisPadData data{};
++		if (dev->handle < 0 || scePadReadState(dev->handle, &data) != 0 || !data.connected)
++		{
++			data = {};
++			data.leftStick.x = data.leftStick.y = data.rightStick.x = data.rightStick.y = 0x80;
++			data.connected = 1;
++		}
++
++		dev->data = data;
++		dev->has_data = true;
++		return connection::connected;
++	}
++
 +	if (dev->handle < 0)
 +	{
 +		// a user may sign in later: look again every 2 s
@@ -8841,8 +9089,16 @@ index 000000000..5bcf15196
 +		return keys;
 +	}
 +
-+	const OrbisPadData& d = dev->data;
-+	const u32 b = d.buttons;
++	OrbisPadData d = dev->data;
++	const u32 b = d.buttons | (dev->slot == 0 ? g_ps4_remote_buttons.load() : 0u);
++
++	if (const u32 s = g_ps4_remote_sticks.load(); dev->slot == 0 && s != 0x80808080)
++	{
++		d.leftStick.x = static_cast<u8>(s >> 24);
++		d.leftStick.y = static_cast<u8>(s >> 16);
++		d.rightStick.x = static_cast<u8>(s >> 8);
++		d.rightStick.y = static_cast<u8>(s);
++	}
 +	const auto pressed = [&](u32 mask) -> u16 { return (b & mask) ? 255 : 0; };
 +
 +	keys[ls_x_neg] = stick_value(d.leftStick.x, false);
