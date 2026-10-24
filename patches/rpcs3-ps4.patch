@@ -3680,7 +3680,7 @@ index 000000000..8f90d6634
 +#pragma clang diagnostic pop
 +#endif
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..febd261fe 100644
+index c444e5e98..8cff1fbed 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 @@ -54,12 +54,22 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
@@ -3865,6 +3865,15 @@ index c444e5e98..febd261fe 100644
  			static_cast<void>(_spu->test_stopped());
  		}
  
+@@ -7542,7 +7675,7 @@ public:
+ 					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
+ 					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
+ 					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
+-					{ 0x1011121303151617, 0x0001020304050607, &cpu_translator::get_type<u64[2]>, 1, 0 },
++					{ 0x1011121314151617, 0x0001020304050607, &cpu_translator::get_type<u64[2]>, 1, 0 },
+ 				};
+ 
+ 				// Check important constants from CWD-like constant generation instructions
 @@ -8573,7 +8706,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
@@ -3935,7 +3944,7 @@ index c444e5e98..febd261fe 100644
  		addr.value = m_interp_magn ? m_ir->CreateZExt(m_interp_pc, get_type<u64>()) : get_pc_as_u64(m_pos);
  		addr = eval(((get_imm<u64>(op.i16, false) << 2) + addr) & (m_interp_magn ? 0x3fff0 : ~0xf));
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..091ccccf8 100644
+index 9c8064979..86930b118 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -3961,7 +3970,40 @@ index 9c8064979..091ccccf8 100644
  #ifdef __APPLE__
  	pthread_jit_write_protect_np(true);
  #endif
-@@ -4326,7 +4337,16 @@ bool spu_thread::process_mfc_cmd()
+@@ -2015,11 +2026,21 @@ void spu_thread::push_snr(u32 number, u32 value)
+ 	});
+ 
+ 	// Check corresponding SNR register settings
++	const u32 old_spu_pc = this->pc; 
+ 	auto push_state = channel->push(value, bitor_bit);
+ 
+ 	if (push_state.old_count < push_state.count)
+ 	{
+ 		set_events(event_bit);
++
++		// Wait until the thread wakes up (SPU wakes up immediately on realhW)
++		if (push_state.notify)
++		{
++			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < 500; current = get_system_time())
++			{
++				std::this_thread::yield();
++			}
++		}
+ 	}
+ 	else if (!push_state.op_done)
+ 	{
+@@ -2035,6 +2056,10 @@ void spu_thread::push_snr(u32 number, u32 value)
+ 	{
+ 		ev.locks--;
+ 	});
++
++	// Configueable SPU head start (compnesation)
++	// SPU wakes up immediately on realhW and is faster than PPU
++	thread_ctrl::wait_for_accurate(g_cfg.core.spu_mmio_delay_eanbled ? +g_cfg.core.spu_mmio_delay : 3);
+ }
+ 
+ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
+@@ -4326,7 +4351,16 @@ bool spu_thread::process_mfc_cmd()
  						if ([&]() -> bool
  						{
  							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
@@ -3979,7 +4021,7 @@ index 9c8064979..091ccccf8 100644
  							{
  								// Seemingly not
  								getllar_busy_waiting_switch = umax;
-@@ -4743,6 +4763,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +4777,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -3992,7 +4034,7 @@ index 9c8064979..091ccccf8 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5859,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5873,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -4011,6 +4053,19 @@ index 9c8064979..091ccccf8 100644
  
  						if (work_count > true_free)
  						{
+diff --git a/rpcs3/Emu/Cell/SPUThread.h b/rpcs3/Emu/Cell/SPUThread.h
+index b1f701743..62e2931f5 100644
+--- a/rpcs3/Emu/Cell/SPUThread.h
++++ b/rpcs3/Emu/Cell/SPUThread.h
+@@ -275,7 +275,7 @@ public:
+ 			}
+ 
+ 			// Return true if count has changed from 0 to 1, this condition is considered satisfied even if we pushed a value directly to the special storage for waiting SPUs
+-			return { (old & bit_count) == 0, 1, (old & bit_wait) != 0, true };
++			return { (old & bit_count) != 0, 1, (old & bit_wait) != 0, true };
+ 		}
+ 	}
+ 
 diff --git a/rpcs3/Emu/Cell/lv2/lv2.cpp b/rpcs3/Emu/Cell/lv2/lv2.cpp
 index 0308fb5d1..05b1369e6 100644
 --- a/rpcs3/Emu/Cell/lv2/lv2.cpp
@@ -4633,16 +4688,20 @@ index 58015352f..034271f3a 100644
  #error "Implement"
  #endif
 diff --git a/rpcs3/Emu/Cell/lv2/sys_spu.cpp b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
-index 62d986e05..be54fda51 100644
+index 62d986e05..51e17f69c 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_spu.cpp
 +++ b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
-@@ -1,4 +1,5 @@
+@@ -1,7 +1,9 @@
  #include "stdafx.h"
 +#include "ps4_wait_trace.h"
  #include "sys_spu.h"
  
  #include "Emu/System.h"
-@@ -1242,6 +1243,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
++#include "Emu/system_config.h"
+ #include "Emu/IdManager.h"
+ #include "Crypto/unself.h"
+ #include "Crypto/unedat.h"
+@@ -1242,6 +1244,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
  	group->running = max_threads;
  	group->set_terminate = false;
  
@@ -4653,7 +4712,7 @@ index 62d986e05..be54fda51 100644
  	for (auto& thread : group->threads)
  	{
  		if (thread)
-@@ -1261,6 +1266,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
+@@ -1261,6 +1267,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
  		}
  	}
  
@@ -4664,7 +4723,7 @@ index 62d986e05..be54fda51 100644
  	// Because SPU_THREAD_GROUP_STATUS_READY is not possible, run event is delivered immediately
  	// TODO: check data2 and data3
  	group->send_run_event(id, 0, 0);
-@@ -1702,6 +1711,10 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
+@@ -1702,6 +1712,10 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
  	}
  	while (false);
  
@@ -4675,6 +4734,35 @@ index 62d986e05..be54fda51 100644
  	ppu.check_state();
  
  	if (!cause)
+@@ -1950,8 +1964,10 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
+ 	}
+ 
+ 	spu_channel_op_state state{};
++	u32 old_spu_pc = umax; 
+ 	{
+ 		std::lock_guard lock(group->mutex);
++		old_spu_pc = thread->pc;
+ 
+ 		state = thread->ch_in_mbox.push(value, true);
+ 	}
+@@ -1965,8 +1981,17 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
+ 	if (state.notify)
+ 	{
+ 		thread->ch_in_mbox.notify();
++
++		for (u64 time = get_system_time(), current = time; thread->state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(thread->pc) && current - time < 500; current = get_system_time())
++		{
++			std::this_thread::yield();
++		}
+ 	}
+ 
++	// Configuable SPU head start (compensation)
++	// SPU wakes up immediately on realhW and is faster than PPU
++	thread_ctrl::wait_for_accurate(g_cfg.core.spu_mmio_delay_eanbled ? +g_cfg.core.spu_mmio_delay : 3);
++
+ 	return CELL_OK;
+ }
+ 
 diff --git a/rpcs3/Emu/Cell/lv2/sys_timer.cpp b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
 index e65fa1043..8d0cb1a3b 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_timer.cpp
@@ -5774,6 +5862,19 @@ index d01fc97f0..c8cd5770d 100644
  void perf_stat_base::report() noexcept
  {
  	std::lock_guard lock(s_perf_mutex);
+diff --git a/rpcs3/Emu/system_config.h b/rpcs3/Emu/system_config.h
+index 2d53c68ed..d1bab5101 100644
+--- a/rpcs3/Emu/system_config.h
++++ b/rpcs3/Emu/system_config.h
+@@ -38,6 +38,8 @@ struct cfg_root : cfg::node
+ 		cfg::_enum<spu_block_size_type> spu_block_size{ this, "SPU Block Size", spu_block_size_type::safe };
+ 		cfg::_bool spu_accurate_dma{ this, "Accurate SPU DMA", false };
+ 		cfg::_bool spu_accurate_reservations{ this, "Accurate SPU Reservations", true };
++		cfg::_bool spu_mmio_delay_eanbled{ this, "SPU MMIO Delay Enabled", false, true};
++		cfg::uint<3, 1000> spu_mmio_delay{ this, "SPU MMIO Delay", 100, true };
+ 		cfg::_bool accurate_cache_line_stores{ this, "Accurate Cache Line Stores", false };
+ 		cfg::_bool rsx_accurate_res_access{this, "Accurate RSX reservation access", false, true};
+ 		cfg::_bool ppu_reservation_priority_over_spu{this, "PPU Reservation Priority Over SPUs", false, true};
 diff --git a/rpcs3/Emu/title.cpp b/rpcs3/Emu/title.cpp
 index 62306f072..916939f3a 100644
 --- a/rpcs3/Emu/title.cpp
