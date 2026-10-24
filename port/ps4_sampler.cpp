@@ -583,10 +583,6 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
     snprintf(line, sizeof(line), "==== %s (eboot addresses relative to .text, symbolize with "
                                  "llvm-symbolizer --obj=<oelf>)\n", reason);
     writeLine(fd, line);
-    if (ps4_recompiler_status)
-        ps4_recompiler_status(fd);
-    if (ps4_hang_guest_threads)
-        ps4_hang_guest_threads(fd);
     const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
     const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
     for (int i = 0; i < count; i++) {
@@ -636,6 +632,12 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
         }
         writeLine(fd, "\n");
     }
+    // The emulator's view last: it takes locks and allocates, and in a freeze (the freeze watch) may
+    // never return - the host stacks above are already written by then.
+    if (ps4_recompiler_status)
+        ps4_recompiler_status(fd);
+    if (ps4_hang_guest_threads)
+        ps4_hang_guest_threads(fd);
     close(fd);
 }
 

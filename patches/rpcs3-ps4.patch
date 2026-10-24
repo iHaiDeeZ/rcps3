@@ -3944,7 +3944,7 @@ index c444e5e98..8cff1fbed 100644
  		addr.value = m_interp_magn ? m_ir->CreateZExt(m_interp_pc, get_type<u64>()) : get_pc_as_u64(m_pos);
  		addr = eval(((get_imm<u64>(op.i16, false) << 2) + addr) & (m_interp_magn ? 0x3fff0 : ~0xf));
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..86930b118 100644
+index 9c8064979..90560f85e 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -3970,7 +3970,19 @@ index 9c8064979..86930b118 100644
  #ifdef __APPLE__
  	pthread_jit_write_protect_np(true);
  #endif
-@@ -2015,11 +2026,21 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -1999,6 +2010,11 @@ void spu_thread::save(utils::serial& ar)
+ 	ar(!!(state & cpu_flag::stop));
+ }
+ 
++#ifdef __ORBIS__
++extern atomic_t<u64> g_ps4_snr_stats[10]; // lv2/sys_spu.cpp
++extern atomic_t<u32> g_ps4_snr_wake_us;
++#endif
++
+ void spu_thread::push_snr(u32 number, u32 value)
+ {
+ 	// Get channel
+@@ -2015,11 +2031,37 @@ void spu_thread::push_snr(u32 number, u32 value)
  	});
  
  	// Check corresponding SNR register settings
@@ -3984,15 +3996,31 @@ index 9c8064979..86930b118 100644
 +		// Wait until the thread wakes up (SPU wakes up immediately on realhW)
 +		if (push_state.notify)
 +		{
-+			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < 500; current = get_system_time())
++#ifdef __ORBIS__
++			const u64 wake_start = get_system_time();
++			const u64 wake_limit = g_ps4_snr_wake_us;
++#else
++			constexpr u64 wake_limit = 500;
++#endif
++			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < wake_limit; current = get_system_time())
 +			{
 +				std::this_thread::yield();
 +			}
++#ifdef __ORBIS__
++			const u64 waited = get_system_time() - wake_start;
++			g_ps4_snr_stats[5]++;
++			g_ps4_snr_stats[6] += waited;
++
++			if (waited >= wake_limit)
++			{
++				g_ps4_snr_stats[7]++;
++			}
++#endif
 +		}
  	}
  	else if (!push_state.op_done)
  	{
-@@ -2035,6 +2056,10 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -2035,6 +2077,10 @@ void spu_thread::push_snr(u32 number, u32 value)
  	{
  		ev.locks--;
  	});
@@ -4003,7 +4031,7 @@ index 9c8064979..86930b118 100644
  }
  
  void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
-@@ -4326,7 +4351,16 @@ bool spu_thread::process_mfc_cmd()
+@@ -4326,7 +4372,16 @@ bool spu_thread::process_mfc_cmd()
  						if ([&]() -> bool
  						{
  							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
@@ -4021,7 +4049,7 @@ index 9c8064979..86930b118 100644
  							{
  								// Seemingly not
  								getllar_busy_waiting_switch = umax;
-@@ -4743,6 +4777,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +4798,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -4034,7 +4062,7 @@ index 9c8064979..86930b118 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5873,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5894,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -4688,7 +4716,7 @@ index 58015352f..034271f3a 100644
  #error "Implement"
  #endif
 diff --git a/rpcs3/Emu/Cell/lv2/sys_spu.cpp b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
-index 62d986e05..51e17f69c 100644
+index 62d986e05..623a7a502 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_spu.cpp
 +++ b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
 @@ -1,7 +1,9 @@
@@ -4701,7 +4729,74 @@ index 62d986e05..51e17f69c 100644
  #include "Emu/IdManager.h"
  #include "Crypto/unself.h"
  #include "Crypto/unedat.h"
-@@ -1242,6 +1244,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
+@@ -24,6 +26,66 @@
+ 
+ LOG_CHANNEL(sys_spu);
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3): signal notification (SNR) and mailbox writes for the perf monitor's "snr:" line
++// (ps4_main.cpp): 0 writes, 1 writes to a full channel (the unread value overwritten or merged),
++// 2 flow waits, 3 their us, 4 flow waits that timed out, 5 wake-up waits (SPUThread.cpp push_snr),
++// 6 their us, 7 wake-up waits that timed out, 8 mailbox writes, 9 their wake-up wait us
++atomic_t<u64> g_ps4_snr_stats[10]{};
++
++// Sonic the Hedgehog writes several values in a row to an SPU's SNR, which holds one: a real SPU reads
++// each before the next arrives, the emulated one (slower on the PS4's cores) can still be busy with the
++// previous one - the next write then overwrites the unread value and the game loses that frame's
++// draws (flicker, v02.16). A write to a full channel waits up to this long for the SPU to read it
++// (0 = off). /data/rpcs3/spu-snr[-<title ID>].txt "<flow us> <wake us>" sets it and the wake-up wait
++// after a write (upstream 500 us).
++atomic_t<u32> g_ps4_snr_flow_us{2000};
++atomic_t<u32> g_ps4_snr_wake_us{500};
++
++namespace
++{
++	// An SPU thread that leaves a written value unread for a whole flow wait 8 times isn't waited for
++	// again: a game whose SPU reads its SNR rarely must not pay 2 ms per write
++	struct snr_slow_reader
++	{
++		atomic_t<u32> id;
++		atomic_t<u32> timeouts;
++	};
++
++	snr_slow_reader s_snr_slow[32]{};
++
++	snr_slow_reader* snr_slow_slot(u32 id, bool add)
++	{
++		for (auto& s : s_snr_slow)
++		{
++			if (s.id == id)
++				return &s;
++		}
++
++		if (add)
++		{
++			for (auto& s : s_snr_slow)
++			{
++				if (s.id.compare_and_swap_test(0, id))
++					return &s;
++			}
++		}
++
++		return nullptr;
++	}
++}
++
++// A new game (ps4_main.cpp, emulation running): SPU thread ids start over
++void ps4_snr_reset()
++{
++	for (auto& s : s_snr_slow)
++	{
++		s.id = 0;
++		s.timeouts = 0;
++	}
++}
++#endif
++
+ template <>
+ void fmt_class_string<spu_group_status>::format(std::string& out, u64 arg)
+ {
+@@ -1242,6 +1304,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
  	group->running = max_threads;
  	group->set_terminate = false;
  
@@ -4712,7 +4807,7 @@ index 62d986e05..51e17f69c 100644
  	for (auto& thread : group->threads)
  	{
  		if (thread)
-@@ -1261,6 +1267,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
+@@ -1261,6 +1327,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
  		}
  	}
  
@@ -4723,7 +4818,7 @@ index 62d986e05..51e17f69c 100644
  	// Because SPU_THREAD_GROUP_STATUS_READY is not possible, run event is delivered immediately
  	// TODO: check data2 and data3
  	group->send_run_event(id, 0, 0);
-@@ -1702,6 +1712,10 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
+@@ -1702,6 +1772,10 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
  	}
  	while (false);
  
@@ -4734,7 +4829,7 @@ index 62d986e05..51e17f69c 100644
  	ppu.check_state();
  
  	if (!cause)
-@@ -1950,8 +1964,10 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
+@@ -1950,8 +2024,10 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
  	}
  
  	spu_channel_op_state state{};
@@ -4745,24 +4840,79 @@ index 62d986e05..51e17f69c 100644
  
  		state = thread->ch_in_mbox.push(value, true);
  	}
-@@ -1965,8 +1981,17 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
+@@ -1965,7 +2041,28 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
  	if (state.notify)
  	{
  		thread->ch_in_mbox.notify();
++#ifdef __ORBIS__
++		const u64 wake_start = get_system_time();
++		const u64 wake_limit = g_ps4_snr_wake_us;
++#else
++		constexpr u64 wake_limit = 500;
++#endif
 +
-+		for (u64 time = get_system_time(), current = time; thread->state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(thread->pc) && current - time < 500; current = get_system_time())
++		for (u64 time = get_system_time(), current = time; thread->state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(thread->pc) && current - time < wake_limit; current = get_system_time())
 +		{
 +			std::this_thread::yield();
 +		}
++#ifdef __ORBIS__
++		g_ps4_snr_stats[9] += get_system_time() - wake_start;
++#endif
  	}
- 
++#ifdef __ORBIS__
++	g_ps4_snr_stats[8]++;
++#endif
++
 +	// Configuable SPU head start (compensation)
 +	// SPU wakes up immediately on realhW and is faster than PPU
 +	thread_ctrl::wait_for_accurate(g_cfg.core.spu_mmio_delay_eanbled ? +g_cfg.core.spu_mmio_delay : 3);
-+
+ 
  	return CELL_OK;
  }
+@@ -2030,6 +2127,43 @@ error_code sys_spu_thread_write_snr(ppu_thread& ppu, u32 id, u32 number, u32 val
+ 		return CELL_ESRCH;
+ 	}
  
++#ifdef __ORBIS__
++	g_ps4_snr_stats[0]++;
++	auto& channel = number ? thread->ch_snr2 : thread->ch_snr1;
++
++	if (const u32 flow_us = g_ps4_snr_flow_us; flow_us && channel.get_count() && !thread->is_stopped())
++	{
++		if (auto slow = snr_slow_slot(thread->id, false); !slow || slow->timeouts < 8)
++		{
++			const u64 start = get_system_time();
++			u64 now = start;
++
++			while (channel.get_count() && !thread->is_stopped() && now - start < flow_us)
++			{
++				std::this_thread::yield();
++				now = get_system_time();
++			}
++
++			g_ps4_snr_stats[2]++;
++			g_ps4_snr_stats[3] += now - start;
++
++			if (channel.get_count())
++			{
++				g_ps4_snr_stats[4]++;
++
++				if (auto slot = snr_slow_slot(thread->id, true); slot && ++slot->timeouts == 8)
++				{
++					sys_spu.warning("PS4: SPU thread 0x%x reads its signal notifications slowly: writes to it no longer wait", thread->id);
++				}
++			}
++		}
++	}
++
++	if (channel.get_count())
++	{
++		g_ps4_snr_stats[1]++;
++	}
++#endif
+ 	thread->push_snr(number, value);
+ 
+ 	return CELL_OK;
 diff --git a/rpcs3/Emu/Cell/lv2/sys_timer.cpp b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
 index e65fa1043..8d0cb1a3b 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_timer.cpp
@@ -5364,10 +5514,21 @@ index bc04cb611..ccbf1e834 100644
  				}
  
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..755169530 100644
+index cae668571..0736d333e 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
-@@ -1254,7 +1254,14 @@ namespace rsx
+@@ -52,6 +52,10 @@ extern atomic_t<u32> g_lv2_preempts_taken;
+ 
+ LOG_CHANNEL(perf_log, "PERF");
+ 
++#ifdef __ORBIS__
++void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats); // ps4/ps4_main.cpp
++#endif
++
+ template <>
+ bool serialize<rsx::rsx_state>(utils::serial& ar, rsx::rsx_state& o)
+ {
+@@ -1254,7 +1258,14 @@ namespace rsx
  		} join_vblank_obj{};
  
  		// Raise priority above other threads
@@ -5382,7 +5543,7 @@ index cae668571..755169530 100644
  
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  		{
-@@ -3395,6 +3402,20 @@ namespace rsx
+@@ -3395,6 +3406,20 @@ namespace rsx
  		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
  		rsx::mm_flush_lazy();
  
@@ -5403,6 +5564,26 @@ index cae668571..755169530 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
+@@ -3498,9 +3523,19 @@ namespace rsx
+ 			thread_ctrl::wait_for(30'000);
+ 		}
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): each frame's draw count and timings for the perf monitor's "rsx:" line - a frame with
++		// far fewer draws than the others is one the game lost (Sonic the Hedgehog's flicker)
++		::ps4_rsx_frame_stats(m_frame_stats);
++#endif
++
+ 		// Reset current stats
+ 		m_frame_stats = {};
++#ifdef __ORBIS__
++		m_profiler.enabled = true; // the "rsx:" line's timings (rdtsc reads: cheap)
++#else
+ 		m_profiler.enabled = !!g_cfg.video.debug_overlay;
++#endif
+ 	}
+ 
+ 	f64 thread::get_cached_display_refresh_rate()
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 index 5621c6519..b1673bb9e 100644
 --- a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
@@ -7154,10 +7335,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..aec914a39
+index 000000000..9498458d8
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1681 @@
+@@ -0,0 +1,1829 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -7238,6 +7419,47 @@ index 000000000..aec914a39
 +#include <thread>
 +
 +LOG_CHANNEL(sys_log, "SYS");
++
++extern atomic_t<u64> g_ps4_snr_stats[10]; // Emu/Cell/lv2/sys_spu.cpp: SPU signal/mailbox writes
++extern atomic_t<u32> g_ps4_snr_flow_us;
++extern atomic_t<u32> g_ps4_snr_wake_us;
++void ps4_snr_reset();
++
++namespace
++{
++	// The RSX thread's frames (RSXThread.cpp, every flip) for the perf monitor's "rsx:" line
++	struct ps4_frame_window
++	{
++		u32 draws[1024];
++		u32 frames;
++		u64 setup_us, vertex_us, textures_us, exec_us, flip_us, submits;
++	};
++
++	std::mutex s_frame_mutex;
++	ps4_frame_window s_frames{};
++
++	// The perf monitor's rounds and the step it is in, for the freeze watch
++	std::atomic<u32> s_perf_step{0};
++	std::atomic<u64> s_perf_beat{0};
++}
++
++void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats)
++{
++	std::lock_guard lock(s_frame_mutex);
++
++	if (s_frames.frames < std::size(s_frames.draws))
++	{
++		s_frames.draws[s_frames.frames] = stats.draw_calls;
++	}
++
++	s_frames.frames++;
++	s_frames.setup_us += stats.setup_time;
++	s_frames.vertex_us += stats.vertex_upload_time;
++	s_frames.textures_us += stats.textures_upload_time;
++	s_frames.exec_us += stats.draw_exec_time;
++	s_frames.flip_us += stats.flip_time;
++	s_frames.submits += stats.submit_count;
++}
 +
 +// rpcs3/ps4/ps4_watchdog.cpp: 1 = main() reached, 2 = emulation running
 +extern std::atomic<int> g_ps4_boot_stage;
@@ -7859,6 +8081,26 @@ index 000000000..aec914a39
 +				{
 +					ps4_trace("SPURS idle back-off: upstream (spurs-upstream-%s.txt)", Emu.GetTitleID().c_str());
 +				}
++			}
++			{
++				// SPU signal writes (sys_spu.cpp): /data/rpcs3/spu-snr-<title ID>.txt, else spu-snr.txt:
++				// "<flow wait us> <wake-up wait us>", without either 2000 and 500
++				u32 flow = 2000, wake = 500;
++
++				for (const std::string& name : {"/spu-snr-" + Emu.GetTitleID() + ".txt", std::string("/spu-snr.txt")})
++				{
++					if (fs::file f{ps4::c_data_root + name}; f)
++					{
++						const std::string text = f.to_string();
++						std::sscanf(text.c_str(), "%u %u", &flow, &wake);
++						ps4_trace("SPU signal writes: %s says flow wait %u us, wake-up wait %u us", name.c_str() + 1, flow, wake);
++						break;
++					}
++				}
++
++				g_ps4_snr_flow_us = flow;
++				g_ps4_snr_wake_us = std::max<u32>(wake, 1);
++				ps4_snr_reset();
 +			}
 +			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/precise-sleep-" + Emu.GetTitleID());
 +			update_hr_sleep_state();
@@ -8515,6 +8757,37 @@ index 000000000..aec914a39
 +
 +	void start_perf_monitor()
 +	{
++		// Freeze watch: the monitor below stops finishing its rounds (Tekken 6, v02.16: no perf line and no
++		// log after 21 s - the whole app stuck): every thread's stack into hang.log, and the monitor's step
++		// that never returned. Nothing here allocates: the heap may be what is stuck.
++		std::thread([]
++		{
++			ps4_watch_thread("FreezeWatch");
++			u64 last = s_perf_beat.load();
++			u32 same = 0;
++
++			for (;;)
++			{
++				std::this_thread::sleep_for(std::chrono::seconds(5));
++
++				if (const u64 beat = s_perf_beat.load(); beat != last)
++				{
++					last = beat;
++					same = 0;
++					continue;
++				}
++
++				if (++same == 4 || same == 24)
++				{
++					char reason[160];
++					std::snprintf(reason, sizeof(reason), "freeze: the perf monitor has not finished a round for %u s (stuck in step %u)", same * 5 + 5, s_perf_step.load());
++					ps4_boot_trace(reason);
++					ps4_dump_thread_stacks("/data/rpcs3/hang.log", reason);
++					ps4_boot_trace("freeze: thread stacks written to hang.log");
++				}
++			}
++		}).detach();
++
 +		std::thread([]
 +		{
 +			extern s32 ps4_available_flexible(usz* size) __asm__("sceKernelAvailableFlexibleMemorySize");
@@ -8531,24 +8804,79 @@ index 000000000..aec914a39
 +
 +			for (;;)
 +			{
++				s_perf_step = 0;
++				s_perf_beat++;
 +				std::this_thread::sleep_for(std::chrono::seconds(5));
 +				const auto now = std::chrono::steady_clock::now();
 +				const double secs = std::chrono::duration<double>(now - last).count();
 +				last = now;
 +				const u64 frames = ps4::frames_presented();
 +				char threads[640];
++				s_perf_step = 1;
 +				ps4_thread_busy_report(threads, sizeof(threads), 10);
++				s_perf_step = 2;
 +				ps4_heap_trim();
++				s_perf_step = 3;
 +				usz flexible = 0, direct = 0;
 +				off_t direct_start = 0;
 +				ps4_available_flexible(&flexible);
 +				ps4_available_direct(0, static_cast<off_t>(ps4_direct_size()), 0x4000, &direct_start, &direct);
++				s_perf_step = 4;
 +				int overflow_heaps = 0;
 +				const usz heap_mib = ps4_heap_in_use_mib(&overflow_heaps);
++				s_perf_step = 5;
 +				ps4_trace("perf: %.1f frames/s, heap %zu MiB in use (+%d overflow), free: flexible %zu MiB, largest direct block %zu MiB | %s",
 +					(frames - last_frames) / secs, heap_mib, overflow_heaps, flexible >> 20, direct >> 20, threads);
 +
++				// the RSX thread's frames: draws per frame (one with under half the median is a frame the game
++				// lost - Sonic the Hedgehog's flicker) and where its time went, per frame
++				s_perf_step = 6;
++				{
++					ps4_frame_window w;
++					{
++						std::lock_guard lock(s_frame_mutex);
++						w = s_frames;
++						s_frames = {};
++					}
++
++					if (w.frames)
++					{
++						const u32 n = std::min<u32>(w.frames, static_cast<u32>(std::size(w.draws)));
++						std::sort(w.draws, w.draws + n);
++						const u32 median = w.draws[n / 2];
++						u32 short_frames = 0;
++
++						for (u32 i = 0; i < n; i++)
++						{
++							short_frames += w.draws[i] * 2 < median;
++						}
++
++						ps4_trace("rsx: %u frames, draws/frame median %u (min %u, max %u), %u short (under half) | per frame: setup %.2f ms, vertex upload %.2f, texture upload %.2f, draw %.2f, flip %.2f; %.1f submits",
++							w.frames, median, w.draws[0], w.draws[n - 1], short_frames,
++							w.setup_us / 1000. / w.frames, w.vertex_us / 1000. / w.frames, w.textures_us / 1000. / w.frames,
++							w.exec_us / 1000. / w.frames, w.flip_us / 1000. / w.frames, static_cast<double>(w.submits) / w.frames);
++					}
++				}
++
++				// SPU signal notification and mailbox writes (sys_spu.cpp)
++				{
++					u64 v[10];
++
++					for (int i = 0; i < 10; i++)
++					{
++						v[i] = g_ps4_snr_stats[i].exchange(0);
++					}
++
++					if (v[0] || v[8])
++					{
++						ps4_trace("snr: %.0f writes/s, %llu to a full channel, flow waits %llu (%.0f us average, %llu timed out), wake-up waits %llu (%.0f us average, %llu timed out) | mailbox: %.0f writes/s, wake-up wait %.0f us average",
++							v[0] / secs, v[1], v[2], v[2] ? static_cast<double>(v[3]) / v[2] : 0., v[4], v[5], v[5] ? static_cast<double>(v[6]) / v[5] : 0., v[7],
++							v[8] / secs, v[8] ? static_cast<double>(v[9]) / v[8] : 0.);
++					}
++				}
++
 +				// faults RPCS3 handled (each a kernel trap) and, with meters.txt, RPCS3's perf meters
++				s_perf_step = 7;
 +				{
 +					const u64 faults = g_ps4_faults.exchange(0);
 +					const u64 ticks = g_ps4_fault_ticks.exchange(0);
@@ -8561,6 +8889,7 @@ index 000000000..aec914a39
 +					}
 +				}
 +
++				s_perf_step = 8;
 +				// /data/rpcs3/dump-threads.txt: every 30 s, every PPU thread (registers, call stack, what it
 +				// waits for) and every SPU thread's state into /data/rpcs3/threads.txt - for a game that
 +				// stops without a crash (Tekken 6 after its auto-save notice)
