@@ -7251,10 +7251,10 @@ index 000000000..eb3a2e72e
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..ea43f8f98
+index 000000000..b218898e4
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,475 @@
 +// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
 +// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
@@ -7642,6 +7642,28 @@ index 000000000..ea43f8f98
 +// - automatic: with none installed, Big Picture mode asks whether to download the current one from
 +//   Sony's update server (Yes: downloaded and installed with RPCS3's progress dialog; No: how to do
 +//   it by hand). /data/rpcs3/download-firmware.txt downloads without asking (also over an installed one).
++void ps4::show_last_error_in_background()
++{
++	const std::string path = c_data_root + "/last-error.txt";
++	std::string text;
++	if (fs::file f{path}; f)
++	{
++		text = f.to_string();
++	}
++
++	if (text.empty())
++	{
++		return;
++	}
++
++	fs::remove_file(path);
++	std::thread([text]()
++	{
++		std::this_thread::sleep_for(std::chrono::seconds(3)); // Big Picture up first
++		show_firmware_dialog(text, false, {});
++	}).detach();
++}
++
 +void ps4::download_firmware_in_background()
 +{
 +	const std::string pup = c_data_root + "/PS3UPDAT.PUP";
@@ -10226,10 +10248,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..ecbf013eb
+index 000000000..4f60fed09
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1848 @@
+@@ -0,0 +1,1891 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -10706,11 +10728,53 @@ index 000000000..ecbf013eb
 +
 +	// --- logs ---
 +
++	// A game thread that died of a fatal error. RPCS3 ends only that thread (on the desktop the game's
++	// window stops and the emulation is stopped there); here the app stayed frozen for good (Sonic the
++	// Hedgehog's graphics thread out of video memory, v02.18). The app restarts to the game list, which
++	// then says what happened (last-error.txt, ps4_firmware.cpp).
++	void ps4_game_thread_died(std::string_view text)
++	{
++		static atomic_t<bool> s_handled = false;
++		if (!g_ps4_game_ran.load() || Emu.GetTitleID().empty() || s_handled.exchange(true))
++		{
++			return;
++		}
++
++		// "Thread terminated due to fatal error: <reason>\n(in file ...)"
++		std::string reason{text.substr(0, text.find('\n'))};
++		if (const usz colon = reason.find(": "); colon != umax)
++		{
++			reason = reason.substr(colon + 2);
++		}
++
++		std::string message = fmt::format("%s stopped with an error:\n%s", Emu.GetTitle(), reason.substr(0, 300));
++		if (reason.find("Out of video memory") != umax)
++		{
++			message += "\n\nThe game needed more video memory than the PS4 has left for it (a higher Resolution Scale needs much more).";
++		}
++
++		std::thread([message]()
++		{
++			fs::write_file(ps4::c_data_root + "/last-error.txt", fs::rewrite, message);
++			fs::remove_file(ps4::c_data_root + "/launch.txt");
++			std::this_thread::sleep_for(std::chrono::seconds(2)); // the rest of the error report into the logs
++			ps4_trace("a game thread died of a fatal error: restarting the app to the game list");
++			logs::listener::sync_all();
++			const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
++			ps4_trace("sceSystemServiceLoadExec failed: 0x%x", r);
++		}).detach();
++	}
++
 +	// RPCS3's fatal and "always" messages also go to boot-trace.log (RPCS3.log has everything)
 +	struct trace_listener final : logs::listener
 +	{
 +		void log(u64 /*stamp*/, const logs::message& msg, std::string_view prefix, std::string_view text) override
 +		{
++			if (msg == logs::level::fatal && text.starts_with("Thread terminated due to fatal error"))
++			{
++				ps4_game_thread_died(text);
++			}
++
 +			if (msg == logs::level::fatal || msg == logs::level::always || msg == logs::level::error)
 +			{
 +				const char* level = msg == logs::level::fatal ? "FATAL" : msg == logs::level::error ? "E" : "A";
@@ -12064,6 +12128,7 @@ index 000000000..ecbf013eb
 +			{
 +				g_ps4_boot_stage = 2;
 +				ps4::download_firmware_in_background();
++				ps4::show_last_error_in_background();
 +			}
 +		}, nullptr);
 +	}
@@ -12674,10 +12739,10 @@ index 000000000..1a5546fd1
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..f8d162c30
+index 000000000..198c0286c
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,55 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -12709,6 +12774,10 @@ index 000000000..f8d162c30
 +	// rpcs3/ps4/ps4_firmware.cpp: installs /data/rpcs3/PS3UPDAT.PUP if present (once)
 +	void install_pending_firmware();
 +	void download_firmware_in_background(); // no firmware: PS3UPDAT.PUP from Sony, with a progress dialog
++
++	// rpcs3/ps4/ps4_firmware.cpp: a game that stopped with a fatal error last time (the app restarted
++	// to the game list, ps4_main.cpp): what happened, in a message once Big Picture mode is up
++	void show_last_error_in_background();
 +
 +	// rpcs3/ps4/ps4_firmware.cpp: installs the .pkg files in /data/rpcs3/packages
 +	void install_pending_packages();
@@ -13073,10 +13142,10 @@ index 000000000..06e1f2888
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..d297c8383
+index 000000000..dfa14f790
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
-@@ -0,0 +1,1085 @@
+@@ -0,0 +1,1092 @@
 +// rpcs3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
@@ -13535,7 +13604,7 @@ index 000000000..d297c8383
 +
 +		// frame generation (framegen-<title ID>.txt): ps4_fg::c_buffers more VideoOut buffers, in one block
 +		sc->pitch = pitch;
-+		const ps4_fg::settings fg = sc->flip_mode == ORBIS_VIDEO_OUT_FLIP_VSYNC ? ps4_fg::read_settings() : ps4_fg::settings{};
++		const ps4_fg::settings fg = ps4_fg::read_settings();
 +		ps4_fg::frame_memory fg_frames[ps4_fg::c_buffers]{};
 +		u32 fg_count = 0;
 +		if (fg.enabled)
@@ -13612,6 +13681,13 @@ index 000000000..d297c8383
 +			sc->fg = ps4_fg::create(device, memory_properties, ps4::c_width, ps4::c_height, pitch, image_frames, sc->image_count, fg_frames, fg_count);
 +			sc->fg_max = sc->fg ? fg.max_generated : 0;
 +			g_ps4_fg_on = sc->fg_max;
++
++			// every frame (generated or real) is shown for one vblank: flips wait for vblanks even with
++			// VSync off (an immediate flip would replace a generated frame at once)
++			if (sc->fg)
++			{
++				sc->flip_mode = ORBIS_VIDEO_OUT_FLIP_VSYNC;
++			}
 +		}
 +
 +		ps4_trace("vulkan: swapchain of %u images %ux%u pitch %u, buffers %d+%s", sc->image_count, ps4::c_width, ps4::c_height, pitch, sc->first_buffer,
