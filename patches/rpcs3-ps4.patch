@@ -5757,7 +5757,7 @@ index c9bed759b..d3c2d1be4 100644
  
  namespace rpcs3
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index c1db90ad0..739850e61 100644
+index c1db90ad0..7095d5968 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
 @@ -155,7 +155,13 @@ void VKGSRender::present(vk::frame_context_t *ctx)
@@ -5788,11 +5788,21 @@ index c1db90ad0..739850e61 100644
  	else
  	{
  		close_and_submit_command_buffer(nullptr,
-@@ -424,6 +437,16 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
+@@ -422,8 +435,26 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
+ 	return image_to_flip;
+ }
  
++#ifdef __ORBIS__
++// PS4 (rpcs3): device-local memory the VMM has allocated, for the perf monitor (ps4_main.cpp), taken
++// here on the RSX thread (the render device goes away with the game)
++atomic_t<u64> g_ps4_vram_used{0};
++#endif
++
  void VKGSRender::flip(const rsx::display_flip_info_t& info)
  {
 +#ifdef __ORBIS__
++	g_ps4_vram_used = vk::vmm_get_application_memory_usage(m_device->get_memory_mapping().device_local);
++
 +	// the driver's pipeline cache to disk every 2 minutes while it grows (VKPipelineCompiler.cpp)
 +	static auto s_last_save = std::chrono::steady_clock::now();
 +	if (std::chrono::steady_clock::now() - s_last_save > std::chrono::minutes(2))
@@ -5805,7 +5815,7 @@ index c1db90ad0..739850e61 100644
  	// Check swapchain condition/status
  	if (!m_swapchain->supports_automatic_wm_reports())
  	{
-@@ -592,7 +615,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+@@ -592,7 +623,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
  	ensure(m_current_frame->swap_command_buffer == nullptr);
  
  	u64 timeout = m_swapchain->get_swap_image_count() <= 2? 0ull: 100000000ull;
@@ -10248,10 +10258,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..4f60fed09
+index 000000000..c94a70e9d
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1891 @@
+@@ -0,0 +1,1915 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -10336,6 +10346,7 @@ index 000000000..4f60fed09
 +extern atomic_t<u64> g_ps4_snr_stats[10]; // Emu/Cell/lv2/sys_spu.cpp: SPU signal/mailbox writes
 +extern std::atomic<u64> g_ps4_fg_stats[5];  // ps4_vulkan.cpp: frame generation
 +extern std::atomic<u32> g_ps4_fg_on;
++extern atomic_t<u64> g_ps4_vram_used; // Emu/RSX/VK/VKPresent.cpp: video memory the VMM has allocated
 +extern atomic_t<u32> g_ps4_snr_flow_us;
 +extern atomic_t<u32> g_ps4_snr_wake_us;
 +void ps4_snr_reset();
@@ -11248,6 +11259,26 @@ index 000000000..4f60fed09
 +		ps4_trace("defaults v11: on-disk shader cache on");
 +	}
 +
++	// PS4 defaults v12: VRAM allocation limit 896 MB (RPCS3: none). RADV reports 1194 MB of device-local
++	// memory, so RPCS3 only began trimming its texture and surface caches at 75% of a 955 MB budget -
++	// more than the PS4 has left once a game runs: Sonic the Hedgehog's town used it up after a few
++	// minutes (free direct memory 1136 -> 102 MiB in v02.17; with frame generation's 46 MB on top, 21 MiB
++	// and "Out of video memory" in the middle of a draw, v02.19). With 896 MB the trimming starts
++	// around 540 MB.
++	void apply_defaults_v12()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v12";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.video.vk.vram_allocation_limit.set(896);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v12 written\n"));
++		ps4_trace("defaults v12: VRAM allocation limit 896 MB");
++	}
++
 +	void apply_defaults_v4()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v4";
@@ -11808,10 +11839,12 @@ index 000000000..4f60fed09
 +							short_frames += w.draws[i] * 2 < median;
 +						}
 +
-+						ps4_trace("rsx: %u frames, draws/frame median %u (min %u, max %u), %u short (under half) | per frame: setup %.2f ms, vertex upload %.2f, texture upload %.2f, draw %.2f, flip %.2f; %.1f submits",
++						// video memory: RPCS3 trims its caches from 75% of 80% of the allocation limit
++						ps4_trace("rsx: %u frames, draws/frame median %u (min %u, max %u), %u short (under half) | per frame: setup %.2f ms, vertex upload %.2f, texture upload %.2f, draw %.2f, flip %.2f; %.1f submits | video memory %llu MiB (trimmed from %u)",
 +							w.frames, median, w.draws[0], w.draws[n - 1], short_frames,
 +							w.setup_us / 1000. / w.frames, w.vertex_us / 1000. / w.frames, w.textures_us / 1000. / w.frames,
-+							w.exec_us / 1000. / w.frames, w.flip_us / 1000. / w.frames, static_cast<double>(w.submits) / w.frames);
++							w.exec_us / 1000. / w.frames, w.flip_us / 1000. / w.frames, static_cast<double>(w.submits) / w.frames,
++							g_ps4_vram_used.load() >> 20, static_cast<u32>(g_cfg.video.vk.vram_allocation_limit.get() * 6 / 10));
 +					}
 +				}
 +
@@ -12043,6 +12076,7 @@ index 000000000..4f60fed09
 +	apply_defaults_v9();
 +	apply_defaults_v10();
 +	apply_defaults_v11();
++	apply_defaults_v12();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
