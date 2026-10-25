@@ -13,6 +13,7 @@ set(PS4_RUNTIME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/../port/ps4_sampler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../port/ps4_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../port/ps4_string.c
+    ${CMAKE_CURRENT_LIST_DIR}/../port/ps4_fenv.c
     ${CMAKE_CURRENT_LIST_DIR}/../port/ps4_random.c
     ${CMAKE_CURRENT_LIST_DIR}/../port/ps4_bsd.c)
 
