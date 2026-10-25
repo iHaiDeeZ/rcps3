@@ -52,6 +52,12 @@ constexpr int kMaxSamples = 16384;  // per thread and window (10 s at 1 kHz fits
 constexpr int kWaitPcs = 4;
 constexpr int kMaxWaitStacks = 8192;
 
+// rpcs3: inclusive profile of one thread (the RSX thread): every sample's call chain through the
+// frame pointers (the eboot keeps them: push rbp; mov rsp, rbp), so time is charged to the callers
+// too ("  P% incl 0x..." lines: share of samples with that return address on the stack)
+constexpr int kRbpIndex = 9;  // FreeBSD mcontext: onstack, rdi, rsi, rdx, rcx, r8, r9, rax, rbx, rbp
+constexpr int kInclDepth = 16;
+
 struct ThreadSamples {
     std::atomic<pthread_t> thread{};
     const char* name = nullptr;
@@ -67,6 +73,43 @@ struct ThreadSamples {
 ThreadSamples g_threads[kMaxThreads];
 std::atomic<int> g_thread_count{0};
 
+// the inclusive-profile thread and its samples' call chains (return addresses relative to .text)
+std::atomic<ThreadSamples*> g_incl_owner{nullptr};
+uint64_t g_incl[kMaxSamples][kInclDepth];
+
+// Return addresses through the frame-pointer chain, nearest first, while the frames stay inside the
+// thread's stack and move up it (anything else ends the walk: no stray reads)
+void walkFrames(ThreadSamples& t, const uint64_t* regs, uint64_t* out) {
+    const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
+    uintptr_t fp = regs[kRbpIndex];
+    const uintptr_t lo = regs[kRspIndex];
+    int d = 0;
+    while (d < kInclDepth && t.stack_end && fp >= lo && fp >= t.stack_start && fp + 16 <= t.stack_end && !(fp & 7)) {
+        const uint64_t ret = reinterpret_cast<const uint64_t*>(fp)[1];
+        const uintptr_t next = reinterpret_cast<const uint64_t*>(fp)[0];
+        if (ret >= text && ret < text + kTextWindow)
+            out[d++] = ret - text;
+        if (next <= fp)
+            break;
+        fp = next;
+    }
+    for (; d < kInclDepth; d++)
+        out[d] = 0;
+}
+
+// rpcs3: the start of the copy routine (port/ps4_string.c) an address is in, else 0 - by distance
+// from each routine's start (each is shorter than these windows)
+uintptr_t copyRoutine(uint64_t rip) {
+    const uintptr_t fns[3][2] = {{reinterpret_cast<uintptr_t>(&memcpy), 0x100},
+                                 {reinterpret_cast<uintptr_t>(&memmove), 0x200},
+                                 {reinterpret_cast<uintptr_t>(&memset), 0x100}};
+    for (const auto& f : fns) {
+        if (rip - f[0] < f[1])
+            return f[0];
+    }
+    return 0;
+}
+
 void profHandler(int, siginfo_t*, void* context) {
     const pthread_t self = pthread_self();
     for (int i = 0; i < g_thread_count.load(std::memory_order_acquire); i++) {
@@ -78,12 +121,16 @@ void profHandler(int, siginfo_t*, void* context) {
         const int n = t.count.load(std::memory_order_relaxed);
         if (n < kMaxSamples) {
             uint64_t sample = regs[kRipIndex];
+            // rpcs3: inside a copy routine (port/ps4_string.c) the callers are recorded too, the
+            // routine first: memcpy was 10% of the RSX thread with nobody to blame (Tekken 6, v02.24)
+            const uintptr_t copy_fn = copyRoutine(sample);
             // Inside a system module: keep the exact address (tagged). The module list at the
             // top of samples.log maps it to a module offset, which the decrypted modules' symbol
             // tables name. (Blaming "the first eboot address on the stack" picked up stale
             // values and named the wrong callers.)
-            if (sample >= kSystemLibs && sample < 2 * kSystemLibs) {
-                sample |= kCallerTag;
+            if ((sample >= kSystemLibs && sample < 2 * kSystemLibs) || copy_fn) {
+                if (!copy_fn)
+                    sample |= kCallerTag;
                 // rpcs3: and who called into the system library (eboot addresses on the stack,
                 // nearest first, relative to .text; may include stale values)
                 const int w = t.wait_count.load(std::memory_order_relaxed);
@@ -96,6 +143,8 @@ void profHandler(int, siginfo_t*, void* context) {
                     const bool inside = !t.stack_end || (rsp >= t.stack_start && rsp < t.stack_end);
                     const int words = inside && end > rsp ? static_cast<int>(std::min<uintptr_t>(256, (end - rsp) / 8)) : 0;
                     int found = 0;
+                    if (copy_fn)
+                        t.wait_stacks[w][found++] = copy_fn - text;
                     for (int k = 0; k < words && found < kWaitPcs; k++) {
                         if (stack[k] >= text && stack[k] < text + kTextWindow)
                             t.wait_stacks[w][found++] = stack[k] - text;
@@ -105,6 +154,8 @@ void profHandler(int, siginfo_t*, void* context) {
                     t.wait_count.store(w + 1, std::memory_order_release);
                 }
             }
+            if (g_incl_owner.load(std::memory_order_relaxed) == &t)
+                walkFrames(t, regs, g_incl[n]);
             t.samples[n] = sample;
             t.count.store(n + 1, std::memory_order_release);
         }
@@ -166,6 +217,11 @@ void report(int fd, ThreadSamples& t, double window_start) {
     static uint64_t s[kMaxSamples];
     const int n = std::min(t.count.load(std::memory_order_acquire), kMaxSamples);
     memcpy(s, t.samples, sizeof(uint64_t) * n);
+    // rpcs3: the call chains too, before the handler may write new samples' chains over them
+    const bool incl = g_incl_owner.load(std::memory_order_relaxed) == &t;
+    static uint64_t chains[kMaxSamples * kInclDepth];
+    if (incl)
+        memcpy(chains, g_incl, sizeof(uint64_t) * kInclDepth * n);
     t.count.store(0, std::memory_order_release);
     if (n == 0)
         return;
@@ -218,6 +274,40 @@ void report(int fd, ThreadSamples& t, double window_start) {
             snprintf(line, sizeof(line), "  %5.1f%% elf 0x%llx\n", 100.0 * entries[i].count / n,
                      static_cast<unsigned long long>(entries[i].key));
         writeLine(fd, line);
+    }
+
+    // rpcs3: inclusive profile - each return address (16-byte bucket) once per sample, counted over
+    // the window: the share of samples spent in a call from there
+    if (incl) {
+        static uint64_t buckets[kMaxSamples * kInclDepth];
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const uint64_t* c = &chains[static_cast<size_t>(i) * kInclDepth];
+            for (int d = 0; d < kInclDepth && c[d]; d++) {
+                const uint64_t bucket = c[d] & ~0xFULL;
+                bool seen = false;
+                for (int e = 0; e < d; e++)
+                    seen |= (c[e] & ~0xFULL) == bucket;
+                if (!seen)
+                    buckets[m++] = bucket;
+            }
+        }
+        std::sort(buckets, buckets + m);
+        static Entry incl_entries[kMaxSamples * kInclDepth];
+        int u = 0;
+        for (int i = 0; i < m;) {
+            int j = i;
+            while (j < m && buckets[j] == buckets[i])
+                j++;
+            incl_entries[u++] = {buckets[i], j - i};
+            i = j;
+        }
+        std::sort(incl_entries, incl_entries + u, [](const Entry& a, const Entry& b) { return a.count > b.count; });
+        for (int i = 0; i < u && i < 600 && incl_entries[i].count >= 3; i++) {
+            snprintf(line, sizeof(line), "  %5.1f%% incl 0x%llx\n", 100.0 * incl_entries[i].count / n,
+                     static_cast<unsigned long long>(incl_entries[i].key));
+            writeLine(fd, line);
+        }
     }
 }
 
@@ -866,6 +956,9 @@ extern "C" void ps4_sampler_register_thread(const char* name) {
     pthread_attr_destroy(&attr);
     g_threads[index].stack_start = reinterpret_cast<uintptr_t>(stack_addr);
     g_threads[index].stack_end = stack_size ? reinterpret_cast<uintptr_t>(stack_addr) + stack_size : 0;
+    // rpcs3: call chains (inclusive profile) for the graphics thread
+    if (strcmp(name, "rsx::thread") == 0 && !g_incl_owner.load())
+        g_incl_owner.store(&g_threads[index]);
     g_threads[index].thread.store(pthread_self());
     g_thread_count.store(index + 1, std::memory_order_release);
 }

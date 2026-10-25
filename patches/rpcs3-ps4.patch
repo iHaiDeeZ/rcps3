@@ -4950,6 +4950,69 @@ index 62d986e05..623a7a502 100644
  	thread->push_snr(number, value);
  
  	return CELL_OK;
+diff --git a/rpcs3/Emu/Cell/lv2/sys_time.cpp b/rpcs3/Emu/Cell/lv2/sys_time.cpp
+index a71a11ba3..c0022bb7a 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_time.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_time.cpp
+@@ -12,6 +12,19 @@
+ u64 g_timebase_offs{};
+ static u64 systemtime_offset;
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3): TSC ticks to another frequency by one 64.64 fixed-point multiply. The Jaguar's 64-bit
++// division takes tens of cycles and these took two or three per call: get_system_time was 3% of the
++// RSX thread (Tekken 6, v02.24 profile - the draw timers call it ~8 times per draw), and the PPU's
++// mftb (get_timebased_time) is called by games in their timing loops. At most 1 unit below the exact
++// quotient, monotonic.
++static u64 ps4_tsc_scale(u64 to_freq)
++{
++	const u64 freq = utils::get_tsc_freq();
++	return freq ? static_cast<u64>((u128{to_freq} << 64) / freq) : 0;
++}
++#endif
++
+ #ifndef __linux__
+ #include "util/asm.hpp"
+ #endif
+@@ -152,6 +165,22 @@ u64 convert_to_timebased_time(u64 time)
+ 
+ u64 get_timebased_time()
+ {
++#ifdef __ORBIS__
++	static const u64 s_tb_scale = ps4_tsc_scale(g_timebase_freq);
++
++	if (s_tb_scale)
++	{
++		u64 result = static_cast<u64>((u128{utils::get_tsc()} * s_tb_scale) >> 64);
++
++		if (const u64 scale = g_cfg.core.clocks_scale; scale != 100)
++		{
++			result = result * scale / 100u;
++		}
++
++		return result - g_timebase_offs;
++	}
++#endif
++
+ 	if (u64 freq = utils::get_tsc_freq())
+ 	{
+ 		const u64 tsc = utils::get_tsc();
+@@ -212,6 +241,15 @@ void initialize_timebased_time(u64 timebased_init, bool reset)
+ // Returns some relative time in microseconds, don't change this fact
+ u64 get_system_time()
+ {
++#ifdef __ORBIS__
++	static const u64 s_us_scale = ps4_tsc_scale(1000000);
++
++	if (s_us_scale)
++	{
++		return static_cast<u64>((u128{utils::get_tsc()} * s_us_scale) >> 64);
++	}
++#endif
++
+ 	if (u64 freq = utils::get_tsc_freq())
+ 	{
+ 		const u64 tsc = utils::get_tsc();
 diff --git a/rpcs3/Emu/Cell/lv2/sys_timer.cpp b/rpcs3/Emu/Cell/lv2/sys_timer.cpp
 index e65fa1043..8d0cb1a3b 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_timer.cpp
@@ -5542,7 +5605,7 @@ index 8bdd3df5c..a60f4d885 100644
  					m_instance = new fontmgr;
  
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..81e45d3e5 100644
+index bc04cb611..65d9b6ed5 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -18,6 +18,10 @@ using spu_rdata_t = std::byte[128];
@@ -5556,7 +5619,57 @@ index bc04cb611..81e45d3e5 100644
  namespace rsx
  {
  	namespace FIFO
-@@ -695,6 +699,12 @@ namespace rsx
+@@ -221,6 +225,7 @@ namespace rsx
+ 		void FIFO_control::set_get(u32 get, u32 spin_cmd)
+ 		{
+ 			invalidate_cache();
++			m_put_seen = get; // read PUT again at the new position
+ 
+ 			m_thread->last_code_jump = m_fifo_pos;
+ 
+@@ -312,11 +317,33 @@ namespace rsx
+ 				}
+ 				else
+ 				{
++#ifdef __ORBIS__
++					// PS4 (rpcs3): PUT shares its cache line with GET, which the PPU spins on while the FIFO
++					// is full; reading it for every argument word kept that line moving between the cores.
++					// The words up to a PUT value once seen stay valid (ring buffer): read it again only on
++					// reaching it (or when it was behind: a wrapped ring, checked every word as before)
++					if (static_cast<s32>(m_put_seen - m_fifo_pos) <= 0)
++					{
++						m_put_seen = read_put<false>();
++
++						if (m_fifo_pos == m_put_seen)
++						{
++							m_fifo_pos -= 4;
++							return false;
++						}
++
++						if (static_cast<s32>(m_put_seen - m_fifo_pos) < 0)
++						{
++							m_put_seen = m_fifo_pos + 4;
++						}
++					}
++#else
+ 					if (m_fifo_pos == read_put<false>())
+ 					{
+ 						m_fifo_pos -= 4;
+ 						return false;
+ 					}
++#endif
+ 
+ 					m_args_ptr += 4;
+ 					arg = vm::read32(m_args_ptr);
+@@ -393,6 +420,7 @@ namespace rsx
+ 			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
+ 			{
+ 				const u32 put = read_put();
++				m_put_seen = put;
+ 
+ 				if (put == m_fifo_pos)
+ 				{
+@@ -695,6 +723,12 @@ namespace rsx
  				}
  				else
  				{
@@ -5569,7 +5682,7 @@ index bc04cb611..81e45d3e5 100644
  					std::this_thread::yield();
  				}
  
-@@ -910,6 +920,10 @@ namespace rsx
+@@ -910,6 +944,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
  
@@ -5580,6 +5693,18 @@ index bc04cb611..81e45d3e5 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
+diff --git a/rpcs3/Emu/RSX/RSXFIFO.h b/rpcs3/Emu/RSX/RSXFIFO.h
+index 007b71d99..7276f9645 100644
+--- a/rpcs3/Emu/RSX/RSXFIFO.h
++++ b/rpcs3/Emu/RSX/RSXFIFO.h
+@@ -142,6 +142,7 @@ namespace rsx
+ 			u32 m_remaining_commands = 0;
+ 			u32 m_args_ptr = 0;
+ 			u32 m_cmd = ~0u;
++			u32 m_put_seen = 0; // PS4 (rpcs3): the last PUT read (read_unsafe)
+ 
+ 			u32 m_cache_addr = 0;
+ 			u32 m_cache_size = 0;
 diff --git a/rpcs3/Emu/RSX/RSXOffload.cpp b/rpcs3/Emu/RSX/RSXOffload.cpp
 index 9c711e552..9f0fb1057 100644
 --- a/rpcs3/Emu/RSX/RSXOffload.cpp
@@ -6112,6 +6237,41 @@ index 191a111e7..fdc5e7135 100644
  #else
  #include <variant>
  using display_handle_t = std::variant<
+diff --git a/rpcs3/Emu/RSX/rsx_methods.cpp b/rpcs3/Emu/RSX/rsx_methods.cpp
+index 0a5068b39..429906464 100644
+--- a/rpcs3/Emu/RSX/rsx_methods.cpp
++++ b/rpcs3/Emu/RSX/rsx_methods.cpp
+@@ -1201,12 +1201,6 @@ namespace rsx
+ 		registers[NV406E_SEMAPHORE_OFFSET] = 0x10;
+ 	}
+ 
+-	void rsx_state::decode(u32 reg, u32 value)
+-	{
+-		// Store new value and save previous
+-		latch = std::exchange(registers[reg], value);
+-	}
+-
+ 	bool rsx_state::test(u32 reg, u32 value) const
+ 	{
+ 		return registers[reg] == value;
+diff --git a/rpcs3/Emu/RSX/rsx_methods.h b/rpcs3/Emu/RSX/rsx_methods.h
+index 7cfb22ddc..7bf34dcb5 100644
+--- a/rpcs3/Emu/RSX/rsx_methods.h
++++ b/rpcs3/Emu/RSX/rsx_methods.h
+@@ -173,7 +173,12 @@ namespace rsx
+ 
+ 		~rsx_state() = default;
+ 
+-		void decode(u32 reg, u32 value);
++		// Inline: called for every FIFO command (Tekken 6: ~57,000 a frame, v02.24 profile)
++		void decode(u32 reg, u32 value)
++		{
++			// Store new value and save previous
++			latch = std::exchange(registers[reg], value);
++		}
+ 
+ 		bool test(u32 reg, u32 value) const;
+ 
 diff --git a/rpcs3/Emu/System.cpp b/rpcs3/Emu/System.cpp
 index c918fd5a5..c5fb5967c 100644
 --- a/rpcs3/Emu/System.cpp
