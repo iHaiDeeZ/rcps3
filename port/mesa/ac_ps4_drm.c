@@ -960,12 +960,40 @@ static ac_drm_device *ps4_last_device;
 static unsigned ps4_verbose_left = 64;
 #define PS4_VERBOSE(...) do { if (ps4_verbose_left) { ps4_verbose_left--; ps4_log(__VA_ARGS__); } } while (0)
 
+static int ps4_device_create(uint32_t *major_version, uint32_t *minor_version, ac_drm_device **out);
+
+/* One device for the whole process, the way libdrm hands out one amdgpu device per DRM file: every
+ * Vulkan instance gets the first one (RADV shares its winsys while one is alive). Each instance used
+ * to get a device of its own with new GPU address windows, so the 32-bit window moved (0x45.., 0x4b..,
+ * then 0x51.. for a game started from Big Picture), and its upper half (address32_hi) is compiled
+ * into every shader: pipelines from a driver cache saved under another window read their descriptors
+ * where nothing was mapped - a GPU page fault, and the system killed the app (Tekken 6 started from
+ * Big Picture: v01.93, v02.21; TTT2 and MGS4 started first: v01.80-84; DMC4 after TTT2: v01.58). */
+static simple_mtx_t ps4_device_lock = SIMPLE_MTX_INITIALIZER;
+
 int
 ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, uint32_t *minor_version,
                          ac_drm_device **out)
 {
    (void)fd;
    (void)is_virtio;
+   simple_mtx_lock(&ps4_device_lock);
+   int r = 0;
+   if (ps4_last_device) {
+      /* Report a recent amdgpu kernel (3.61) so that Mesa enables its normal paths. */
+      *major_version = 3;
+      *minor_version = 61;
+      *out = ps4_last_device;
+   } else {
+      r = ps4_device_create(major_version, minor_version, out);
+   }
+   simple_mtx_unlock(&ps4_device_lock);
+   return r;
+}
+
+static int
+ps4_device_create(uint32_t *major_version, uint32_t *minor_version, ac_drm_device **out)
+{
    ac_drm_device *dev = calloc(1, sizeof(*dev));
    if (!dev)
       return -ENOMEM;
@@ -2988,6 +3016,16 @@ ac_drm_query_sw_info(ac_drm_device *dev, enum amdgpu_sw_info info, void *value)
       return -EINVAL;
    *(uint32_t *)value = dev->va32_start >> 32;
    return 0;
+}
+
+/* For the app's driver pipeline cache files (RPCS3: Emu/RSX/VK/VKPipelineCompiler.cpp): the upper
+ * half of the 32-bit GPU window, which every shader has compiled in. Pipelines saved under another
+ * window must not be loaded. */
+uint32_t ac_ps4_address32_hi(void);
+uint32_t
+ac_ps4_address32_hi(void)
+{
+   return ps4_last_device ? (uint32_t)(ps4_last_device->va32_start >> 32) : 0;
 }
 
 int

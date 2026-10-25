@@ -5602,23 +5602,27 @@ index cae668571..0736d333e 100644
  
  	f64 thread::get_cached_display_refresh_rate()
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
-index 5621c6519..b1673bb9e 100644
+index 5621c6519..ec468c672 100644
 --- a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
-@@ -7,6 +7,12 @@
+@@ -7,6 +7,16 @@
  
  #include "util/sysinfo.hpp"
  
 +#ifdef __ORBIS__
 +#include "Emu/System.h"
 +#include "Utilities/File.h"
++#include "Utilities/StrFmt.h"
 +#include <thread>
++
++// port/mesa/ac_ps4_drm.c: the upper half of the GPU's 32-bit address window, compiled into every shader
++extern "C" u32 ac_ps4_address32_hi();
 +#endif
 +
  namespace vk
  {
  	// Global list of worker threads
-@@ -15,6 +21,76 @@ namespace vk
+@@ -15,6 +25,97 @@ namespace vk
  	atomic_t<int> g_compiler_index{};
  	VkPipelineCache g_pipeline_cache = VK_NULL_HANDLE;
  
@@ -5631,10 +5635,31 @@ index 5621c6519..b1673bb9e 100644
 +	usz g_pipeline_cache_saved = 0;
 +	atomic_t<bool> g_pipeline_cache_writing{false};
 +
++	// Named after the GPU's 32-bit window too: pipelines saved under another window read their
++	// descriptors where nothing is mapped - a GPU page fault, the app killed (Tekken 6's cache from a
++	// fresh process, loaded in one that had run Big Picture first, v02.21)
 +	std::string pipeline_cache_path()
 +	{
 +		const std::string title = Emu.GetTitleID();
-+		return title.empty() ? std::string{} : fs::get_cache_dir() + "vulkan/" + title + ".bin";
++		return title.empty() ? std::string{} : fmt::format("%svulkan/%s-%x.bin", fs::get_cache_dir(), title, ac_ps4_address32_hi());
++	}
++
++	// The game's caches from other windows (and the window-less names of v02.21 and before) can never
++	// be loaded again
++	void remove_other_pipeline_caches(const std::string& path)
++	{
++		const std::string dir{fs::get_parent_dir(path)};
++		const std::string title = Emu.GetTitleID();
++		const std::string name = path.substr(dir.size() + 1);
++		for (const fs::dir_entry& entry : fs::dir(dir))
++		{
++			if (!entry.is_directory && entry.name != name && entry.name.starts_with(title) && entry.name.ends_with(".bin") &&
++				(entry.name.size() == title.size() + 4 || entry.name[title.size()] == '-'))
++			{
++				fs::remove_file(dir + "/" + entry.name);
++				rsx_log.notice("PS4: pipeline cache %s removed (another GPU address window)", entry.name);
++			}
++		}
 +	}
 +
 +	void write_pipeline_cache(const std::string& path, const std::vector<u8>& data)
@@ -5695,7 +5720,7 @@ index 5621c6519..b1673bb9e 100644
  	pipe_compiler::pipe_compiler()
  	{
  		// TODO: Initialize workqueue
-@@ -291,6 +367,14 @@ namespace vk
+@@ -291,6 +392,14 @@ namespace vk
  			{
  				num_worker_threads = 2;
  			}
@@ -5710,7 +5735,7 @@ index 5621c6519..b1673bb9e 100644
  			else
  			{
  				num_worker_threads = 1;
-@@ -314,7 +398,35 @@ namespace vk
+@@ -314,7 +423,43 @@ namespace vk
  		if (!pipe_cache)
  		{
  			VkPipelineCacheCreateInfo drv_cache_info{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
@@ -5718,6 +5743,7 @@ index 5621c6519..b1673bb9e 100644
 +			std::vector<u8> saved;
 +			if (const std::string path = pipeline_cache_path(); !path.empty())
 +			{
++				remove_other_pipeline_caches(path);
 +				if (fs::file file{path}; file)
 +				{
 +					saved = file.to_vector<u8>();
@@ -5735,10 +5761,17 @@ index 5621c6519..b1673bb9e 100644
 +				saved.clear();
 +			}
 +
-+			g_pipeline_cache_saved = saved.size();
++			// what the driver took of it (all, or nothing from another driver build): saved again once
++			// the cache grows past that
++			usz in_use = 0;
++			if (g_pipeline_cache)
++			{
++				vkGetPipelineCacheData(*g_render_device, g_pipeline_cache, &in_use, nullptr);
++			}
++			g_pipeline_cache_saved = in_use;
 +			if (!saved.empty())
 +			{
-+				rsx_log.notice("PS4: pipeline cache of %u KiB loaded", static_cast<u32>(saved.size() >> 10));
++				rsx_log.notice("PS4: pipeline cache of %u KiB loaded (%u KiB taken)", static_cast<u32>(saved.size() >> 10), static_cast<u32>(in_use >> 10));
 +			}
 +#else
  			vkCreatePipelineCache(*g_render_device, &drv_cache_info, nullptr, &g_pipeline_cache);
@@ -5746,7 +5779,7 @@ index 5621c6519..b1673bb9e 100644
  		}
  		else
  		{
-@@ -353,6 +465,11 @@ namespace vk
+@@ -353,6 +498,11 @@ namespace vk
  	{
  		g_pipe_compilers.reset();
  
@@ -10275,10 +10308,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..9d001cc80
+index 000000000..bdf0fb3ec
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1962 @@
+@@ -0,0 +1,1979 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -10483,6 +10516,23 @@ index 000000000..9d001cc80
 +extern atomic_t<bool> g_user_asked_for_frame_capture;
 +atomic_t<bool> g_ps4_spurs_upstream{false}; // Emu/Cell/SPUThread.cpp
 +
++// logs::listener::sync_all, for at most `ms`: the log writer got no core while the emulation's
++// threads spun, and remote control's "boot" waited for it forever (Tekken 6's freeze, v02.21)
++static void ps4_sync_logs(u32 ms)
++{
++	const auto done = std::make_shared<atomic_t<bool>>(false);
++	std::thread([done]()
++	{
++		logs::listener::sync_all();
++		*done = true;
++	}).detach();
++
++	for (u32 waited = 0; waited < ms && !*done; waited += 10)
++	{
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	}
++}
++
 +// exitspawn of a disc game in a fresh process: launch.txt holds the disc, "spawn", then the
 +// argv / envp / data the new executable gets
 +atomic_t<bool> g_ps4_spawn{false};
@@ -10513,7 +10563,7 @@ index 000000000..9d001cc80
 +	}
 +
 +	ps4_trace("restarting the app for exitspawn to %s (%zu args)", argv[0].c_str(), argv.size());
-+	logs::listener::sync_all();
++	ps4_sync_logs(2000);
 +	const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
 +	ps4_trace("sceSystemServiceLoadExec failed: 0x%x", r);
 +	fs::remove_file(ps4::c_data_root + "/launch.txt");
@@ -10542,7 +10592,7 @@ index 000000000..9d001cc80
 +	}
 +
 +	ps4_trace("restarting the app for %s", path.c_str());
-+	logs::listener::sync_all();
++	ps4_sync_logs(2000);
 +	const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
 +	ps4_trace("sceSystemServiceLoadExec failed: 0x%x", r);
 +	fs::remove_file(ps4::c_data_root + "/launch.txt");
@@ -11615,7 +11665,7 @@ index 000000000..9d001cc80
 +			const std::string path = line.substr(line.find(' ') + 1);
 +			if (fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + (cmd == "boot-direct" ? "\ndirect\n" : "\n")))
 +			{
-+				logs::listener::sync_all();
++				ps4_sync_logs(2000);
 +				const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
 +				ps4_trace("remote: sceSystemServiceLoadExec failed: 0x%x", r);
 +				fs::remove_file(ps4::c_data_root + "/launch.txt");
