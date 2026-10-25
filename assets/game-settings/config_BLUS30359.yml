@@ -1,0 +1,3 @@
+Core:
+  Max SPURS Threads: 4
+  Accurate SPU Reservations: false

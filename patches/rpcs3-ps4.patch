@@ -982,6 +982,26 @@ index 018e9d11b..8a105ad17 100644
      set(THREADS_PREFER_PTHREAD_FLAG ON)
  endif()
  find_package(Threads REQUIRED)
+diff --git a/rpcs3/Emu/CPU/CPUThread.cpp b/rpcs3/Emu/CPU/CPUThread.cpp
+index 1cf1a8e78..734db2c91 100644
+--- a/rpcs3/Emu/CPU/CPUThread.cpp
++++ b/rpcs3/Emu/CPU/CPUThread.cpp
+@@ -655,6 +655,15 @@ void cpu_thread::operator()()
+ 
+ 	g_tls_this_thread = this;
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3): per-game core masks (ps4/ps4_main.cpp, affinity-<title ID>.txt)
++	extern u64 ps4_class_affinity(u32 thread_class_id);
++	if (const u64 mask = ps4_class_affinity(static_cast<u32>(get_class())))
++	{
++		thread_ctrl::set_thread_affinity_mask(mask);
++	}
++	else
++#endif
+ 	if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
+ 	{
+ 		thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(get_class()));
 diff --git a/rpcs3/Emu/Cell/Modules/cellAudio.cpp b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
 index 2d857debd..9ecab9ab9 100644
 --- a/rpcs3/Emu/Cell/Modules/cellAudio.cpp
@@ -5115,6 +5135,25 @@ index c7346061a..77eb095d0 100644
  		ifaddrs* ifap;
  
  		if (getifaddrs(&ifap) == 0)
+diff --git a/rpcs3/Emu/RSX/Core/RSXDisplay.h b/rpcs3/Emu/RSX/Core/RSXDisplay.h
+index 6a04374e1..63f56d0a2 100644
+--- a/rpcs3/Emu/RSX/Core/RSXDisplay.h
++++ b/rpcs3/Emu/RSX/Core/RSXDisplay.h
+@@ -64,6 +64,14 @@ namespace rsx
+ 		u32 program_cache_lookups_total;
+ 		u32 program_cache_lookups_ellided;
+ 
++		// PS4 (rpcs3): what the RSX thread did this frame, for the perf monitor's "rsx work:" line
++		u32 fifo_commands;
++		u32 texture_lookups;
++		u32 texture_cpu_uploads;
++		u32 texture_copies_ellided;
++		u32 texture_flushes;
++		u64 vertex_bytes;
++
+ 		framebuffer_statistics_t framebuffer_stats;
+ 	};
+ 
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
 index 25bb78081..94d9b5861 100644
 --- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
@@ -5503,7 +5542,7 @@ index 8bdd3df5c..a60f4d885 100644
  					m_instance = new fontmgr;
  
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..ccbf1e834 100644
+index bc04cb611..81e45d3e5 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -18,6 +18,10 @@ using spu_rdata_t = std::byte[128];
@@ -5530,22 +5569,64 @@ index bc04cb611..ccbf1e834 100644
  					std::this_thread::yield();
  				}
  
+@@ -910,6 +920,10 @@ namespace rsx
+ 			const u32 reg = (command.reg & 0xffff) >> 2;
+ 			const u32 value = command.value;
+ 
++#ifdef __ORBIS__
++			m_frame_stats.fifo_commands++;
++#endif
++
+ 			m_ctx->register_state->decode(reg, value);
+ 
+ 			if (auto method = methods[reg])
+diff --git a/rpcs3/Emu/RSX/RSXOffload.cpp b/rpcs3/Emu/RSX/RSXOffload.cpp
+index 9c711e552..9f0fb1057 100644
+--- a/rpcs3/Emu/RSX/RSXOffload.cpp
++++ b/rpcs3/Emu/RSX/RSXOffload.cpp
+@@ -11,6 +11,10 @@
+ #include <thread>
+ #include "util/asm.hpp"
+ 
++#ifdef __ORBIS__
++u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
++#endif
++
+ namespace rsx
+ {
+ 	struct dma_manager::offload_thread
+@@ -33,6 +37,14 @@ namespace rsx
+ 			current_thread_ = thread_ctrl::get_current();
+ 			ensure(current_thread_);
+ 
++#ifdef __ORBIS__
++			// PS4 (rpcs3): with the RSX thread (ps4/ps4_main.cpp, affinity-<title ID>.txt)
++			if (const u64 mask = ::ps4_class_affinity(static_cast<u32>(thread_class::rsx)))
++			{
++				thread_ctrl::set_thread_affinity_mask(mask);
++			}
++			else
++#endif
+ 			if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
+ 			{
+ 				thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..0736d333e 100644
+index cae668571..38717bcf8 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
-@@ -52,6 +52,10 @@ extern atomic_t<u32> g_lv2_preempts_taken;
+@@ -52,6 +52,11 @@ extern atomic_t<u32> g_lv2_preempts_taken;
  
  LOG_CHANNEL(perf_log, "PERF");
  
 +#ifdef __ORBIS__
 +void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats); // ps4/ps4_main.cpp
++u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
 +#endif
 +
  template <>
  bool serialize<rsx::rsx_state>(utils::serial& ar, rsx::rsx_state& o)
  {
-@@ -1254,7 +1258,14 @@ namespace rsx
+@@ -1254,8 +1259,23 @@ namespace rsx
  		} join_vblank_obj{};
  
  		// Raise priority above other threads
@@ -5558,9 +5639,18 @@ index cae668571..0736d333e 100644
 +		// never ran dry (v01.35). Equal priority: they take turns; frames may come a little later.
 +#endif
  
++#ifdef __ORBIS__
++		// PS4 (rpcs3): per-game core mask (ps4/ps4_main.cpp, affinity-<title ID>.txt)
++		if (const u64 mask = ::ps4_class_affinity(static_cast<u32>(thread_class::rsx)))
++		{
++			thread_ctrl::set_thread_affinity_mask(mask);
++		}
++		else
++#endif
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  		{
-@@ -3395,6 +3406,20 @@ namespace rsx
+ 			thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
+@@ -3395,6 +3415,20 @@ namespace rsx
  		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
  		rsx::mm_flush_lazy();
  
@@ -5581,7 +5671,7 @@ index cae668571..0736d333e 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
-@@ -3498,9 +3523,19 @@ namespace rsx
+@@ -3498,9 +3532,19 @@ namespace rsx
  			thread_ctrl::wait_for(30'000);
  		}
  
@@ -5807,7 +5897,7 @@ index c9bed759b..d3c2d1be4 100644
  
  namespace rpcs3
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index c1db90ad0..7095d5968 100644
+index c1db90ad0..7db9dac9b 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
 @@ -155,7 +155,13 @@ void VKGSRender::present(vk::frame_context_t *ctx)
@@ -5877,6 +5967,38 @@ index c1db90ad0..7095d5968 100644
  	{
  		switch (status)
  		{
+@@ -972,6 +1007,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+ 		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
+ 	}
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3): the texture cache's work this frame (what the debug overlay shows) for the perf
++	// monitor's "rsx work:" line
++	m_frame_stats.texture_lookups = m_texture_cache.get_texture_upload_calls_this_frame();
++	m_frame_stats.texture_cpu_uploads = m_texture_cache.get_texture_upload_misses_this_frame();
++	m_frame_stats.texture_copies_ellided = m_texture_cache.get_texture_copies_ellided_this_frame();
++	m_frame_stats.texture_flushes = m_texture_cache.get_num_flush_requests();
++#endif
++
+ 	queue_swap_request();
+ 
+ 	m_frame_stats.flip_time = m_profiler.duration();
+diff --git a/rpcs3/Emu/RSX/VK/VKVertexBuffers.cpp b/rpcs3/Emu/RSX/VK/VKVertexBuffers.cpp
+index 7910f8f23..796f97528 100644
+--- a/rpcs3/Emu/RSX/VK/VKVertexBuffers.cpp
++++ b/rpcs3/Emu/RSX/VK/VKVertexBuffers.cpp
+@@ -286,6 +286,11 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
+ 		volatile_range_base = static_cast<u32>(volatile_offset);
+ 	}
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3): bytes copied into the attribute heap (the cached part is not)
++	m_frame_stats.vertex_bytes += (persistent_offset != umax ? required.first : 0) + required.second;
++#endif
++
+ 	//Write all the data once if possible
+ 	if (required.first && required.second && volatile_offset > persistent_offset)
+ 	{
 diff --git a/rpcs3/Emu/RSX/VK/vkutils/descriptors.h b/rpcs3/Emu/RSX/VK/vkutils/descriptors.h
 index e169caaa4..fdeae0d86 100644
 --- a/rpcs3/Emu/RSX/VK/vkutils/descriptors.h
@@ -10308,10 +10430,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..bdf0fb3ec
+index 000000000..229024725
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,1979 @@
+@@ -0,0 +1,2061 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -10409,6 +10531,8 @@ index 000000000..bdf0fb3ec
 +		u32 draws[1024];
 +		u32 frames;
 +		u64 setup_us, vertex_us, textures_us, exec_us, flip_us, submits;
++		u64 fifo_commands, texture_lookups, texture_cpu_uploads, texture_copies_ellided, texture_flushes, vertex_bytes;
++		u64 vertex_cache_requests, vertex_cache_misses, program_lookups, program_lookups_ellided;
 +	};
 +
 +	std::mutex s_frame_mutex;
@@ -10435,6 +10559,16 @@ index 000000000..bdf0fb3ec
 +	s_frames.exec_us += stats.draw_exec_time;
 +	s_frames.flip_us += stats.flip_time;
 +	s_frames.submits += stats.submit_count;
++	s_frames.fifo_commands += stats.fifo_commands;
++	s_frames.texture_lookups += stats.texture_lookups;
++	s_frames.texture_cpu_uploads += stats.texture_cpu_uploads;
++	s_frames.texture_copies_ellided += stats.texture_copies_ellided;
++	s_frames.texture_flushes += stats.texture_flushes;
++	s_frames.vertex_bytes += stats.vertex_bytes;
++	s_frames.vertex_cache_requests += stats.vertex_cache_request_count;
++	s_frames.vertex_cache_misses += stats.vertex_cache_miss_count;
++	s_frames.program_lookups += stats.program_cache_lookups_total;
++	s_frames.program_lookups_ellided += stats.program_cache_lookups_ellided;
 +}
 +
 +// rpcs3/ps4/ps4_watchdog.cpp: 1 = main() reached, 2 = emulation running
@@ -10666,6 +10800,68 @@ index 000000000..bdf0fb3ec
 +bool ps4_is_low_prio_thread(const std::string& name)
 +{
 +	return s_low_prio.matches(name);
++}
++
++// /data/rpcs3/affinity-<title ID>.txt, or affinity.txt for every game: the cores each kind of emulated
++// thread may run on, one "ppu <mask>", "spu <mask>" or "rsx <mask>" per line (hex; the app has cores
++// 0-6, 7f). The PS4's Jaguar is two clusters of four cores (0-3, 4-7) with a 2 MiB L2 each: data the
++// threads of different clusters share goes through memory. RPCS3 places its threads like this only for
++// AMD's Zen CCXs, and only with its own schedulers (Thread.cpp); 0 = no mask (Emu/CPU/CPUThread.cpp,
++// Emu/RSX/RSXThread.cpp, RSXOffload.cpp)
++u64 ps4_class_affinity(u32 thread_class_id)
++{
++	static std::mutex s_mutex;
++	static std::string s_title = "-";
++	static u64 s_masks[3]{}; // ppu, spu, rsx
++
++	const std::string cur = Emu.GetTitleID();
++	std::lock_guard lock(s_mutex);
++
++	if (cur != s_title)
++	{
++		s_title = cur;
++		std::memset(s_masks, 0, sizeof(s_masks));
++
++		fs::file f;
++		std::string used;
++
++		for (const std::string& name : {cur.empty() ? std::string{} : "affinity-" + cur + ".txt", std::string{"affinity.txt"}})
++		{
++			if (!name.empty() && f.open(ps4::c_data_root + "/" + name))
++			{
++				used = name;
++				break;
++			}
++		}
++
++		if (f)
++		{
++			for (const std::string& line : fmt::split(f.to_string(), {"\n", "\r"}))
++			{
++				const auto t = fmt::split(line, {" ", "\t"});
++				if (t.size() < 2 || t[0].starts_with('#'))
++				{
++					continue;
++				}
++
++				const u64 mask = std::strtoull(t[1].c_str(), nullptr, 16) & 0x7f;
++				if (t[0] == "ppu") s_masks[0] = mask;
++				else if (t[0] == "spu") s_masks[1] = mask;
++				else if (t[0] == "rsx") s_masks[2] = mask;
++			}
++
++			ps4_trace("affinity (%s): PPU threads %llx, SPU threads %llx, RSX %llx (0 = all cores)", used.c_str(),
++				s_masks[0], s_masks[1], s_masks[2]);
++		}
++	}
++
++	switch (thread_class_id)
++	{
++	case 1: return s_masks[0];
++	case 2: return s_masks[1];
++	case 0x55: return s_masks[2];
++	default: return 0;
++	}
 +}
 +
 +// high-prio-<title ID>.txt: threads that run with the audio threads (600), above the emulation.
@@ -11954,6 +12150,14 @@ index 000000000..bdf0fb3ec
 +							w.setup_us / 1000. / w.frames, w.vertex_us / 1000. / w.frames, w.textures_us / 1000. / w.frames,
 +							w.exec_us / 1000. / w.frames, w.flip_us / 1000. / w.frames, static_cast<double>(w.submits) / w.frames,
 +							g_ps4_vram_used.load() >> 20, static_cast<u32>(g_cfg.video.vk.vram_allocation_limit.get() * 6 / 10));
++
++						// what that time was spent on: FIFO commands decoded, texture cache lookups (and how many
++						// textures came from the CPU), vertex bytes copied, shader program lookups
++						const double f = w.frames;
++						ps4_trace("rsx work: per frame %.0f FIFO commands | %.1f texture lookups, %.1f uploaded from the CPU, %.1f copies avoided, %.1f flushes | vertex data %.0f KiB, cache hits %.0f of %.0f | program lookups %.0f, %.0f skipped",
++							w.fifo_commands / f, w.texture_lookups / f, w.texture_cpu_uploads / f, w.texture_copies_ellided / f,
++							w.texture_flushes / f, w.vertex_bytes / 1024. / f, (w.vertex_cache_requests - w.vertex_cache_misses) / f,
++							w.vertex_cache_requests / f, w.program_lookups / f, w.program_lookups_ellided / f);
 +					}
 +				}
 +
