@@ -5198,6 +5198,24 @@ index c7346061a..77eb095d0 100644
  		ifaddrs* ifap;
  
  		if (getifaddrs(&ifap) == 0)
+diff --git a/rpcs3/Emu/RSX/Common/texture_cache.h b/rpcs3/Emu/RSX/Common/texture_cache.h
+index 942bb7ebf..c7394085d 100644
+--- a/rpcs3/Emu/RSX/Common/texture_cache.h
++++ b/rpcs3/Emu/RSX/Common/texture_cache.h
+@@ -4005,6 +4005,13 @@ namespace rsx
+ 			return (num_flushes == 0u) ? 0.f : static_cast<f32>(m_misses_this_frame.load()) / num_flushes;
+ 		}
+ 
++		// PS4 (rpcs3): changes whenever sections are created, invalidated, flushed or reprotected (the texture
++		// lookup memo in VK/VKDraw.cpp)
++		u64 get_cache_update_tag() const
++		{
++			return m_cache_update_tag.load();
++		}
++
+ 		u32 get_texture_upload_calls_this_frame() const
+ 		{
+ 			return m_texture_upload_calls_this_frame;
 diff --git a/rpcs3/Emu/RSX/Core/RSXDisplay.h b/rpcs3/Emu/RSX/Core/RSXDisplay.h
 index 6a04374e1..63f56d0a2 100644
 --- a/rpcs3/Emu/RSX/Core/RSXDisplay.h
@@ -5622,7 +5640,7 @@ index 8bdd3df5c..a60f4d885 100644
  					m_instance = new fontmgr;
  
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..666a458a0 100644
+index bc04cb611..96172718d 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -18,6 +18,10 @@ using spu_rdata_t = std::byte[128];
@@ -5838,7 +5856,7 @@ index bc04cb611..666a458a0 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +978,23 @@ namespace rsx
+@@ -930,6 +978,26 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -5852,7 +5870,10 @@ index bc04cb611..666a458a0 100644
 +		// line with PUT, which the PPU writes (and spins on while the FIFO is full): storing it after every
 +		// packet kept that line moving between the cores, and every packet paid a round of on_task and this
 +		// function's entry (Tekken 6: ~21% of the RSX thread in FIFO overhead, v02.25 profile)
-+		for (u32 i = 0; i < 16 && run_FIFO_packet(); i++)
++		// /data/rpcs3/no-fifo-batch.txt: one packet per call as upstream (A/B tests)
++		static const bool s_batch = !fs::is_file(fs::get_config_dir() + "no-fifo-batch.txt");
++
++		for (u32 i = 0, n = s_batch ? 16 : 1; i < n && run_FIFO_packet(); i++)
 +		{
 +		}
 +#else
@@ -6023,6 +6044,148 @@ index ea0742bbd..bb029557b 100644
  
  	public:
  		thread(const thread&) = delete;
+diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
+index 0f387462b..39c794fe1 100644
+--- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
++++ b/rpcs3/Emu/RSX/VK/VKDraw.cpp
+@@ -9,6 +9,63 @@
+ #include "vkutils/chip_class.h"
+ #include <vulkan/vulkan_core.h>
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3): fragment texture lookups remembered by the texture's registers. Tekken 6 looked up ~450
++// textures a frame (~2.5 us each on the Jaguar, 4.5% of the RSX thread, v02.25 profile) while only 2
++// came from the CPU: draws bind the same textures again and again. An entry holds while the texture
++// cache is unchanged (its update tag: sections created, invalidated, flushed, reprotected), nothing set
++// m_samplers_dirty and no memory was evicted - the trust RPCS3 itself puts in a slot whose registers
++// did not change. Render targets read as textures keep the normal path (they expire when drawn to).
++atomic_t<u32> g_ps4_vram_pressure_events{0}; // VKGSRender::on_vram_exhausted
++
++namespace
++{
++	struct ps4_texture_memo_t
++	{
++		struct entry_t
++		{
++			std::array<u32, 9> key{};
++			u64 tag = 0;
++			u32 epoch = 0;
++			vk::texture_cache::sampled_image_descriptor desc{};
++		};
++
++		std::array<entry_t, 128> entries{};
++		u32 epoch = 1;
++		u32 pressure_seen = 0;
++
++		static u32 slot_of(const std::array<u32, 9>& key)
++		{
++			u32 h = 2166136261u;
++			for (const u32 v : key)
++			{
++				h = (h ^ v) * 16777619u;
++			}
++
++			return (h ^ (h >> 16)) % 128;
++		}
++	};
++
++	ps4_texture_memo_t s_ps4_texture_memo;
++
++	// What decides the image of fragment texture `index`: its 8 registers (offset, format, address,
++	// control0, control1, filter, image rect, border color) and control3 (pitch, depth)
++	std::array<u32, 9> ps4_texture_key(u32 index)
++	{
++		const auto& r = rsx::method_registers.registers;
++		std::array<u32, 9> key;
++
++		for (u32 k = 0; k < 8; k++)
++		{
++			key[k] = r[NV4097_SET_TEXTURE_OFFSET + index * 8 + k];
++		}
++
++		key[8] = r[NV4097_SET_TEXTURE_CONTROL3 + index];
++		return key;
++	}
++}
++#endif
++
+ namespace vk
+ {
+ 	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
+@@ -290,6 +347,19 @@ void VKGSRender::load_texture_env()
+ 
+ 	std::lock_guard lock(m_sampler_mutex);
+ 
++#ifdef __ORBIS__
++	// Something invalidated since the last draw, or memory evicted: forget the remembered lookups.
++	// /data/rpcs3/no-texture-memo.txt: always look up (A/B tests)
++	static const bool s_memo_on = !fs::is_file(fs::get_config_dir() + "no-texture-memo.txt");
++	auto& memo = s_ps4_texture_memo;
++
++	if (m_samplers_dirty || g_ps4_vram_pressure_events != memo.pressure_seen || !s_memo_on)
++	{
++		memo.epoch++;
++		memo.pressure_seen = g_ps4_vram_pressure_events;
++	}
++#endif
++
+ 	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+ 	{
+ 		if (!(textures_ref & 1))
+@@ -322,7 +392,36 @@ void VKGSRender::load_texture_env()
+ 			continue;
+ 		}
+ 
++#ifdef __ORBIS__
++		const auto key = ps4_texture_key(i);
++		auto& entry = memo.entries[ps4_texture_memo_t::slot_of(key)];
++
++		if (entry.epoch == memo.epoch && entry.key == key && entry.tag == m_texture_cache.get_cache_update_tag() &&
++			g_ps4_vram_pressure_events == memo.pressure_seen)
++		{
++			*sampler_state = entry.desc;
++		}
++		else
++		{
++			*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
++
++			// Plain textures from the cache only: render targets read as textures expire when drawn to,
++			// deferred copies are made for one draw
++			if (sampler_state->upload_context == rsx::texture_upload_context::shader_read &&
++				sampler_state->image_handle &&
++				sampler_state->external_subresource_desc.op == rsx::deferred_request_command::nop &&
++				!sampler_state->is_cyclic_reference &&
++				g_ps4_vram_pressure_events == memo.pressure_seen)
++			{
++				entry.key = key;
++				entry.tag = m_texture_cache.get_cache_update_tag(); // after the lookup: it may have made a section
++				entry.epoch = memo.epoch;
++				entry.desc = *sampler_state;
++			}
++		}
++#else
+ 		*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
++#endif
+ 		if (!sampler_state->validate())
+ 		{
+ 			continue;
+diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
+index 929b70d9c..36a200e3c 100644
+--- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
++++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
+@@ -1029,6 +1029,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
+ {
+ 	ensure(!vk::is_uninterruptible() && rsx::get_current_renderer()->is_current_thread());
+ 
++#ifdef __ORBIS__
++	// VKDraw.cpp: textures may be evicted now - the texture lookup memo forgets everything
++	extern atomic_t<u32> g_ps4_vram_pressure_events;
++	g_ps4_vram_pressure_events++;
++#endif
++
+ 	bool texture_cache_relieved = false;
+ 	if (severity >= rsx::problem_severity::fatal)
+ 	{
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 index 5621c6519..ec468c672 100644
 --- a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
@@ -10797,10 +10960,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..229024725
+index 000000000..d86d4850b
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2061 @@
+@@ -0,0 +1,2076 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -12694,6 +12857,21 @@ index 000000000..229024725
 +{
 +	g_ps4_boot_stage = 1;
 +	ps4_trace("main");
++
++	// /data/rpcs3/mesa-env.txt: "NAME=value" lines put in the environment before Vulkan starts - Mesa/RADV
++	// options (RADV_DEBUG=nofastclears: no fast-clear eliminate passes recorded when render targets are
++	// read as textures, ~2% of Tekken 6's RSX thread) can be tried without a new build
++	if (fs::file f{ps4::c_data_root + "/mesa-env.txt"})
++	{
++		for (const std::string& line : fmt::split(f.to_string(), {"\n", "\r"}))
++		{
++			if (const usz eq = line.find('='); eq != umax && eq > 0 && line[0] != '#')
++			{
++				::setenv(line.substr(0, eq).c_str(), line.substr(eq + 1).c_str(), 1);
++				ps4_trace("mesa-env.txt: %s", line.c_str());
++			}
++		}
++	}
 +	{
 +		const auto [policy, priority] = ps4_thread_sched();
 +		ps4_trace("threads: the main thread has scheduling policy %d (1 FIFO, 3 round robin), priority %d%s", policy, priority,
