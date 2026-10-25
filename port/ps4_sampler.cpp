@@ -29,6 +29,9 @@
 extern "C" char __text_start[];  // defined by the OpenOrbis link.x at the start of .text
 extern "C" int pthread_getthreadid_np(void);  // libkernel (FreeBSD libthr)
 extern "C" void ps4_boot_trace(const char* stage);
+// libkernel: another thread's priority (256 highest .. 767 lowest; applications run at 700)
+extern "C" int32_t scePthreadGetprio(pthread_t thread, int32_t* priority);
+extern "C" int32_t scePthreadSetprio(pthread_t thread, int priority);
 
 namespace {
 
@@ -590,7 +593,15 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
         t.done.store(0);
         if (t.thread.load() == pthread_t{})
             continue;  // exited (slot free)
-        if (pthread_kill(t.thread.load(), kSigDump) != 0) {
+        // A thread that gets no core never runs the handler: the PS4 schedules by strict priority,
+        // and busy threads at its level kept every other one off the cores (Tekken 6, v02.20: five
+        // spinning SPURS threads, the whole app silent). It answers at the top priority, then goes back.
+        const pthread_t target = t.thread.load();
+        int32_t priority = -1;
+        const bool boosted = scePthreadGetprio(target, &priority) == 0 && scePthreadSetprio(target, 256) == 0;
+        if (pthread_kill(target, kSigDump) != 0) {
+            if (boosted)
+                scePthreadSetprio(target, priority);
             snprintf(line, sizeof(line), "-- %s: signal failed (thread gone?)\n", t.name);
             writeLine(fd, line);
             continue;
@@ -598,14 +609,17 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
         const timespec pause = {0, 1000000};
         for (int w = 0; w < 200 && !t.done.load(std::memory_order_acquire); w++)
             nanosleep(&pause, nullptr);
+        if (boosted)
+            scePthreadSetprio(target, priority);
         if (!t.done.load(std::memory_order_acquire)) {
-            snprintf(line, sizeof(line), "-- %s: no answer (signals blocked?)\n", t.name);
+            snprintf(line, sizeof(line), "-- %s (priority %d): no answer (signals blocked?)\n", t.name,
+                     priority);
             writeLine(fd, line);
             continue;
         }
         const bool in_eboot = t.rip >= text && t.rip < text + kTextWindow;
-        snprintf(line, sizeof(line), "-- %s (thread id %d): rip %s0x%llx\n", t.name, t.tid,
-                 in_eboot ? "elf " : "(system/JIT) ",
+        snprintf(line, sizeof(line), "-- %s (thread id %d, priority %d): rip %s0x%llx\n", t.name, t.tid,
+                 priority, in_eboot ? "elf " : "(system/JIT) ",
                  static_cast<unsigned long long>(in_eboot ? t.rip - text : t.rip));
         writeLine(fd, line);
         // in recompiled game code: which game function (the emulator's, Crema: PPCRecompiler.cpp)
@@ -639,6 +653,21 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
     if (ps4_hang_guest_threads)
         ps4_hang_guest_threads(fd);
     close(fd);
+}
+
+// Every watched thread whose name starts with `prefix` to `priority` (the freeze watch's test: do the
+// other threads run again with the emulated SPUs below them?). Returns how many.
+extern "C" int ps4_watched_set_prio(const char* prefix, int priority) {
+    const size_t length = strlen(prefix);
+    const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    int changed = 0;
+    for (int i = 0; i < count; i++) {
+        const pthread_t thread = g_watched[i].thread.load();
+        if (thread != pthread_t{} && strncmp(g_watched[i].name, prefix, length) == 0 &&
+            scePthreadSetprio(thread, priority) == 0)
+            changed++;
+    }
+    return changed;
 }
 
 // Per-thread CPU time for the monitor: busy threads (CPU thread 0, video thread 1) read their own
