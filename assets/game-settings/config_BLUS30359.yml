@@ -1,3 +1,4 @@
 Core:
   Max SPURS Threads: 4
   Accurate SPU Reservations: false
+  RSX FIFO Fetch Accuracy: Fast
