@@ -5217,10 +5217,10 @@ index 942bb7ebf..c7394085d 100644
  		{
  			return m_texture_upload_calls_this_frame;
 diff --git a/rpcs3/Emu/RSX/Core/RSXDisplay.h b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-index 6a04374e1..63f56d0a2 100644
+index 6a04374e1..16af833de 100644
 --- a/rpcs3/Emu/RSX/Core/RSXDisplay.h
 +++ b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-@@ -64,6 +64,14 @@ namespace rsx
+@@ -64,6 +64,18 @@ namespace rsx
  		u32 program_cache_lookups_total;
  		u32 program_cache_lookups_ellided;
  
@@ -5231,6 +5231,10 @@ index 6a04374e1..63f56d0a2 100644
 +		u32 texture_copies_ellided;
 +		u32 texture_flushes;
 +		u64 vertex_bytes;
++		u32 vp_analyses;   // vertex program ucode changes (RSXThread.cpp prefetch_vertex_program)
++		u32 vp_memo_hits;  // ... of them seen before (the program memo)
++		u32 fp_analyses;   // fragment program ucode changes
++		u32 fp_memo_hits;
 +
  		framebuffer_statistics_t framebuffer_stats;
  	};
@@ -5639,22 +5643,42 @@ index 8bdd3df5c..a60f4d885 100644
  				if (m_instance == nullptr)
  					m_instance = new fontmgr;
  
+diff --git a/rpcs3/Emu/RSX/Program/ProgramStateCache.h b/rpcs3/Emu/RSX/Program/ProgramStateCache.h
+index e1bdc8852..0134f1b48 100644
+--- a/rpcs3/Emu/RSX/Program/ProgramStateCache.h
++++ b/rpcs3/Emu/RSX/Program/ProgramStateCache.h
+@@ -130,6 +130,14 @@ namespace rsx
+ 		// Helper - optionally cache the fragment program if possible
+ 		static void cache_fragment_program(program_cache_hint_t* cache, const RSXFragmentProgram& ref, void* fragment_program);
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): the program memo (RSXThread.cpp) saves what a lookup put here
++		void* cached_vertex_program() const { return m_cached_vertex_program; }
++		void* cached_fragment_program() const { return m_cached_fragment_program; }
++		const RSXVertexProgram& cached_vp_properties() const { return m_cached_vp_properties; }
++		const RSXFragmentProgram& cached_fp_properties() const { return m_cached_fp_properties; }
++#endif
++
+ 	protected:
+ 		void* m_cached_fragment_program = nullptr;
+ 		void* m_cached_vertex_program = nullptr;
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..96172718d 100644
+index bc04cb611..1b00258b3 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
-@@ -18,6 +18,10 @@ using spu_rdata_t = std::byte[128];
+@@ -18,6 +18,11 @@ using spu_rdata_t = std::byte[128];
  extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
  extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
  
 +#ifdef __ORBIS__
 +bool ps4_rsx_idle_sleep(u64 us); // ps4/ps4_main.cpp
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 1 = fifo-batch off
 +#endif
 +
  namespace rsx
  {
  	namespace FIFO
-@@ -36,15 +40,19 @@ namespace rsx
+@@ -36,15 +41,19 @@ namespace rsx
  
  		void FIFO_control::sync_get() const
  		{
@@ -5681,7 +5705,7 @@ index bc04cb611..96172718d 100644
  		}
  
  		void FIFO_control::restore_state(u32 cmd, u32 count, u32 position)
-@@ -221,6 +229,7 @@ namespace rsx
+@@ -221,6 +230,7 @@ namespace rsx
  		void FIFO_control::set_get(u32 get, u32 spin_cmd)
  		{
  			invalidate_cache();
@@ -5689,7 +5713,7 @@ index bc04cb611..96172718d 100644
  
  			m_thread->last_code_jump = m_fifo_pos;
  
-@@ -312,11 +321,33 @@ namespace rsx
+@@ -312,11 +322,33 @@ namespace rsx
  				}
  				else
  				{
@@ -5723,7 +5747,7 @@ index bc04cb611..96172718d 100644
  
  					m_args_ptr += 4;
  					arg = vm::read32(m_args_ptr);
-@@ -393,6 +424,7 @@ namespace rsx
+@@ -393,6 +425,7 @@ namespace rsx
  			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
  			{
  				const u32 put = read_put();
@@ -5731,7 +5755,7 @@ index bc04cb611..96172718d 100644
  
  				if (put == m_fifo_pos)
  				{
-@@ -404,6 +436,10 @@ namespace rsx
+@@ -404,6 +437,10 @@ namespace rsx
  				if (const u32 addr = m_iotable->get_addr(m_fifo_pos); addr + 1)
  				{
  					m_cmd = vm::read32(addr);
@@ -5742,7 +5766,7 @@ index bc04cb611..96172718d 100644
  				}
  				else
  				{
-@@ -665,7 +701,9 @@ namespace rsx
+@@ -665,7 +702,9 @@ namespace rsx
  		}
  	}
  
@@ -5753,7 +5777,7 @@ index bc04cb611..96172718d 100644
  	{
  		FIFO::register_pair command;
  		fifo_ctrl->read(command);
-@@ -684,7 +722,7 @@ namespace rsx
+@@ -684,7 +723,7 @@ namespace rsx
  					performance_counters.state = FIFO::state::nop;
  				}
  
@@ -5762,7 +5786,7 @@ index bc04cb611..96172718d 100644
  			}
  			case FIFO::FIFO_EMPTY:
  			{
-@@ -695,21 +733,27 @@ namespace rsx
+@@ -695,21 +734,27 @@ namespace rsx
  				}
  				else
  				{
@@ -5793,7 +5817,7 @@ index bc04cb611..96172718d 100644
  			}
  			}
  
-@@ -738,7 +782,7 @@ namespace rsx
+@@ -738,7 +783,7 @@ namespace rsx
  
  				//rsx_log.warning("rsx jump(0x%x) #addr=0x%x, cmd=0x%x, get=0x%x, put=0x%x", offs, m_ioAddress + get, cmd, get, put);
  				fifo_ctrl->set_get(offs, cmd);
@@ -5802,7 +5826,7 @@ index bc04cb611..96172718d 100644
  			}
  			if ((cmd & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD)
  			{
-@@ -747,14 +791,14 @@ namespace rsx
+@@ -747,14 +792,14 @@ namespace rsx
  					// Only one layer is allowed in the call stack.
  					rsx_log.error("FIFO: CALL found inside a subroutine (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -5819,7 +5843,7 @@ index bc04cb611..96172718d 100644
  			}
  			if ((cmd & RSX_METHOD_RETURN_MASK) == RSX_METHOD_RETURN_CMD)
  			{
-@@ -762,7 +806,7 @@ namespace rsx
+@@ -762,7 +807,7 @@ namespace rsx
  				{
  					rsx_log.error("FIFO: RET found without corresponding CALL (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -5828,7 +5852,7 @@ index bc04cb611..96172718d 100644
  				}
  
  				// Optimize returning to another CALL
-@@ -778,14 +822,14 @@ namespace rsx
+@@ -778,14 +823,14 @@ namespace rsx
  							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
  							last_known_code_start = ctrl->get;
  							fifo_ret_addr += 4;
@@ -5845,7 +5869,7 @@ index bc04cb611..96172718d 100644
  			}
  
  			// If we reached here, this is likely an error
-@@ -910,6 +954,10 @@ namespace rsx
+@@ -910,6 +955,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
  
@@ -5856,7 +5880,7 @@ index bc04cb611..96172718d 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +978,26 @@ namespace rsx
+@@ -930,6 +979,26 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -5870,10 +5894,10 @@ index bc04cb611..96172718d 100644
 +		// line with PUT, which the PPU writes (and spins on while the FIFO is full): storing it after every
 +		// packet kept that line moving between the cores, and every packet paid a round of on_task and this
 +		// function's entry (Tekken 6: ~21% of the RSX thread in FIFO overhead, v02.25 profile)
-+		// /data/rpcs3/no-fifo-batch.txt: one packet per call as upstream (A/B tests)
-+		static const bool s_batch = !fs::is_file(fs::get_config_dir() + "no-fifo-batch.txt");
++		// "fifo-batch" off (no-fifo-batch.txt, remote rsx-opt): one packet per call as upstream
++		const bool batch = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 1);
 +
-+		for (u32 i = 0, n = s_batch ? 16 : 1; i < n && run_FIFO_packet(); i++)
++		for (u32 i = 0, n = batch ? 16 : 1; i < n && run_FIFO_packet(); i++)
 +		{
 +		}
 +#else
@@ -5952,22 +5976,126 @@ index 9c711e552..39186a6ef 100644
  			}
  
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..38717bcf8 100644
+index cae668571..e4c759972 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
-@@ -52,6 +52,11 @@ extern atomic_t<u32> g_lv2_preempts_taken;
+@@ -52,6 +52,100 @@ extern atomic_t<u32> g_lv2_preempts_taken;
  
  LOG_CHANNEL(perf_log, "PERF");
  
 +#ifdef __ORBIS__
 +void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats); // ps4/ps4_main.cpp
 +u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 4 = program-memo off
++
++// PS4 (rpcs3): shader analyses and lookups remembered - the program memo (v02.28). Every change of the
++// vertex or fragment program ucode was analysed again and then looked up by hashing and comparing the
++// whole ucode, also when it was a program seen a moment ago: Tekken 6 switches between its programs all
++// frame long (~8% of the RSX thread in those analyses and lookups, v02.25 profile). An entry keeps the
++// ucode it was made from and is used only when that ucode is back unchanged: the analysis is copied
++// instead of redone, and the compiled program the last lookup found goes into the program cache hint
++// (which RPCS3 itself uses while only the state changes) if the state is the one it was found with.
++namespace
++{
++	struct ps4_vp_memo_entry
++	{
++		u32 entry = umax;       // transform program start
++		u32 first = 0;          // the instructions the analysis read: [first, first + count)
++		u32 count = 0;
++		u64 last_used = 0;
++		std::vector<u32> ucode; // transform_program[first * 4, (first + count) * 4) when made
++
++		// what the analysis made
++		program_hash_util::vertex_program_utils::vertex_program_metadata meta{};
++		std::vector<u32> data;
++		std::set<u32> jump_table;
++		bit_set<rsx::max_vertex_program_instructions> instruction_mask{};
++
++		// the compiled program a lookup found, and the state it was looked up with
++		void* program = nullptr;
++		u32 output_mask = 0;
++		u32 ctrl = 0;
++		rsx::vertex_program_texture_state texture_state{};
++	};
++
++	struct ps4_fp_memo_entry
++	{
++		u32 address = umax;          // the program block (the program may start a few slots in)
++		u64 last_used = 0;
++		std::vector<v128> ucode;     // the block's 16-byte slots to the program's end, when made
++		std::vector<u8> is_constant; // slots holding constants (not compared: games rewrite them)
++
++		program_hash_util::fragment_program_utils::fragment_program_metadata meta{};
++
++		void* program = nullptr;
++		u32 ucode_length = 0;
++		u32 ctrl = 0;
++		u32 texcoord_control_mask = 0;
++		u32 mrt_buffers_count = 0;
++		bool two_sided_lighting = false;
++		rsx::fragment_program_texture_state texture_state{};
++	};
++
++	// 64 sets of 4 entries
++	constexpr u32 c_memo_ways = 4;
++	std::array<ps4_vp_memo_entry, 256> s_vp_memo;
++	std::array<ps4_fp_memo_entry, 256> s_fp_memo;
++	u64 s_memo_clock = 0;
++	ps4_vp_memo_entry* s_vp_current = nullptr; // the entry current_vertex_program was made from
++	ps4_fp_memo_entry* s_fp_current = nullptr;
++
++	bool ps4_program_memo_on()
++	{
++		return !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 4);
++	}
++
++	template <typename T, usz N>
++	T* ps4_memo_set(std::array<T, N>& memo, u64 key)
++	{
++		key ^= key >> 31;
++		key *= 0xbf58476d1ce4e5b9ull;
++		key ^= key >> 29;
++		return &memo[(key % (N / c_memo_ways)) * c_memo_ways];
++	}
++
++	// The entry of a set not used for longer
++	template <typename T>
++	T* ps4_memo_victim(T* set)
++	{
++		T* victim = set;
++
++		for (u32 w = 1; w < c_memo_ways; w++)
++		{
++			if (set[w].last_used < victim->last_used)
++			{
++				victim = &set[w];
++			}
++		}
++
++		return victim;
++	}
++}
 +#endif
 +
  template <>
  bool serialize<rsx::rsx_state>(utils::serial& ar, rsx::rsx_state& o)
  {
-@@ -1254,8 +1259,23 @@ namespace rsx
+@@ -1074,6 +1168,14 @@ namespace rsx
+ 
+ 	void thread::on_task()
+ 	{
++#ifdef __ORBIS__
++		// The program memo points into this renderer's program cache
++		for (auto& e : s_vp_memo) e = {};
++		for (auto& e : s_fp_memo) e = {};
++		s_vp_current = nullptr;
++		s_fp_current = nullptr;
++#endif
++
+ 		g_tls_log_prefix = []
+ 		{
+ 			const auto rsx = get_current_renderer();
+@@ -1254,8 +1356,23 @@ namespace rsx
  		} join_vblank_obj{};
  
  		// Raise priority above other threads
@@ -5991,7 +6119,245 @@ index cae668571..38717bcf8 100644
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  		{
  			thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -3395,6 +3415,20 @@ namespace rsx
+@@ -2181,8 +2298,75 @@ namespace rsx
+ 		const auto [program_offset, program_location] = method_registers.shader_program_address();
+ 		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
+ 
++#ifdef __ORBIS__
++		const u32 program_address = rsx::get_address(program_offset, program_location);
++		auto data_ptr = vm::base(program_address);
++
++		// The program memo: an entry made from this program block when its instructions were the same
++		const bool memo_on = ps4_program_memo_on();
++		ps4_fp_memo_entry* memo = nullptr;
++		ps4_fp_memo_entry* const set = memo_on ? ps4_memo_set(s_fp_memo, program_address) : nullptr;
++		m_frame_stats.fp_analyses++;
++
++		for (u32 w = 0; memo_on && w < c_memo_ways && !memo; w++)
++		{
++			const auto& e = set[w];
++			bool same = e.address == program_address && !e.ucode.empty();
++
++			for (usz i = 0; same && i < e.ucode.size(); i++)
++			{
++				same = e.is_constant[i] || !(v128::loadu(data_ptr, i)._u ^ e.ucode[i]._u);
++			}
++
++			if (same)
++			{
++				memo = &set[w];
++			}
++		}
++
++		if (memo)
++		{
++			current_fp_metadata = memo->meta;
++			m_frame_stats.fp_memo_hits++;
++		}
++		else
++		{
++			current_fp_metadata = program_hash_util::fragment_program_utils::analyse_fragment_program(data_ptr);
++		}
++
++		if (const u32 slots = (current_fp_metadata.program_start_offset + current_fp_metadata.program_ucode_length) / 16;
++			memo_on && !memo && slots)
++		{
++			// Remember it in place of the entry not used for longer. Constant slots as the analysis skips them:
++			// the one after each instruction that reads a constant
++			memo = ps4_memo_victim(set);
++			memo->address = program_address;
++			memo->ucode.resize(slots);
++			std::memcpy(memo->ucode.data(), data_ptr, slots * 16);
++			memo->is_constant.assign(slots, 0);
++
++			for (u32 i = current_fp_metadata.program_start_offset / 16; i < slots; i++)
++			{
++				if (program_hash_util::fragment_program_utils::is_any_src_constant(memo->ucode[i]) && i + 1 < slots)
++				{
++					memo->is_constant[++i] = 1;
++				}
++			}
++
++			memo->meta = current_fp_metadata;
++			memo->program = nullptr;
++		}
++
++		if (memo)
++		{
++			memo->last_used = ++s_memo_clock;
++		}
++
++		s_fp_current = memo;
++#else
+ 		auto data_ptr = vm::base(rsx::get_address(program_offset, program_location));
+ 		current_fp_metadata = program_hash_util::fragment_program_utils::analyse_fragment_program(data_ptr);
++#endif
+ 
+ 		current_fragment_program.data = (static_cast<u8*>(data_ptr) + current_fp_metadata.program_start_offset);
+ 		current_fragment_program.offset = program_offset + current_fp_metadata.program_start_offset;
+@@ -2191,6 +2375,21 @@ namespace rsx
+ 		current_fragment_program.texture_state.import(current_fp_texture_state, current_fp_metadata.referenced_textures_mask);
+ 		current_fragment_program.valid = true;
+ 
++#ifdef __ORBIS__
++		// The compiled program found for this ucode last time, if the state is the same: no search. The state may
++		// still change before the lookup - get_current_fragment_program checks the hint against it then
++		if (memo && memo->program &&
++			memo->ucode_length == current_fragment_program.ucode_length &&
++			memo->ctrl == current_fragment_program.ctrl &&
++			memo->texture_state == current_fragment_program.texture_state &&
++			memo->texcoord_control_mask == current_fragment_program.texcoord_control_mask &&
++			memo->two_sided_lighting == current_fragment_program.two_sided_lighting &&
++			memo->mrt_buffers_count == current_fragment_program.mrt_buffers_count)
++		{
++			program_cache_hint_t::cache_fragment_program(&m_program_cache_hint, current_fragment_program, memo->program);
++		}
++#endif
++
+ 		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_state_dirty))
+ 		{
+ 			// Verify current texture state is valid
+@@ -2231,15 +2430,107 @@ namespace rsx
+ 		current_vertex_program.data.reserve(512 * 4);
+ 		current_vertex_program.jump_table.clear();
+ 
++#ifdef __ORBIS__
++		// The program memo: an entry made from this entry point when the instructions the analysis read were
++		// the same. Its set: the entry point and the first 2 instructions there (games often load every
++		// program at the same address)
++		const auto& xform = method_registers.transform_program;
++		const bool memo_on = ps4_program_memo_on();
++		ps4_vp_memo_entry* memo = nullptr;
++		ps4_vp_memo_entry* set = nullptr;
++		m_frame_stats.vp_analyses++;
++
++		if (memo_on)
++		{
++			u64 key = transform_program_start;
++
++			for (u32 i = transform_program_start * 4, k = 0; k < 8 && i + k < xform.size(); k++)
++			{
++				key = (key ^ xform[i + k]) * 0x100000001b3ull;
++			}
++
++			set = ps4_memo_set(s_vp_memo, key);
++
++			for (u32 w = 0; w < c_memo_ways && !memo; w++)
++			{
++				const auto& e = set[w];
++
++				if (e.entry == transform_program_start && e.count &&
++					std::memcmp(e.ucode.data(), &xform[e.first * 4], e.count * 16) == 0)
++				{
++					memo = &set[w];
++				}
++			}
++		}
++
++		if (memo)
++		{
++			// What analyse_vertex_program makes of the same instructions
++			current_vertex_program.data = memo->data;
++			current_vertex_program.jump_table = memo->jump_table;
++			current_vertex_program.instruction_mask = memo->instruction_mask;
++			current_vertex_program.base_address = memo->first;
++			current_vertex_program.entry = transform_program_start;
++			current_vp_metadata = memo->meta;
++			m_frame_stats.vp_memo_hits++;
++		}
++		else
++		{
++			current_vp_metadata = program_hash_util::vertex_program_utils::analyse_vertex_program
++			(
++				method_registers.transform_program.data(),  // Input raw block
++				transform_program_start,                    // Address of entry point
++				current_vertex_program                      // [out] Program object
++			);
++
++			const u32 first = current_vertex_program.base_address;
++			const u32 count = ::size32(current_vertex_program.data) / 4;
++
++			if (memo_on && count && (first + count) * 4 <= xform.size())
++			{
++				// Remember it in place of the entry not used for longer
++				memo = ps4_memo_victim(set);
++				memo->entry = transform_program_start;
++				memo->first = first;
++				memo->count = count;
++				memo->ucode.assign(&xform[first * 4], &xform[first * 4] + count * 4);
++				memo->meta = current_vp_metadata;
++				memo->data = current_vertex_program.data;
++				memo->jump_table = current_vertex_program.jump_table;
++				memo->instruction_mask = current_vertex_program.instruction_mask;
++				memo->program = nullptr;
++			}
++		}
++
++		if (memo)
++		{
++			memo->last_used = ++s_memo_clock;
++		}
++
++		s_vp_current = memo;
++#else
+ 		current_vp_metadata = program_hash_util::vertex_program_utils::analyse_vertex_program
+ 		(
+ 			method_registers.transform_program.data(),  // Input raw block
+ 			transform_program_start,                    // Address of entry point
+ 			current_vertex_program                      // [out] Program object
+ 		);
++#endif
+ 
+ 		current_vertex_program.texture_state.import(current_vp_texture_state, current_vp_metadata.referenced_textures_mask);
+ 
++#ifdef __ORBIS__
++		// The compiled program found for this ucode last time, if the state is the same: no search. The state may
++		// still change before the lookup - get_current_vertex_program checks the hint against it then
++		if (memo && memo->program &&
++			memo->output_mask == current_vertex_program.output_mask &&
++			memo->ctrl == current_vertex_program.ctrl &&
++			memo->texture_state == current_vertex_program.texture_state)
++		{
++			program_cache_hint_t::cache_vertex_program(&m_program_cache_hint, current_vertex_program, memo->program);
++		}
++#endif
++
+ 		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_state_dirty))
+ 		{
+ 			// Verify current texture state is valid
+@@ -2258,6 +2549,31 @@ namespace rsx
+ 
+ 	void thread::analyse_current_rsx_pipeline()
+ 	{
++#ifdef __ORBIS__
++		// The program memo: what the last lookup found for the current ucode (the hint holds it now), for when
++		// this ucode comes back
++		if (s_vp_current && m_program_cache_hint.has_vertex_program())
++		{
++			const auto& p = m_program_cache_hint.cached_vp_properties();
++			s_vp_current->program = m_program_cache_hint.cached_vertex_program();
++			s_vp_current->output_mask = p.output_mask;
++			s_vp_current->ctrl = p.ctrl;
++			s_vp_current->texture_state = p.texture_state;
++		}
++
++		if (s_fp_current && m_program_cache_hint.has_fragment_program())
++		{
++			const auto& p = m_program_cache_hint.cached_fp_properties();
++			s_fp_current->program = m_program_cache_hint.cached_fragment_program();
++			s_fp_current->ucode_length = p.ucode_length;
++			s_fp_current->ctrl = p.ctrl;
++			s_fp_current->texture_state = p.texture_state;
++			s_fp_current->texcoord_control_mask = p.texcoord_control_mask;
++			s_fp_current->two_sided_lighting = p.two_sided_lighting;
++			s_fp_current->mrt_buffers_count = p.mrt_buffers_count;
++		}
++#endif
++
+ 		m_program_cache_hint.invalidate(m_graphics_state.load());
+ 
+ 		if (u32 export_ctrl = get_fragment_program_export_config();
+@@ -3395,6 +3711,20 @@ namespace rsx
  		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
  		rsx::mm_flush_lazy();
  
@@ -6012,7 +6378,7 @@ index cae668571..38717bcf8 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
-@@ -3498,9 +3532,19 @@ namespace rsx
+@@ -3498,9 +3828,19 @@ namespace rsx
  			thread_ctrl::wait_for(30'000);
  		}
  
@@ -6045,10 +6411,10 @@ index ea0742bbd..bb029557b 100644
  	public:
  		thread(const thread&) = delete;
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-index 0f387462b..39c794fe1 100644
+index 0f387462b..3a89a2718 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-@@ -9,6 +9,63 @@
+@@ -9,6 +9,64 @@
  #include "vkutils/chip_class.h"
  #include <vulkan/vulkan_core.h>
  
@@ -6060,6 +6426,7 @@ index 0f387462b..39c794fe1 100644
 +// m_samplers_dirty and no memory was evicted - the trust RPCS3 itself puts in a slot whose registers
 +// did not change. Render targets read as textures keep the normal path (they expire when drawn to).
 +atomic_t<u32> g_ps4_vram_pressure_events{0}; // VKGSRender::on_vram_exhausted
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 2 = texture-memo off
 +
 +namespace
 +{
@@ -6112,17 +6479,17 @@ index 0f387462b..39c794fe1 100644
  namespace vk
  {
  	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
-@@ -290,6 +347,19 @@ void VKGSRender::load_texture_env()
+@@ -290,6 +348,19 @@ void VKGSRender::load_texture_env()
  
  	std::lock_guard lock(m_sampler_mutex);
  
 +#ifdef __ORBIS__
 +	// Something invalidated since the last draw, or memory evicted: forget the remembered lookups.
-+	// /data/rpcs3/no-texture-memo.txt: always look up (A/B tests)
-+	static const bool s_memo_on = !fs::is_file(fs::get_config_dir() + "no-texture-memo.txt");
++	// "texture-memo" off (no-texture-memo.txt, remote rsx-opt): always look up
++	const bool memo_on = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 2);
 +	auto& memo = s_ps4_texture_memo;
 +
-+	if (m_samplers_dirty || g_ps4_vram_pressure_events != memo.pressure_seen || !s_memo_on)
++	if (m_samplers_dirty || g_ps4_vram_pressure_events != memo.pressure_seen || !memo_on)
 +	{
 +		memo.epoch++;
 +		memo.pressure_seen = g_ps4_vram_pressure_events;
@@ -6132,7 +6499,7 @@ index 0f387462b..39c794fe1 100644
  	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
  	{
  		if (!(textures_ref & 1))
-@@ -322,7 +392,36 @@ void VKGSRender::load_texture_env()
+@@ -322,7 +393,36 @@ void VKGSRender::load_texture_env()
  			continue;
  		}
  
@@ -6151,7 +6518,7 @@ index 0f387462b..39c794fe1 100644
 +
 +			// Plain textures from the cache only: render targets read as textures expire when drawn to,
 +			// deferred copies are made for one draw
-+			if (sampler_state->upload_context == rsx::texture_upload_context::shader_read &&
++			if (memo_on && sampler_state->upload_context == rsx::texture_upload_context::shader_read &&
 +				sampler_state->image_handle &&
 +				sampler_state->external_subresource_desc.op == rsx::deferred_request_command::nop &&
 +				!sampler_state->is_cyclic_reference &&
@@ -6170,7 +6537,7 @@ index 0f387462b..39c794fe1 100644
  		{
  			continue;
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..36a200e3c 100644
+index 929b70d9c..745cce8fe 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 @@ -1029,6 +1029,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
@@ -6186,6 +6553,16 @@ index 929b70d9c..36a200e3c 100644
  	bool texture_cache_relieved = false;
  	if (severity >= rsx::problem_severity::fatal)
  	{
+@@ -1891,7 +1897,9 @@ bool VKGSRender::load_program()
+ 	{
+ 		vk::enter_uninterruptible();
+ 
++#ifndef __ORBIS__ // PS4 (rpcs3): counted always, for the perf monitor's "rsx work:" line
+ 		if (g_cfg.video.debug_overlay)
++#endif
+ 		{
+ 			m_frame_stats.program_cache_lookups_total += 2;
+ 			if (m_program_cache_hint.has_fragment_program())
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 index 5621c6519..ec468c672 100644
 --- a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
@@ -10960,10 +11337,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..d86d4850b
+index 000000000..b99ba7d7c
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2076 @@
+@@ -0,0 +1,2147 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -11063,6 +11440,7 @@ index 000000000..d86d4850b
 +		u64 setup_us, vertex_us, textures_us, exec_us, flip_us, submits;
 +		u64 fifo_commands, texture_lookups, texture_cpu_uploads, texture_copies_ellided, texture_flushes, vertex_bytes;
 +		u64 vertex_cache_requests, vertex_cache_misses, program_lookups, program_lookups_ellided;
++		u64 vp_analyses, vp_memo_hits, fp_analyses, fp_memo_hits;
 +	};
 +
 +	std::mutex s_frame_mutex;
@@ -11099,6 +11477,10 @@ index 000000000..d86d4850b
 +	s_frames.vertex_cache_misses += stats.vertex_cache_miss_count;
 +	s_frames.program_lookups += stats.program_cache_lookups_total;
 +	s_frames.program_lookups_ellided += stats.program_cache_lookups_ellided;
++	s_frames.vp_analyses += stats.vp_analyses;
++	s_frames.vp_memo_hits += stats.vp_memo_hits;
++	s_frames.fp_analyses += stats.fp_analyses;
++	s_frames.fp_memo_hits += stats.fp_memo_hits;
 +}
 +
 +// rpcs3/ps4/ps4_watchdog.cpp: 1 = main() reached, 2 = emulation running
@@ -11179,6 +11561,40 @@ index 000000000..d86d4850b
 +extern atomic_t<bool> g_user_asked_for_screenshot;
 +extern atomic_t<bool> g_user_asked_for_frame_capture;
 +atomic_t<bool> g_ps4_spurs_upstream{false}; // Emu/Cell/SPUThread.cpp
++
++// RSX thread optimizations that can be switched off - to measure each one while a game runs, and for
++// games one might break: /data/rpcs3/no-<name>.txt at start, remote "rsx-opt <name> on|off" (v02.28)
++std::atomic<u32> g_ps4_rsx_off{0};
++
++struct ps4_rsx_opt
++{
++	const char* name;
++	u32 bit;
++};
++
++static constexpr ps4_rsx_opt c_ps4_rsx_opts[] =
++{
++	{"fifo-batch", 1},   // Emu/RSX/RSXFIFO.cpp: up to 16 FIFO packets per run_FIFO call
++	{"texture-memo", 2}, // Emu/RSX/VK/VKDraw.cpp: texture lookups remembered within a frame
++	{"program-memo", 4}, // Emu/RSX/RSXThread.cpp: shader analyses and lookups remembered
++};
++
++// "texture-memo,program-memo": the optimizations switched off now
++static std::string ps4_rsx_opts_off()
++{
++	std::string off;
++
++	for (const auto& opt : c_ps4_rsx_opts)
++	{
++		if (g_ps4_rsx_off & opt.bit)
++		{
++			off += off.empty() ? "" : ",";
++			off += opt.name;
++		}
++	}
++
++	return off;
++}
 +
 +// logs::listener::sync_all, for at most `ms`: the log writer got no core while the emulation's
 +// threads spun, and remote control's "boot" waited for it forever (Tekken 6's freeze, v02.21)
@@ -12354,6 +12770,7 @@ index 000000000..d86d4850b
 +	//   capture            record the next frame's RSX commands (captures/, replays in RPCS3 on a PC)
 +	//   wait <ms>          wait
 +	//   log <text>         a line in boot-trace.log
++	//   rsx-opt <name> on|off  switch an RSX thread optimization (fifo-batch, texture-memo, program-memo)
 +	void run_remote_line(const std::string& line)
 +	{
 +		const std::vector<std::string> t = fmt::split(line, {" ", "\t"});
@@ -12461,6 +12878,23 @@ index 000000000..d86d4850b
 +		else if (cmd == "log")
 +		{
 +			// already in the trace line above
++		}
++		else if (cmd == "rsx-opt" && t.size() >= 3)
++		{
++			const auto opt = std::find_if(std::begin(c_ps4_rsx_opts), std::end(c_ps4_rsx_opts), [&](const ps4_rsx_opt& o) { return t[1] == o.name; });
++
++			if (opt == std::end(c_ps4_rsx_opts))
++			{
++				ps4_trace("remote: unknown RSX optimization '%s'", t[1].c_str());
++			}
++			else if (t[2] == "off")
++			{
++				g_ps4_rsx_off |= opt->bit;
++			}
++			else
++			{
++				g_ps4_rsx_off &= ~opt->bit;
++			}
 +		}
 +		else
 +		{
@@ -12682,12 +13116,17 @@ index 000000000..d86d4850b
 +							g_ps4_vram_used.load() >> 20, static_cast<u32>(g_cfg.video.vk.vram_allocation_limit.get() * 6 / 10));
 +
 +						// what that time was spent on: FIFO commands decoded, texture cache lookups (and how many
-+						// textures came from the CPU), vertex bytes copied, shader program lookups
++						// textures came from the CPU), vertex bytes copied, shader program lookups (2 per pipeline:
++						// vertex and fragment; "from the hint": no search), shader ucode changes (and how many
++						// the program memo knew), and the optimizations switched off (remote rsx-opt)
 +						const double f = w.frames;
-+						ps4_trace("rsx work: per frame %.0f FIFO commands | %.1f texture lookups, %.1f uploaded from the CPU, %.1f copies avoided, %.1f flushes | vertex data %.0f KiB, cache hits %.0f of %.0f | program lookups %.0f, %.0f skipped",
++						const std::string off = ps4_rsx_opts_off();
++						ps4_trace("rsx work: per frame %.0f FIFO commands | %.1f texture lookups, %.1f uploaded from the CPU, %.1f copies avoided, %.1f flushes | vertex data %.0f KiB, cache hits %.0f of %.0f | program lookups %.0f, %.0f from the hint | ucode changes: vertex %.0f (%.0f known), fragment %.0f (%.0f known)%s%s",
 +							w.fifo_commands / f, w.texture_lookups / f, w.texture_cpu_uploads / f, w.texture_copies_ellided / f,
 +							w.texture_flushes / f, w.vertex_bytes / 1024. / f, (w.vertex_cache_requests - w.vertex_cache_misses) / f,
-+							w.vertex_cache_requests / f, w.program_lookups / f, w.program_lookups_ellided / f);
++							w.vertex_cache_requests / f, w.program_lookups / f, w.program_lookups_ellided / f,
++							w.vp_analyses / f, w.vp_memo_hits / f, w.fp_analyses / f, w.fp_memo_hits / f,
++							off.empty() ? "" : " | off: ", off.c_str());
 +					}
 +				}
 +
@@ -12857,6 +13296,15 @@ index 000000000..d86d4850b
 +{
 +	g_ps4_boot_stage = 1;
 +	ps4_trace("main");
++
++	for (const auto& opt : c_ps4_rsx_opts)
++	{
++		if (fs::is_file(ps4::c_data_root + "/no-" + opt.name + ".txt"))
++		{
++			g_ps4_rsx_off |= opt.bit;
++			ps4_trace("rsx: %s off (no-%s.txt)", opt.name, opt.name);
++		}
++	}
 +
 +	// /data/rpcs3/mesa-env.txt: "NAME=value" lines put in the environment before Vulkan starts - Mesa/RADV
 +	// options (RADV_DEBUG=nofastclears: no fast-clear eliminate passes recorded when render targets are
