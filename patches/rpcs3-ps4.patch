@@ -11430,10 +11430,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..476568a51
+index 000000000..928c37a06
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2149 @@
+@@ -0,0 +1,2228 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -11672,6 +11672,40 @@ index 000000000..476568a51
 +	{"program-memo", 4}, // Emu/RSX/RSXThread.cpp: shader analyses and lookups remembered
 +	{"offload-poll", 8}, // Emu/RSX/RSXOffload.cpp: the Multithreaded RSX offloader stays awake 2 ms
 +};
++
++// A setting by its path in config.yml ("Video/Strict Rendering Mode"), or nullptr
++static cfg::_base* ps4_cfg_find(std::string_view path)
++{
++	cfg::_base* cur = &g_cfg;
++
++	for (const std::string& part : fmt::split(path, {"/"}))
++	{
++		if (cur->get_type() != cfg::type::node)
++		{
++			return nullptr;
++		}
++
++		cfg::_base* next = nullptr;
++
++		for (cfg::_base* child : static_cast<cfg::node*>(cur)->get_nodes())
++		{
++			if (child->get_name() == part)
++			{
++				next = child;
++				break;
++			}
++		}
++
++		if (!next)
++		{
++			return nullptr;
++		}
++
++		cur = next;
++	}
++
++	return cur;
++}
 +
 +// "texture-memo,program-memo": the optimizations switched off now
 +static std::string ps4_rsx_opts_off()
@@ -12866,6 +12900,10 @@ index 000000000..476568a51
 +	//   log <text>         a line in boot-trace.log
 +	//   rsx-opt <name> on|off  switch an RSX thread optimization (fifo-batch, texture-memo, program-memo,
 +	//                      offload-poll)
++	//   cfg <path> [= <value>]  show or change a setting while the game runs, path as in config.yml
++	//                      ("cfg Video/Strict Rendering Mode = true"); not saved. Settings read only at
++	//                      boot need a restart (custom_configs/)
++	// boot-direct also replays RSX captures (captures/*.rrc.gz): the frame over and over
 +	void run_remote_line(const std::string& line)
 +	{
 +		const std::vector<std::string> t = fmt::split(line, {" ", "\t"});
@@ -12973,6 +13011,31 @@ index 000000000..476568a51
 +		else if (cmd == "log")
 +		{
 +			// already in the trace line above
++		}
++		else if (cmd == "cfg" && t.size() >= 2)
++		{
++			std::string path = line.substr(line.find(' ') + 1);
++			std::string value;
++			const bool set = path.find(" = ") != umax;
++
++			if (set)
++			{
++				value = path.substr(path.find(" = ") + 3);
++				path = path.substr(0, path.find(" = "));
++			}
++
++			if (cfg::_base* setting = ps4_cfg_find(path); !setting)
++			{
++				ps4_trace("cfg: no setting '%s'", path.c_str());
++			}
++			else if (set && !setting->from_string(value))
++			{
++				ps4_trace("cfg: '%s' not accepted for %s (now %s)", value.c_str(), path.c_str(), setting->to_string().c_str());
++			}
++			else
++			{
++				ps4_trace("cfg: %s = %s", path.c_str(), setting->to_string().c_str());
++			}
 +		}
 +		else if (cmd == "rsx-opt" && t.size() >= 3)
 +		{
@@ -13503,6 +13566,22 @@ index 000000000..476568a51
 +	{
 +		queue_main_call([target]()
 +		{
++			// An RSX capture (remote "capture" made it): replayed over and over, to look into rendering
++			// problems without the game (a PC replays the same file in RPCS3)
++			if (const std::string lower = fmt::to_lower(target);
++				lower.ends_with(".rrc") || lower.ends_with(".rrc.gz") || lower.ends_with(".rrc.zst"))
++			{
++				ps4_trace("replaying RSX capture %s (boot-direct)", target.c_str());
++
++				if (!Emu.BootRsxCapture(target))
++				{
++					ps4_trace("replaying %s failed (see RPCS3.log)", target.c_str());
++					Emu.BootBigPictureMode();
++				}
++
++				return;
++			}
++
 +			ps4_trace("booting %s directly (boot-direct)", target.c_str());
 +			Emu.SetForceBoot(true);
 +			if (const game_boot_result error = Emu.BootGame(target, "", false, cfg_mode::custom, ""); error != game_boot_result::no_errors)
