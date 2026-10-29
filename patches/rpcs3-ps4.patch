@@ -5650,10 +5650,23 @@ index 8bdd3df5c..a60f4d885 100644
  					m_instance = new fontmgr;
  
 diff --git a/rpcs3/Emu/RSX/Program/ProgramStateCache.h b/rpcs3/Emu/RSX/Program/ProgramStateCache.h
-index e1bdc8852..0134f1b48 100644
+index e1bdc8852..54d6db826 100644
 --- a/rpcs3/Emu/RSX/Program/ProgramStateCache.h
 +++ b/rpcs3/Emu/RSX/Program/ProgramStateCache.h
-@@ -130,6 +130,14 @@ namespace rsx
+@@ -12,6 +12,12 @@
+ #include <span>
+ #include <unordered_map>
+ 
++#ifdef __ORBIS__
++#include <array>
++#include <atomic>
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 16 = pipeline-memo off
++#endif
++
+ enum class SHADER_TYPE
+ {
+ 	SHADER_TYPE_VERTEX,
+@@ -130,6 +136,14 @@ namespace rsx
  		// Helper - optionally cache the fragment program if possible
  		static void cache_fragment_program(program_cache_hint_t* cache, const RSXFragmentProgram& ref, void* fragment_program);
  
@@ -5668,6 +5681,102 @@ index e1bdc8852..0134f1b48 100644
  	protected:
  		void* m_cached_fragment_program = nullptr;
  		void* m_cached_vertex_program = nullptr;
+@@ -215,6 +229,50 @@ protected:
+ 
+ 	decompiler_callback_t notify_pipeline_compiled;
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3): pipelines found recently, by program ids and properties (v02.32). A lookup hashed all of
++	// the properties (~400 bytes, FNV word by word: a multiply chain) and searched the map for every program
++	// or state change - Tekken 6 changes its programs on nearly every draw (get_graphics_pipeline ~3% of the
++	// RSX thread). An entry is used only when ids and properties are equal, as the map compares them; the
++	// pipeline objects live until clear(). The RSX thread only: it passes the cache hint, the shader cache
++	// loader's threads do not
++	struct ps4_pipe_memo_entry
++	{
++		u32 vertex_program_id = umax;
++		u32 fragment_program_id = umax;
++		pipeline_properties properties{};
++		pipeline_type* pipeline = nullptr;
++	};
++
++	std::array<ps4_pipe_memo_entry, 128> m_ps4_pipe_memo{};
++
++	static u32 ps4_pipe_memo_slot(u32 vp_id, u32 fp_id, const pipeline_properties& props)
++	{
++		// What vk::pipeline_props::operator== compares, cheaply (rotate and xor) - not cs.pAttachments, which
++		// points into each copy (the PS4 builds the Vulkan backend only)
++		const auto& s = props.state;
++		u64 h = ((u64{vp_id} << 32 | fp_id) * 0x9e3779b97f4a7c15ull) ^ props.renderpass_key;
++
++		const auto mix = [&h](const void* p, usz size)
++		{
++			for (usz i = 0; i + 8 <= size; i += 8)
++			{
++				u64 v;
++				std::memcpy(&v, static_cast<const u8*>(p) + i, 8);
++				h = std::rotl(h, 7) ^ v;
++			}
++		};
++
++		mix(&s.ia, sizeof(s.ia));
++		mix(&s.rs, sizeof(s.rs));
++		mix(&s.ds, sizeof(s.ds));
++		mix(s.att_state, std::min<usz>(s.cs.attachmentCount, std::size(s.att_state)) * sizeof(s.att_state[0]));
++		h = std::rotl(h, 7) ^ (u64{s.cs.attachmentCount} << 32 | static_cast<u32>(s.cs.logicOp));
++
++		return static_cast<u32>((h * 0x9e3779b97f4a7c15ull) >> 57); // 0-127
++	}
++#endif
++
+ 	vertex_program_type __null_vertex_program;
+ 	fragment_program_type __null_fragment_program;
+ 	pipeline_storage_type __null_pipeline_handle;
+@@ -374,10 +432,35 @@ public:
+ 			// There is a high chance the pipeline object was compiled if the two shaders already existed before
+ 			backend_traits::validate_pipeline_properties(vertex_program, fragment_program, pipeline_properties);
+ 
++#ifdef __ORBIS__
++			ps4_pipe_memo_entry* memo = nullptr;
++
++			if (cache_hint && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 16))
++			{
++				memo = &m_ps4_pipe_memo[ps4_pipe_memo_slot(key.vertex_program_id, key.fragment_program_id, key.properties)];
++
++				if (memo->pipeline && memo->vertex_program_id == key.vertex_program_id &&
++					memo->fragment_program_id == key.fragment_program_id && memo->properties == key.properties)
++				{
++					m_cache_miss_flag = false;
++					return { memo->pipeline, &vertex_program, &fragment_program };
++				}
++			}
++#endif
++
+ 			reader_lock lock(m_pipeline_mutex);
+ 			if (const auto I = m_storage.find(key); I != m_storage.end())
+ 			{
+ 				m_cache_miss_flag = (I->second == __null_pipeline_handle);
++#ifdef __ORBIS__
++				if (memo && I->second.get())
++				{
++					memo->vertex_program_id = key.vertex_program_id;
++					memo->fragment_program_id = key.fragment_program_id;
++					memo->properties = key.properties;
++					memo->pipeline = I->second.get();
++				}
++#endif
+ 				return { I->second.get(), &vertex_program, &fragment_program };
+ 			}
+ 		}
+@@ -466,5 +549,8 @@ public:
+ 		m_fragment_shader_cache.clear();
+ 		m_vertex_shader_cache.clear();
+ 		m_storage.clear();
++#ifdef __ORBIS__
++		m_ps4_pipe_memo = {};
++#endif
+ 	}
+ };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
 index bc04cb611..1b00258b3 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
@@ -6093,7 +6202,7 @@ index 9c711e552..333cc74bc 100644
  
  	// Synchronization
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..e4c759972 100644
+index cae668571..56e13913a 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
 @@ -52,6 +52,100 @@ extern atomic_t<u32> g_lv2_preempts_taken;
@@ -6101,7 +6210,7 @@ index cae668571..e4c759972 100644
  LOG_CHANNEL(perf_log, "PERF");
  
 +#ifdef __ORBIS__
-+void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats); // ps4/ps4_main.cpp
++void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats, bool timed); // ps4/ps4_main.cpp
 +u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 4 = program-memo off
 +
@@ -6495,20 +6604,23 @@ index cae668571..e4c759972 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
-@@ -3498,9 +3828,19 @@ namespace rsx
+@@ -3498,9 +3828,22 @@ namespace rsx
  			thread_ctrl::wait_for(30'000);
  		}
  
 +#ifdef __ORBIS__
 +		// PS4 (rpcs3): each frame's draw count and timings for the perf monitor's "rsx:" line - a frame with
 +		// far fewer draws than the others is one the game lost (Sonic the Hedgehog's flicker)
-+		::ps4_rsx_frame_stats(m_frame_stats);
++		::ps4_rsx_frame_stats(m_frame_stats, m_profiler.enabled);
 +#endif
 +
  		// Reset current stats
  		m_frame_stats = {};
 +#ifdef __ORBIS__
-+		m_profiler.enabled = true; // the "rsx:" line's timings (rdtsc reads: cheap)
++		// The "rsx:" line's timings from every 4th frame: each timing reads the TSC (~40 cycles on the Jaguar)
++		// and a draw takes ~8 of them (get_system_time 1.35% of the RSX thread, v02.31 profile)
++		static u32 s_timed_frame = 0;
++		m_profiler.enabled = (++s_timed_frame & 3) == 0;
 +#else
  		m_profiler.enabled = !!g_cfg.video.debug_overlay;
 +#endif
@@ -6527,6 +6639,41 @@ index ea0742bbd..bb029557b 100644
  
  	public:
  		thread(const thread&) = delete;
+diff --git a/rpcs3/Emu/RSX/VK/VKCommandStream.cpp b/rpcs3/Emu/RSX/VK/VKCommandStream.cpp
+index 4925d8830..a7e712b67 100644
+--- a/rpcs3/Emu/RSX/VK/VKCommandStream.cpp
++++ b/rpcs3/Emu/RSX/VK/VKCommandStream.cpp
+@@ -9,6 +9,10 @@
+ #include "Emu/RSX/RSXThread.h"
+ #include "Emu/system_config.h"
+ 
++#ifdef __ORBIS__
++extern std::atomic<u64> g_ps4_submit_stats[3]; // ps4/ps4_main.cpp: submits, us, longest us
++#endif
++
+ namespace vk
+ {
+ 	// global submit guard to prevent race condition on queue submit
+@@ -42,8 +46,19 @@ namespace vk
+ 			.pSignalSemaphores = submit_info.signal_semaphores.data()
+ 		};
+ 
++#ifdef __ORBIS__
++		const u64 submit_start = get_system_time();
++#endif
+ 		vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle);
+ 		release_global_submit_lock();
++#ifdef __ORBIS__
++		const u64 submit_us = get_system_time() - submit_start;
++		g_ps4_submit_stats[0]++;
++		g_ps4_submit_stats[1] += submit_us;
++		for (u64 longest = g_ps4_submit_stats[2]; submit_us > longest && !g_ps4_submit_stats[2].compare_exchange_weak(longest, submit_us);)
++		{
++		}
++#endif
+ 
+ 		// Signal fence
+ 		submit_info.pfence->signal_flushed();
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
 index 0f387462b..9ab24c378 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
@@ -6984,10 +7131,21 @@ index c9bed759b..d3c2d1be4 100644
  
  namespace rpcs3
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index c1db90ad0..7db9dac9b 100644
+index c1db90ad0..2d17b271e 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-@@ -155,7 +155,13 @@ void VKGSRender::present(vk::frame_context_t *ctx)
+@@ -151,11 +151,24 @@ void VKGSRender::present(vk::frame_context_t *ctx)
+ 	ensure(ctx->present_image != umax);
+ 
+ 	// Partial CS flush
++#ifdef __ORBIS__
++	extern std::atomic<u64> g_ps4_present_wait_us; // ps4/ps4_main.cpp
++	const u64 wait_start = get_system_time();
+ 	ctx->swap_command_buffer->flush();
++	g_ps4_present_wait_us += get_system_time() - wait_start;
++#else
++	ctx->swap_command_buffer->flush();
++#endif
  
  	if (!swapchain_unavailable)
  	{
@@ -7001,7 +7159,7 @@ index c1db90ad0..7db9dac9b 100644
  		{
  		case VK_SUCCESS:
  			break;
-@@ -221,6 +227,13 @@ void VKGSRender::queue_swap_request()
+@@ -221,6 +234,13 @@ void VKGSRender::queue_swap_request()
  		m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
  		close_and_submit_command_buffer();
  	}
@@ -7015,7 +7173,7 @@ index c1db90ad0..7db9dac9b 100644
  	else
  	{
  		close_and_submit_command_buffer(nullptr,
-@@ -422,8 +435,26 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
+@@ -422,8 +442,26 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
  	return image_to_flip;
  }
  
@@ -7042,7 +7200,7 @@ index c1db90ad0..7db9dac9b 100644
  	// Check swapchain condition/status
  	if (!m_swapchain->supports_automatic_wm_reports())
  	{
-@@ -592,7 +623,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+@@ -592,7 +630,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
  	ensure(m_current_frame->swap_command_buffer == nullptr);
  
  	u64 timeout = m_swapchain->get_swap_image_count() <= 2? 0ull: 100000000ull;
@@ -7054,7 +7212,7 @@ index c1db90ad0..7db9dac9b 100644
  	{
  		switch (status)
  		{
-@@ -972,6 +1007,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+@@ -972,6 +1014,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
  		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
  	}
  
@@ -11406,10 +11564,10 @@ index 000000000..894a25045
 +};
 diff --git a/rpcs3/ps4/ps4_gs_frame.cpp b/rpcs3/ps4/ps4_gs_frame.cpp
 new file mode 100644
-index 000000000..a47cb053e
+index 000000000..3386cde7e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_gs_frame.cpp
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,100 @@
 +#include "stdafx.h"
 +#include "ps4_gs_frame.h"
 +#include "ps4_platform.h"
@@ -11491,8 +11649,12 @@ index 000000000..a47cb053e
 +	if (png && info)
 +	{
 +		png_init_io(png, f);
-+		png_set_IHDR(png, info, sshot_width, sshot_height, 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
++		// RGB only: the rows are RGBA, but the alpha is whatever the game left in the framebuffer (often 0:
++		// viewers showed the PNG see-through or white - Tekken 6's Scenario Campaign, v02.30); the TV
++		// ignores it
++		png_set_IHDR(png, info, sshot_width, sshot_height, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
 +		png_write_info(png, info);
++		png_set_filler(png, 0, PNG_FILLER_AFTER);
 +
 +		for (u32 y = 0; y < sshot_height; y++)
 +		{
@@ -11552,10 +11714,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..4b56d08cb
+index 000000000..a0a67c316
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2252 @@
+@@ -0,0 +1,2274 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -11653,6 +11815,7 @@ index 000000000..4b56d08cb
 +		u32 draws[1024];
 +		u32 frames;
 +		u64 setup_us, vertex_us, textures_us, exec_us, flip_us, submits;
++		u32 timed_frames; // frames with timings (every 4th, RSXThread.cpp)
 +		u64 fifo_commands, texture_lookups, texture_cpu_uploads, texture_copies_ellided, texture_flushes, vertex_bytes;
 +		u64 vertex_cache_requests, vertex_cache_misses, program_lookups, program_lookups_ellided;
 +		u64 vp_analyses, vp_memo_hits, fp_analyses, fp_memo_hits;
@@ -11666,7 +11829,7 @@ index 000000000..4b56d08cb
 +	std::atomic<u64> s_perf_beat{0};
 +}
 +
-+void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats)
++void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats, bool timed)
 +{
 +	std::lock_guard lock(s_frame_mutex);
 +
@@ -11676,11 +11839,17 @@ index 000000000..4b56d08cb
 +	}
 +
 +	s_frames.frames++;
-+	s_frames.setup_us += stats.setup_time;
-+	s_frames.vertex_us += stats.vertex_upload_time;
-+	s_frames.textures_us += stats.textures_upload_time;
-+	s_frames.exec_us += stats.draw_exec_time;
-+	s_frames.flip_us += stats.flip_time;
++
++	if (timed)
++	{
++		s_frames.timed_frames++;
++		s_frames.setup_us += stats.setup_time;
++		s_frames.vertex_us += stats.vertex_upload_time;
++		s_frames.textures_us += stats.textures_upload_time;
++		s_frames.exec_us += stats.draw_exec_time;
++		s_frames.flip_us += stats.flip_time;
++	}
++
 +	s_frames.submits += stats.submit_count;
 +	s_frames.fifo_commands += stats.fifo_commands;
 +	s_frames.texture_lookups += stats.texture_lookups;
@@ -11782,6 +11951,10 @@ index 000000000..4b56d08cb
 +// none): Emu/RSX/VK/VKDraw.cpp
 +std::atomic<u32> g_ps4_rsx_skip_first{0}, g_ps4_rsx_skip_end{0}, g_ps4_rsx_draw_dump{0};
 +
++// vk::queue_submit_impl (Emu/RSX/VK/VKCommandStream.cpp): submits, microseconds in vkQueueSubmit, the longest;
++// VKGSRender::present: microseconds it waited for the frame's submit (done by the Multithreaded RSX offloader)
++std::atomic<u64> g_ps4_submit_stats[3]{}, g_ps4_present_wait_us{0};
++
 +// RSX thread optimizations that can be switched off - to measure each one while a game runs, and for
 +// games one might break: /data/rpcs3/no-<name>.txt at start, remote "rsx-opt <name> on|off" (v02.28)
 +std::atomic<u32> g_ps4_rsx_off{0};
@@ -11798,6 +11971,7 @@ index 000000000..4b56d08cb
 +	{"texture-memo", 2}, // Emu/RSX/VK/VKDraw.cpp: texture lookups remembered within a frame
 +	{"program-memo", 4}, // Emu/RSX/RSXThread.cpp: shader analyses and lookups remembered
 +	{"offload-poll", 8}, // Emu/RSX/RSXOffload.cpp: the Multithreaded RSX offloader stays awake 2 ms
++	{"pipeline-memo", 16}, // Emu/RSX/Program/ProgramStateCache.h: pipelines found recently remembered
 +};
 +
 +// A setting by its path in config.yml ("Video/Strict Rendering Mode"), or nullptr
@@ -13026,7 +13200,7 @@ index 000000000..4b56d08cb
 +	//   wait <ms>          wait
 +	//   log <text>         a line in boot-trace.log
 +	//   rsx-opt <name> on|off  switch an RSX thread optimization (fifo-batch, texture-memo, program-memo,
-+	//                      offload-poll)
++	//                      offload-poll, pipeline-memo)
 +	//   cfg <path> [= <value>]  show or change a setting while the game runs, path as in config.yml
 +	//                      ("cfg Video/Strict Rendering Mode = true"); not saved. Settings read only at
 +	//                      boot need a restart (custom_configs/)
@@ -13415,8 +13589,9 @@ index 000000000..4b56d08cb
 +						// video memory: RPCS3 trims its caches from 75% of 80% of the allocation limit
 +						ps4_trace("rsx: %u frames, draws/frame median %u (min %u, max %u), %u short (under half) | per frame: setup %.2f ms, vertex upload %.2f, texture upload %.2f, draw %.2f, flip %.2f; %.1f submits | video memory %llu MiB (trimmed from %u)",
 +							w.frames, median, w.draws[0], w.draws[n - 1], short_frames,
-+							w.setup_us / 1000. / w.frames, w.vertex_us / 1000. / w.frames, w.textures_us / 1000. / w.frames,
-+							w.exec_us / 1000. / w.frames, w.flip_us / 1000. / w.frames, static_cast<double>(w.submits) / w.frames,
++							w.setup_us / 1000. / std::max(w.timed_frames, 1u), w.vertex_us / 1000. / std::max(w.timed_frames, 1u),
++							w.textures_us / 1000. / std::max(w.timed_frames, 1u), w.exec_us / 1000. / std::max(w.timed_frames, 1u),
++							w.flip_us / 1000. / std::max(w.timed_frames, 1u), static_cast<double>(w.submits) / w.frames,
 +							g_ps4_vram_used.load() >> 20, static_cast<u32>(g_cfg.video.vk.vram_allocation_limit.get() * 6 / 10));
 +
 +						// what that time was spent on: FIFO commands decoded, texture cache lookups (and how many
@@ -13480,6 +13655,15 @@ index 000000000..4b56d08cb
 +							faults ? ticks * 1e6 / utils::get_tsc_freq() / faults : 0., ticks * 1e3 / utils::get_tsc_freq() / secs,
 +							meters.empty() ? "" : " | meters: ", meters.c_str());
 +					}
++				}
++
++				// queue submits (vkQueueSubmit: RADV and the GNM submit) and present's wait for the frame's one
++				if (const u64 n = g_ps4_submit_stats[0].exchange(0))
++				{
++					const u64 us = g_ps4_submit_stats[1].exchange(0), longest = g_ps4_submit_stats[2].exchange(0);
++					const u64 waited = g_ps4_present_wait_us.exchange(0);
++					ps4_trace("submits: %.1f/s, %.0f us each (longest %llu) | present waited %.0f us per second", n / secs,
++						static_cast<double>(us) / n, static_cast<unsigned long long>(longest), waited / secs);
 +				}
 +
 +				s_perf_step = 8;
