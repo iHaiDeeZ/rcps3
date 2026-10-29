@@ -1336,10 +1336,10 @@ index e694d44e7..1602d89f8 100644
  	{
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..8922279ae
+index 000000000..411fef539
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,869 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
@@ -1919,6 +1919,12 @@ index 000000000..8922279ae
 +	// (0x80-0xff). (v02.08 also took ffffffffffffffff0110... - a status word of EA's SPURS kernel)
 +	bool looks_like_mask(const u8* p)
 +	{
++		// All zero: memory not yet written more likely than a mask (Tekken 6's 0x07220 program, v02.30)
++		if (std::all_of(p, p + 16, [](u8 b) { return b == 0; }))
++		{
++			return false;
++		}
++
 +		u32 selectors = 0;
 +
 +		for (u32 i = 0; i < 16; i++)
@@ -5920,7 +5926,7 @@ index 007b71d99..7276f9645 100644
  			u32 m_cache_addr = 0;
  			u32 m_cache_size = 0;
 diff --git a/rpcs3/Emu/RSX/RSXOffload.cpp b/rpcs3/Emu/RSX/RSXOffload.cpp
-index 9c711e552..71d04ecae 100644
+index 9c711e552..333cc74bc 100644
 --- a/rpcs3/Emu/RSX/RSXOffload.cpp
 +++ b/rpcs3/Emu/RSX/RSXOffload.cpp
 @@ -11,6 +11,11 @@
@@ -5935,7 +5941,7 @@ index 9c711e552..71d04ecae 100644
  namespace rsx
  {
  	struct dma_manager::offload_thread
-@@ -20,6 +25,29 @@ namespace rsx
+@@ -20,6 +25,31 @@ namespace rsx
  		atomic_t<u64> m_processed_count = 0;
  		transport_packet* m_current_job = nullptr;
  
@@ -5943,6 +5949,8 @@ index 9c711e552..71d04ecae 100644
 +		// PS4 (rpcs3): set while the offloader sleeps. A push wakes it only then: waking it from every push
 +		// to an empty queue cost the RSX thread 2.7% (Tekken 6, v02.28 profile: atomic_wait_engine::notify_one)
 +		std::atomic<bool> m_asleep{false};
++		bool m_had_work = false; // jobs since the offloader last went idle
++		u64 m_idle_since = 0;
 +
 +		template <typename... Args>
 +		void ps4_push(Args&&... args)
@@ -5965,7 +5973,7 @@ index 9c711e552..71d04ecae 100644
  		thread_base* current_thread_ = nullptr;
  
  		void operator ()()
-@@ -33,6 +61,14 @@ namespace rsx
+@@ -33,6 +63,14 @@ namespace rsx
  			current_thread_ = thread_ctrl::get_current();
  			ensure(current_thread_);
  
@@ -5980,7 +5988,17 @@ index 9c711e552..71d04ecae 100644
  			if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  			{
  				thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -79,7 +115,51 @@ namespace rsx
+@@ -43,6 +81,9 @@ namespace rsx
+ 				for (auto&& job : m_work_queue.pop_all())
+ 				{
+ 					m_current_job = &job;
++#ifdef __ORBIS__
++					m_had_work = true;
++#endif
+ 
+ 					switch (job.type)
+ 					{
+@@ -79,7 +120,57 @@ namespace rsx
  				if (m_enqueued_count.load() == m_processed_count.load())
  				{
  					m_processed_count.notify_all();
@@ -5994,13 +6012,19 @@ index 9c711e552..71d04ecae 100644
 +					// waits for the queue submit the offloader does: 4.7%)
 +					// (polled with a plain load of the queue's non-empty flag: no locked access to the cache
 +					// line the RSX thread's pushes write)
++					// The 2 ms count from the last job: after a wake-up without work it goes back to sleep
++					// (v02.29-30 polled 2 ms after every 1 ms timeout: 52% of a core in an idle game)
 +					bool more = false;
 +					const bool poll = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 8);
-+					const u64 idle_since = get_system_time();
++
++					if (std::exchange(m_had_work, false))
++					{
++						m_idle_since = get_system_time();
++					}
 +
 +					for (u32 i = 0; !(more = m_work_queue.get_wait_atomic().load() != 0); i++)
 +					{
-+						if (!poll ? i >= 256 : (i % 64 == 63 && get_system_time() - idle_since >= 2000))
++						if (!poll ? i >= 256 : (i % 64 == 0 && get_system_time() - m_idle_since >= 2000))
 +						{
 +							break;
 +						}
@@ -6032,7 +6056,7 @@ index 9c711e552..71d04ecae 100644
  				}
  			}
  
-@@ -106,7 +186,7 @@ namespace rsx
+@@ -106,7 +197,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -6041,7 +6065,7 @@ index 9c711e552..71d04ecae 100644
  		}
  	}
  
-@@ -121,7 +201,7 @@ namespace rsx
+@@ -121,7 +212,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -6050,7 +6074,7 @@ index 9c711e552..71d04ecae 100644
  		}
  	}
  
-@@ -136,7 +216,7 @@ namespace rsx
+@@ -136,7 +227,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -6059,7 +6083,7 @@ index 9c711e552..71d04ecae 100644
  		}
  	}
  
-@@ -146,7 +226,7 @@ namespace rsx
+@@ -146,7 +237,7 @@ namespace rsx
  		ensure(g_cfg.video.multithreaded_rsx);
  
  		m_thread->m_enqueued_count++;
@@ -6504,10 +6528,10 @@ index ea0742bbd..bb029557b 100644
  	public:
  		thread(const thread&) = delete;
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-index 0f387462b..3a89a2718 100644
+index 0f387462b..9ab24c378 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-@@ -9,6 +9,64 @@
+@@ -9,6 +9,66 @@
  #include "vkutils/chip_class.h"
  #include <vulkan/vulkan_core.h>
  
@@ -6520,6 +6544,8 @@ index 0f387462b..3a89a2718 100644
 +// did not change. Render targets read as textures keep the normal path (they expire when drawn to).
 +atomic_t<u32> g_ps4_vram_pressure_events{0}; // VKGSRender::on_vram_exhausted
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 2 = texture-memo off
++extern std::atomic<u32> g_ps4_rsx_skip_first, g_ps4_rsx_skip_end, g_ps4_rsx_draw_dump; // remote rsx-skip, rsx-draw
++void ps4_trace(const char* fmt, ...);
 +
 +namespace
 +{
@@ -6572,7 +6598,7 @@ index 0f387462b..3a89a2718 100644
  namespace vk
  {
  	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
-@@ -290,6 +348,19 @@ void VKGSRender::load_texture_env()
+@@ -290,6 +350,19 @@ void VKGSRender::load_texture_env()
  
  	std::lock_guard lock(m_sampler_mutex);
  
@@ -6592,7 +6618,7 @@ index 0f387462b..3a89a2718 100644
  	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
  	{
  		if (!(textures_ref & 1))
-@@ -322,7 +393,36 @@ void VKGSRender::load_texture_env()
+@@ -322,7 +395,36 @@ void VKGSRender::load_texture_env()
  			continue;
  		}
  
@@ -6629,6 +6655,102 @@ index 0f387462b..3a89a2718 100644
  		if (!sampler_state->validate())
  		{
  			continue;
+@@ -1262,6 +1364,18 @@ void VKGSRender::begin()
+ 
+ void VKGSRender::end()
+ {
++#ifdef __ORBIS__
++	// PS4 (rpcs3): rendering bugs looked into draw by draw - remote "rsx-skip <first> <last>" leaves those
++	// draws out of every frame (draw_calls: this draw's number in the frame, counted from 0)
++	if (const u32 skip_end = g_ps4_rsx_skip_end.load(std::memory_order_relaxed); skip_end &&
++		m_frame_stats.draw_calls >= g_ps4_rsx_skip_first.load(std::memory_order_relaxed) && m_frame_stats.draw_calls < skip_end) [[unlikely]]
++	{
++		execute_nop_draw();
++		rsx::thread::end();
++		return;
++	}
++#endif
++
+ 	if (skip_current_frame || !m_graphics_state.test(rsx::rtt_config_valid) || swapchain_unavailable || cond_render_ctrl.disable_rendering())
+ 	{
+ 		execute_nop_draw();
+@@ -1309,6 +1423,76 @@ void VKGSRender::end()
+ 	load_program_env();
+ 	m_frame_stats.setup_time += m_profiler.duration();
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3): remote "rsx-draw <n>": this draw's state in boot-trace.log - RSX registers as the game
++	// set them and what RPCS3 made of them (Vulkan formats of render targets and textures)
++	if (const u32 dump = g_ps4_rsx_draw_dump.load(std::memory_order_relaxed); dump && dump - 1 == m_frame_stats.draw_calls) [[unlikely]]
++	{
++		g_ps4_rsx_draw_dump = 0;
++		const auto& r = rsx::method_registers.registers;
++		const auto& clause = rsx::method_registers.current_draw_clause;
++
++		ps4_trace("draw %u: primitive %u, %u vertices, command %u | surface format %08x target %x clip %08x %08x 20c/210 %08x %08x | shader control %08x, fp at %08x (%u bytes, id %u), vp start %u (id %u)",
++			m_frame_stats.draw_calls, static_cast<u32>(clause.primitive), clause.get_elements_count(), static_cast<u32>(clause.command),
++			r[NV4097_SET_SURFACE_FORMAT], r[NV4097_SET_SURFACE_COLOR_TARGET], r[NV4097_SET_SURFACE_CLIP_HORIZONTAL], r[NV4097_SET_SURFACE_CLIP_HORIZONTAL + 1],
++			r[NV4097_SET_SURFACE_FORMAT + 1], r[NV4097_SET_SURFACE_FORMAT + 2], r[NV4097_SET_SHADER_CONTROL], r[NV4097_SET_SHADER_PROGRAM],
++			current_fragment_program.ucode_length, m_fragment_prog ? m_fragment_prog->id : umax, r[NV4097_SET_TRANSFORM_PROGRAM_START], m_vertex_prog ? m_vertex_prog->id : umax);
++
++		// 0x300-0x328: alpha test, blend enable/factors/color/equation, color mask; 0xa70-0xa80: depth
++		std::string regs;
++		for (u32 reg = 0x300 >> 2; reg <= (0x328 >> 2); reg++) fmt::append(regs, " %08x", r[reg]);
++		regs += " | depth";
++		for (u32 reg = 0xa6c >> 2; reg <= (0xa78 >> 2); reg++) fmt::append(regs, " %08x", r[reg]);
++		ps4_trace("draw %u: alpha/blend/mask (0x300-0x328)%s", m_frame_stats.draw_calls, regs.c_str());
++
++		std::string targets;
++		for (u32 i = 0; i < m_rtts.m_bound_render_targets.size(); i++)
++		{
++			if (const auto rtt = std::get<1>(m_rtts.m_bound_render_targets[i]))
++			{
++				fmt::append(targets, " rt%u at %08x vk %u %ux%u samples %u", i, std::get<0>(m_rtts.m_bound_render_targets[i]),
++					static_cast<u32>(rtt->format()), rtt->width(), rtt->height(), rtt->samples());
++			}
++		}
++		if (const auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
++		{
++			fmt::append(targets, " depth at %08x vk %u %ux%u", std::get<0>(m_rtts.m_bound_depth_stencil), static_cast<u32>(ds->format()), ds->width(), ds->height());
++		}
++		ps4_trace("draw %u: targets%s", m_frame_stats.draw_calls, targets.empty() ? " none" : targets.c_str());
++
++		for (u32 mask = current_fp_metadata.referenced_textures_mask, i = 0; mask; mask >>= 1, i++)
++		{
++			if (!(mask & 1))
++			{
++				continue;
++			}
++
++			std::string tex;
++			for (u32 k = 0; k < 8; k++) fmt::append(tex, " %08x", r[NV4097_SET_TEXTURE_OFFSET + i * 8 + k]);
++			fmt::append(tex, " ctrl3 %08x", r[NV4097_SET_TEXTURE_CONTROL3 + i]);
++
++			const auto desc = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
++			if (desc && desc->image_handle)
++			{
++				const auto view = desc->image_handle;
++				const auto image = view->image();
++				fmt::append(tex, " -> vk view %u type %u map %u/%u/%u/%u, image vk %u %ux%ux%u, context %u class %u%s",
++					static_cast<u32>(view->info.format), static_cast<u32>(view->info.viewType),
++					static_cast<u32>(view->info.components.r), static_cast<u32>(view->info.components.g),
++					static_cast<u32>(view->info.components.b), static_cast<u32>(view->info.components.a),
++					static_cast<u32>(image->format()), image->width(), image->height(), image->depth(),
++					static_cast<u32>(desc->upload_context), static_cast<u32>(desc->format_class), desc->is_cyclic_reference ? " cyclic" : "");
++			}
++			else
++			{
++				fmt::append(tex, " -> %s", desc ? "deferred or none" : "no descriptor");
++			}
++
++			ps4_trace("draw %u: texture %u%s", m_frame_stats.draw_calls, i, tex.c_str());
++		}
++	}
++#endif
++
+ 	// Apply write memory barriers
+ 	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
+ 	{
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 index 929b70d9c..745cce8fe 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
@@ -11430,10 +11552,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..928c37a06
+index 000000000..4b56d08cb
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2228 @@
+@@ -0,0 +1,2252 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -11654,6 +11776,11 @@ index 000000000..928c37a06
 +extern atomic_t<bool> g_user_asked_for_screenshot;
 +extern atomic_t<bool> g_user_asked_for_frame_capture;
 +atomic_t<bool> g_ps4_spurs_upstream{false}; // Emu/Cell/SPUThread.cpp
++
++// Draws left out of every frame (remote "rsx-skip <first> <last>", numbered from 0 within a frame;
++// end 0 = none) and the draw whose state goes into boot-trace.log (remote "rsx-draw <n>", n + 1; 0 =
++// none): Emu/RSX/VK/VKDraw.cpp
++std::atomic<u32> g_ps4_rsx_skip_first{0}, g_ps4_rsx_skip_end{0}, g_ps4_rsx_draw_dump{0};
 +
 +// RSX thread optimizations that can be switched off - to measure each one while a game runs, and for
 +// games one might break: /data/rpcs3/no-<name>.txt at start, remote "rsx-opt <name> on|off" (v02.28)
@@ -12904,6 +13031,9 @@ index 000000000..928c37a06
 +	//                      ("cfg Video/Strict Rendering Mode = true"); not saved. Settings read only at
 +	//                      boot need a restart (custom_configs/)
 +	// boot-direct also replays RSX captures (captures/*.rrc.gz): the frame over and over
++	//   rsx-skip <first> <last> | off  leave those draws out of every frame (numbered from 0)
++	//   rsx-draw <n>       the state of the next frame's draw n in boot-trace.log (render targets, blend,
++	//                      programs, textures with the formats they got)
 +	void run_remote_line(const std::string& line)
 +	{
 +		const std::vector<std::string> t = fmt::split(line, {" ", "\t"});
@@ -13011,6 +13141,22 @@ index 000000000..928c37a06
 +		else if (cmd == "log")
 +		{
 +			// already in the trace line above
++		}
++		else if (cmd == "rsx-skip" && t.size() >= 2)
++		{
++			if (t[1] == "off" || t.size() < 3)
++			{
++				g_ps4_rsx_skip_end = 0;
++			}
++			else
++			{
++				g_ps4_rsx_skip_first = static_cast<u32>(number(1, 0));
++				g_ps4_rsx_skip_end = static_cast<u32>(number(2, 0)) + 1;
++			}
++		}
++		else if (cmd == "rsx-draw" && t.size() >= 2)
++		{
++			g_ps4_rsx_draw_dump = static_cast<u32>(number(1, 0)) + 1;
 +		}
 +		else if (cmd == "cfg" && t.size() >= 2)
 +		{
