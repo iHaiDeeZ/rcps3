@@ -5920,21 +5920,52 @@ index 007b71d99..7276f9645 100644
  			u32 m_cache_addr = 0;
  			u32 m_cache_size = 0;
 diff --git a/rpcs3/Emu/RSX/RSXOffload.cpp b/rpcs3/Emu/RSX/RSXOffload.cpp
-index 9c711e552..39186a6ef 100644
+index 9c711e552..71d04ecae 100644
 --- a/rpcs3/Emu/RSX/RSXOffload.cpp
 +++ b/rpcs3/Emu/RSX/RSXOffload.cpp
-@@ -11,6 +11,10 @@
+@@ -11,6 +11,11 @@
  #include <thread>
  #include "util/asm.hpp"
  
 +#ifdef __ORBIS__
 +u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 8 = offload-poll off (v02.28 behaviour)
 +#endif
 +
  namespace rsx
  {
  	struct dma_manager::offload_thread
-@@ -33,6 +37,14 @@ namespace rsx
+@@ -20,6 +25,29 @@ namespace rsx
+ 		atomic_t<u64> m_processed_count = 0;
+ 		transport_packet* m_current_job = nullptr;
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3): set while the offloader sleeps. A push wakes it only then: waking it from every push
++		// to an empty queue cost the RSX thread 2.7% (Tekken 6, v02.28 profile: atomic_wait_engine::notify_one)
++		std::atomic<bool> m_asleep{false};
++
++		template <typename... Args>
++		void ps4_push(Args&&... args)
++		{
++			m_work_queue.push<false>(std::forward<Args>(args)...);
++
++			if (m_asleep.load() || (g_ps4_rsx_off.load(std::memory_order_relaxed) & 8))
++			{
++				m_work_queue.notify(true);
++			}
++		}
++#else
++		template <typename... Args>
++		void ps4_push(Args&&... args)
++		{
++			m_work_queue.push(std::forward<Args>(args)...);
++		}
++#endif
++
+ 		thread_base* current_thread_ = nullptr;
+ 
+ 		void operator ()()
+@@ -33,6 +61,14 @@ namespace rsx
  			current_thread_ = thread_ctrl::get_current();
  			ensure(current_thread_);
  
@@ -5949,25 +5980,51 @@ index 9c711e552..39186a6ef 100644
  			if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  			{
  				thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -79,7 +91,25 @@ namespace rsx
+@@ -79,7 +115,51 @@ namespace rsx
  				if (m_enqueued_count.load() == m_processed_count.load())
  				{
  					m_processed_count.notify_all();
 +#ifdef __ORBIS__
 +					// PS4 (rpcs3): yield() returns at once on the PS4 (FIFO scheduling, nobody else of the
 +					// same priority waiting on that core): the idle offloader spun a whole core (God of War,
-+					// v01.28) and Multithreaded RSX was turned off. Poll a little while jobs keep coming in
-+					// (the RSX thread's pushes then need no wake-up), then sleep until the next push.
-+					// Tekken 6 copies ~3.4 MB of vertex data a frame, 10% of the RSX thread (v02.24)
++					// v01.28) and Multithreaded RSX was turned off. Stay awake while jobs keep coming in - for
++					// 2 ms, yielding to any thread waiting for this core - then sleep until the next push.
++					// v02.26-28 slept after ~2 us: the RSX thread then had to wake it for nearly every job
++					// (2.7% of it in Tekken 6), and waited for the wake-up at every frame's end (present
++					// waits for the queue submit the offloader does: 4.7%)
++					// (polled with a plain load of the queue's non-empty flag: no locked access to the cache
++					// line the RSX thread's pushes write)
 +					bool more = false;
-+					for (u32 i = 0; i < 256 && !(more = static_cast<bool>(m_work_queue)); i++)
++					const bool poll = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 8);
++					const u64 idle_since = get_system_time();
++
++					for (u32 i = 0; !(more = m_work_queue.get_wait_atomic().load() != 0); i++)
 +					{
-+						utils::pause();
++						if (!poll ? i >= 256 : (i % 64 == 63 && get_system_time() - idle_since >= 2000))
++						{
++							break;
++						}
++
++						if (poll && i % 16 == 15)
++						{
++							std::this_thread::yield();
++						}
++						else
++						{
++							utils::pause();
++						}
 +					}
 +
 +					if (!more && thread_ctrl::state() != thread_state::aborting)
 +					{
-+						thread_ctrl::wait_on(m_work_queue.get_wait_atomic(), 0, 1000);
++						m_asleep = true;
++
++						if (!m_work_queue)
++						{
++							thread_ctrl::wait_on(m_work_queue.get_wait_atomic(), 0, 1000);
++						}
++
++						m_asleep = false;
 +					}
 +#else
  					std::this_thread::yield();
@@ -5975,6 +6032,42 @@ index 9c711e552..39186a6ef 100644
  				}
  			}
  
+@@ -106,7 +186,7 @@ namespace rsx
+ 		else
+ 		{
+ 			m_thread->m_enqueued_count++;
+-			m_thread->m_work_queue.push(dst, src, length);
++			m_thread->ps4_push(dst, src, length);
+ 		}
+ 	}
+ 
+@@ -121,7 +201,7 @@ namespace rsx
+ 		else
+ 		{
+ 			m_thread->m_enqueued_count++;
+-			m_thread->m_work_queue.push(dst, src, length);
++			m_thread->ps4_push(dst, src, length);
+ 		}
+ 	}
+ 
+@@ -136,7 +216,7 @@ namespace rsx
+ 		else
+ 		{
+ 			m_thread->m_enqueued_count++;
+-			m_thread->m_work_queue.push(dst, primitive, count);
++			m_thread->ps4_push(dst, primitive, count);
+ 		}
+ 	}
+ 
+@@ -146,7 +226,7 @@ namespace rsx
+ 		ensure(g_cfg.video.multithreaded_rsx);
+ 
+ 		m_thread->m_enqueued_count++;
+-		m_thread->m_work_queue.push(request_code, args);
++		m_thread->ps4_push(request_code, args);
+ 	}
+ 
+ 	// Synchronization
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
 index cae668571..e4c759972 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
@@ -11337,10 +11430,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..b99ba7d7c
+index 000000000..476568a51
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2147 @@
+@@ -0,0 +1,2149 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -11577,6 +11670,7 @@ index 000000000..b99ba7d7c
 +	{"fifo-batch", 1},   // Emu/RSX/RSXFIFO.cpp: up to 16 FIFO packets per run_FIFO call
 +	{"texture-memo", 2}, // Emu/RSX/VK/VKDraw.cpp: texture lookups remembered within a frame
 +	{"program-memo", 4}, // Emu/RSX/RSXThread.cpp: shader analyses and lookups remembered
++	{"offload-poll", 8}, // Emu/RSX/RSXOffload.cpp: the Multithreaded RSX offloader stays awake 2 ms
 +};
 +
 +// "texture-memo,program-memo": the optimizations switched off now
@@ -12770,7 +12864,8 @@ index 000000000..b99ba7d7c
 +	//   capture            record the next frame's RSX commands (captures/, replays in RPCS3 on a PC)
 +	//   wait <ms>          wait
 +	//   log <text>         a line in boot-trace.log
-+	//   rsx-opt <name> on|off  switch an RSX thread optimization (fifo-batch, texture-memo, program-memo)
++	//   rsx-opt <name> on|off  switch an RSX thread optimization (fifo-batch, texture-memo, program-memo,
++	//                      offload-poll)
 +	void run_remote_line(const std::string& line)
 +	{
 +		const std::vector<std::string> t = fmt::split(line, {" ", "\t"});
