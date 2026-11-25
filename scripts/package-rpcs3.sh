@@ -28,17 +28,19 @@ cp -r "$PS4_BUILD_ROOT/src/rpcs3/bin/Icons/ui" "$STAGE/Icons/"
 # PkgTool's pkg_build crashes ("Sequence contains no elements") on empty folders.
 find "$STAGE" -type d -empty -delete
 # Vulkan (RADV on GNM) runs under the plain homebrew identity (4.5 GiB of direct memory).
-# v02.33: "supports NEO mode" (param.sfo ATTRIBUTE 0x800000) - a PS4 Pro runs RPCS3 in its own mode, CPU at
-# 2.13 GHz without Boost Mode; a base PS4 ignores it. RPCS3_NEO=0 packages without it (the rpcs3 build is
-# the same: it looks at sceKernelIsNeoMode at run time).
-SFO_ATTR=0x800000
-[ "${RPCS3_NEO:-1}" = 0 ] && SFO_ATTR=0
+# "supports NEO mode" (param.sfo ATTRIBUTE 0x800000): a PS4 Pro runs the app in its own mode (CPU 2.13 GHz
+# without Boost Mode, the full GPU); a base PS4 ignores it. v02.33 shipped with it and the Pro's GPU hung at
+# Tekken 6's first 3D frame, so the regular package (v02.34+) leaves it out - with Boost Mode on a Pro runs
+# RPCS3 at 2.13 GHz anyway - and RPCS3_NEO=1 makes the "-neo" test package (same build: it looks at
+# sceKernelIsNeoMode at run time).
+SFO_ATTR=0
+[ "${RPCS3_NEO:-0}" = 1 ] && SFO_ATTR=0x800000
 PKG="$(SFO_STYLE=plain SFO_ATTRIBUTE=$SFO_ATTR NO_RIGHT_SPRX=1 DOLPHIN_PS4_MODULES_DIR=/nonexistent "$HERE/make-pkg.sh" "$STAGE" RPCS00001 "RPCS3" "$VERSION" RPCS3 "$PS4_BUILD_ROOT/out" | tail -1)"
 ls -la "$PKG"
 # a copy next to the repo (E:\PS4 Projects\rpcs3\out), easy to find from Windows; *.pkg is ignored by git
 mkdir -p "$HERE/../out"
 SUFFIX=""
-[ "$SFO_ATTR" = 0 ] && SUFFIX="-noneo"
+[ "$SFO_ATTR" != 0 ] && SUFFIX="-neo"
 cp "$PKG" "$HERE/../out/rpcs3-v$VERSION$SUFFIX.pkg"
 # Keep the symbols of every packaged build: crash logs must be symbolized against the exact binary.
 mkdir -p "$PS4_BUILD_ROOT/oelf"

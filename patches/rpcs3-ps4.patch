@@ -9255,10 +9255,10 @@ index 000000000..eb3a2e72e
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..b218898e4
+index 000000000..bbf08c73d
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,553 @@
 +// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
 +// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
@@ -9283,6 +9283,10 @@ index 000000000..b218898e4
 +
 +#include <algorithm>
 +#include <chrono>
++#include <functional>
++#include <optional>
++
++#include <orbis/SystemService.h>
 +
 +#include <netdb.h>
 +#include <sys/socket.h>
@@ -9292,7 +9296,8 @@ index 000000000..b218898e4
 +
 +namespace
 +{
-+	bool install_pup(const std::string& path)
++	// `progress(done, total)` after each installation package (23 in a 4.9x PUP)
++	bool install_pup(const std::string& path, const std::function<void(usz, usz)>& progress = {})
 +	{
 +		fs::file pup_f(path);
 +		if (!pup_f)
@@ -9377,6 +9382,11 @@ index 000000000..b218898e4
 +			if (++done % 8 == 0 || done == update_filenames.size())
 +			{
 +				ps4_trace("firmware: %zu of %zu packages", done, update_filenames.size());
++			}
++
++			if (progress)
++			{
++				progress(done, update_filenames.size());
 +			}
 +		}
 +
@@ -9555,6 +9565,69 @@ index 000000000..b218898e4
 +	}
 +}
 +
++namespace
++{
++	void show_firmware_dialog(const std::string& text, bool yes_no, std::function<void(bool)> on_answer); // below
++}
++
++bool ps4::firmware_pending()
++{
++	return fs::is_file(c_data_root + "/PS3UPDAT.PUP");
++}
++
++// v02.34: a PS3UPDAT.PUP put on the console is installed over Big Picture mode with RPCS3's progress
++// dialog ("Installing PS3 system software: N of 23 packages") - it was installed at start before
++// anything was drawn: 10-20 s of black screen (user, 2026-11-25). A game the start was for (launch.txt,
++// left in place) boots after the installation, in a fresh start of the app.
++void ps4::install_firmware_in_background(bool relaunch_after)
++{
++	std::thread([relaunch_after]()
++	{
++		const std::string pup = c_data_root + "/PS3UPDAT.PUP";
++
++		// Big Picture up first (the dialog is drawn by the RSX renderer)
++		for (int i = 0; i < 100 && !g_fxo->try_get<rsx::overlays::display_manager>(); i++)
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		}
++		std::this_thread::sleep_for(std::chrono::seconds(1));
++
++		bool ok = false;
++		{
++			std::optional<scoped_progress_dialog> dialog(std::in_place, "Installing PS3 system software...");
++			g_progr_ptotal = 100;
++			g_progr_pdone = 0;
++
++			named_thread worker("Firmware Installer", [&]
++			{
++				ok = install_pup(pup, [&](usz done, usz total)
++				{
++					g_progr_pdone = static_cast<u32>(done * 100 / std::max<usz>(total, 1));
++					*dialog = fmt::format("Installing PS3 system software: %u of %u packages", done, total);
++				});
++			});
++			worker();
++
++			g_progr_ptotal = 0;
++			g_progr_pdone = 0;
++		}
++
++		// Done (or broken): out of the way for the next start
++		fs::rename(pup, pup + (ok ? ".installed" : ".failed"), true);
++
++		if (ok && relaunch_after)
++		{
++			ps4_trace("firmware: installed - restarting for the game in launch.txt");
++			std::this_thread::sleep_for(std::chrono::milliseconds(500));
++			sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
++		}
++
++		show_firmware_dialog(ok ? fmt::format("PS3 system software %s installed.", utils::get_firmware_version()) :
++			std::string("The PS3 system software (PS3UPDAT.PUP) could not be installed: see boot-trace.log. It was renamed PS3UPDAT.PUP.failed."),
++			false, {});
++	}).detach();
++}
++
 +void ps4::install_pending_firmware()
 +{
 +	const std::string pup = c_data_root + "/PS3UPDAT.PUP";
@@ -9605,9 +9678,14 @@ index 000000000..b218898e4
 +			bool installed = false;
 +			if (downloaded)
 +			{
++				// v02.34: the installation's own progress (it showed a full bar and no change for its ~10-20 s)
 +				*dialog = "Installing PS3 system software...";
-+				g_progr_pdone = 100;
-+				installed = install_pup(pup);
++				g_progr_pdone = 0;
++				installed = install_pup(pup, [&](usz done, usz total)
++				{
++					g_progr_pdone = static_cast<u32>(done * 100 / std::max<usz>(total, 1));
++					*dialog = fmt::format("Installing PS3 system software: %u of %u packages", done, total);
++				});
 +				fs::rename(pup, pup + (installed ? ".installed" : ".failed"), true);
 +			}
 +
@@ -12909,10 +12987,10 @@ index 000000000..18407993c
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..915fc823e
+index 000000000..0a19ae149
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2539 @@
+@@ -0,0 +1,2562 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -15339,7 +15417,13 @@ index 000000000..915fc823e
 +
 +	detect_console();
 +
-+	ps4::install_pending_firmware();
++	// A PS3UPDAT.PUP to install (v02.34): over Big Picture mode with a progress dialog, not before
++	// anything is drawn (10-20 s of black screen); a game in launch.txt waits for the restart after it
++	const bool firmware_pending = ps4::firmware_pending();
++	if (!firmware_pending)
++	{
++		ps4::install_pending_firmware(); // (says so when there is none at all)
++	}
 +	// Packages are installed from the Packages page of Big Picture mode, when the user picks one
 +	// (installing them all at start showed nothing on screen for minutes - God of War's crashed it, v01.19)
 +
@@ -15347,12 +15431,29 @@ index 000000000..915fc823e
 +	measure_sleep_accuracy();
 +	start_remote_control();
 +
++	if (firmware_pending)
++	{
++		const bool game_waits = fs::is_file(ps4::c_data_root + "/launch.txt");
++		ps4_trace("firmware: PS3UPDAT.PUP found - installing it over Big Picture mode%s", game_waits ? " (launch.txt's game after a restart)" : "");
++		queue_main_call([]()
++		{
++			if (!Emu.BootBigPictureMode())
++			{
++				ps4_trace("Big Picture mode could not start");
++			}
++			else
++			{
++				g_ps4_boot_stage = 2;
++			}
++		}, nullptr);
++		ps4::install_firmware_in_background(game_waits);
++	}
 +	// What to run: a game from launch.txt, else Big Picture mode (the game list).
 +	// A game from launch.txt starts from Big Picture too: Big Picture runs until it has drawn some
 +	// frames, then hands over the way picking the game does. A game that was the first thing the
 +	// process drew could be killed at its first flip (TTT2, MGS4's MGS4.SELF after exitspawn:
 +	// v01.80-84), the same game started from Big Picture ran (v01.91).
-+	if (const std::string target = take_launch_target(); !target.empty() && s_boot_direct)
++	else if (const std::string target = take_launch_target(); !target.empty() && s_boot_direct)
 +	{
 +		queue_main_call([target]()
 +		{
@@ -16048,10 +16149,10 @@ index 000000000..1a5546fd1
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..230b8931f
+index 000000000..317669ab2
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,60 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -16082,6 +16183,10 @@ index 000000000..230b8931f
 +
 +	// rpcs3/ps4/ps4_firmware.cpp: installs /data/rpcs3/PS3UPDAT.PUP if present (once)
 +	void install_pending_firmware();
++	// v02.34: /data/rpcs3/PS3UPDAT.PUP waits to be installed; install it over Big Picture mode with a
++	// progress dialog (then restart the app for launch.txt's game if relaunch_after)
++	bool firmware_pending();
++	void install_firmware_in_background(bool relaunch_after);
 +	void download_firmware_in_background(); // no firmware: PS3UPDAT.PUP from Sony, with a progress dialog
 +
 +	// rpcs3/ps4/ps4_firmware.cpp: a game that stopped with a fatal error last time (the app restarted

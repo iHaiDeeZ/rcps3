@@ -2133,6 +2133,63 @@ ac_ps4_set_options(unsigned opts)
    __atomic_store_n(&ps4_app_opts, opts, __ATOMIC_RELAXED);
 }
 
+/* rpcs3 (v02.34): a PS4 Pro in its own mode ("Neo"). v02.33 ran RADV's base-PS4 setup there and the
+ * GPU hung at Tekken 6's first 3D frame (its intro video played; gpu-hang.txt: stuck in a run of
+ * indexed draws). Sony's Neo driver (GnmDriver's Neo init sequences, as shadPS4 replays them) never
+ * writes PA_SC_RASTER_CONFIG - the system's CLEAR_STATE holds the Pro's own configuration for its 4
+ * shader engines - and sets two Neo-only context registers (0xEB/0xEC = 0xff00ff00/0xff00). RADV's
+ * queue preamble writes Bonaire's 2-engine raster configuration right after CLEAR_STATE: in Neo mode
+ * that packet becomes Sony's (same size, rewritten in place in the preamble IB, once per preamble). */
+static uint64_t ps4_neo_patched[16];
+static unsigned ps4_neo_patched_count;
+
+static void
+ps4_neo_patch_ib(uint32_t *ib, unsigned num_dw)
+{
+   for (unsigned i = 0; i + 3 < num_dw; i++) {
+      const uint32_t h = ib[i];
+      if (h == 0xC0026900 && ib[i + 1] == 0xD4) {
+         /* SET_CONTEXT_REG PA_SC_RASTER_CONFIG, PA_SC_RASTER_CONFIG_1 -> Neo 0xEB, 0xEC */
+         ib[i + 1] = 0xEB;
+         ib[i + 2] = 0xff00ff00;
+         ib[i + 3] = 0x0000ff00;
+         ps4_log("radv/ps4: Neo mode: preamble %p keeps the system's raster configuration, Neo registers set\n",
+                 (void *)ib);
+         return;
+      }
+      if (h == 0xC0016900 && (ib[i + 1] == 0xD4 || ib[i + 1] == 0xD5)) {
+         const bool first = ib[i + 1] == 0xD4;
+         ib[i + 1] = first ? 0xEB : 0xEC;
+         ib[i + 2] = first ? 0xff00ff00 : 0x0000ff00;
+      }
+   }
+}
+
+static void
+ps4_neo_patch_submission(void *const *dcb, const uint32_t *dcb_sizes, unsigned num_ibs)
+{
+   for (unsigned i = 0; i < num_ibs; i++) {
+      const uint32_t *ib = dcb[i];
+      const unsigned num_dw = dcb_sizes[i] / 4;
+      /* RADV's first IB calls the preamble: INDIRECT_BUFFER (not chained) to a small IB */
+      for (unsigned k = 0; k + 3 < num_dw && k < 64; k++) {
+         if (ib[k] != 0xC0023F00 || (ib[k + 3] & (1u << 20)))
+            continue;
+         const uint64_t target = ib[k + 1] | ((uint64_t)(ib[k + 2] & 0xffff) << 32);
+         const unsigned target_dw = ib[k + 3] & 0xfffff;
+         if (target_dw == 0 || target_dw > 1024 || !ps4_mapped((void *)(uintptr_t)target, target_dw * 4ull))
+            continue;
+         bool done = false;
+         for (unsigned p = 0; p < ps4_neo_patched_count && !done; p++)
+            done = ps4_neo_patched[p] == target;
+         if (done)
+            continue;
+         ps4_neo_patch_ib((uint32_t *)(uintptr_t)target, target_dw);
+         ps4_neo_patched[ps4_neo_patched_count++ % ARRAY_SIZE(ps4_neo_patched)] = target;
+      }
+   }
+}
+
 void ac_ps4_get_gpu_busy(uint64_t *busy_ticks, uint64_t *span_ticks);
 void
 ac_ps4_get_gpu_busy(uint64_t *busy_ticks, uint64_t *span_ticks)
@@ -2223,6 +2280,11 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
       }
    }
    tsc_checked = __builtin_ia32_rdtsc();
+   if (ps4_neo() && num_ibs) {
+      simple_mtx_lock(&dev->lock);
+      ps4_neo_patch_submission(dcb, dcb_sizes, num_ibs);
+      simple_mtx_unlock(&dev->lock);
+   }
    ps4_record_submission(dcb, dcb_sizes, num_ibs, dev->last_seq + 1);
 
    /* Commands that would write where they mustn't: report and disable them (RADV_PS4_SCAN=1;
