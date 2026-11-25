@@ -30,8 +30,12 @@ PORT = 9520
 
 class Hook:
     def __init__(self, ip, timeout=30):
-        self.sock = socket.create_connection((ip, PORT), timeout=10)
-        self.sock.settimeout(timeout)
+        self.ip, self.timeout = ip, timeout
+        self._connect()
+
+    def _connect(self):
+        self.sock = socket.create_connection((self.ip, PORT), timeout=10)
+        self.sock.settimeout(self.timeout)
         self.buf = b""
         self.banner = self._reply()
 
@@ -56,8 +60,20 @@ class Hook:
                 lines.append(line)
 
     def cmd(self, text, on_line=None):
-        self.sock.sendall((text + "\n").encode())
-        return self._reply(on_line)
+        # v02.33's hook dropped an idle client when a signal interrupted its poll (fixed in v02.34): the
+        # command never ran then, so connect again and send it once more
+        for attempt in (0, 1):
+            try:
+                self.sock.sendall((text + "\n").encode())
+                return self._reply(on_line)
+            except (ConnectionError, OSError):
+                if attempt:
+                    raise
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self._connect()
 
     def close(self):
         try:

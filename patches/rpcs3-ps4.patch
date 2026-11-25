@@ -12256,10 +12256,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..a2241bb31
+index 000000000..18407993c
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,647 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -12781,6 +12781,10 @@ index 000000000..a2241bb31
 +		{
 +			pollfd p{fd, POLLIN, 0};
 +			const int ready = ::poll(&p, 1, 500);
++			// every 5 s the perf monitor signals each thread for its CPU time (port/ps4_sampler.cpp,
++			// SIGUSR2): poll() then returns EINTR - not a reason to drop the client (v02.33 did)
++			if (ready < 0 && errno == EINTR)
++				continue;
 +			if (ready < 0)
 +				break;
 +			if (ready == 0)
