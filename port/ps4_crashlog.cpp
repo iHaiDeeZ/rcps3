@@ -391,6 +391,12 @@ extern "C" __attribute__((noinline)) void ps4_trace_callers(const char* what) {
     ps4_boot_trace(line);
 }
 
+// rpcs3: every trace line also goes to this function when set (rpcs3/ps4/ps4_hook.cpp keeps the
+// recent ones for its "watch" and "trace" commands). Called from any thread, also from signal
+// handlers: it must not lock or allocate.
+extern "C" void (*ps4_boot_trace_tap)(const char* line, double seconds);
+void (*ps4_boot_trace_tap)(const char* line, double seconds) = nullptr;
+
 // Appends a line to /data/rpcs3/boot-trace.log (startup milestones), prefixed with the
 // seconds since the first trace line.
 extern "C" void ps4_boot_trace(const char* stage) {
@@ -418,6 +424,8 @@ extern "C" void ps4_boot_trace(const char* stage) {
     if (written >= static_cast<int>(sizeof(line)))
         line[sizeof(line) - 2] = '\n';
     writeAll(fd, line);
+    if (void (*tap)(const char*, double) = ps4_boot_trace_tap)
+        tap(stage, seconds);
 }
 
 // Every open() and close() of the app's own code (Cemu, Mesa, libc++, and the C library's fopen,

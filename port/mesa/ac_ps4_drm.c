@@ -228,6 +228,23 @@ static int ps4_do_unmap(ac_drm_device *dev, struct amdgpu_bo *b, uint32_t bo_han
 static void ps4_do_free(ac_drm_device *dev, struct amdgpu_bo *b);
 static void ps4_do_va_free(amdgpu_va_handle va);
 
+/* rpcs3 (v02.33): the app's options (ac_ps4_set_options, below); a PS4 Pro in its own mode and the
+ * video memory heap (the queries, below) */
+static unsigned ps4_app_opts;
+static bool ps4_neo(void);
+static uint64_t ps4_vram_size(void);
+
+/* rpcs3 (v02.33, "submit-check-cache"): mappings ps4_check_ib_chain found to hold a chained command
+ * buffer (sceKernelVirtualQuery: a system call per chain link of every submission - a Tekken 6 fight
+ * frame chains many). Valid until the next unmap or free anywhere (the generation moves on). */
+#define PS4_VQ_CACHE 32
+static struct {
+   uint64_t start, end;
+   uint32_t gen;
+} ps4_vq_cache[PS4_VQ_CACHE];
+static uint32_t ps4_vq_gen = 1;
+static unsigned ps4_vq_next;
+
 /* Guards the address-space heaps (va_range_free has no device argument). */
 static simple_mtx_t ps4_va_lock = SIMPLE_MTX_INITIALIZER;
 
@@ -1067,7 +1084,9 @@ ps4_device_create(uint32_t *major_version, uint32_t *minor_version, ac_drm_devic
       ps4_install_fault_capture(dev, dev->gnm_module);
    ps4_fault_dev = dev; /* the last device created is the one in use */
    ps4_start_flight_recorder(dev);
-   ps4_log("radv/ps4: device initialized\n");
+   ps4_log("radv/ps4: device initialized (%s, video memory heap %llu MiB)\n",
+           ps4_neo() ? "PS4 Pro in its own mode: the GPU programmed as a base PS4's, at 911 MHz" : "base PS4 GPU",
+           (unsigned long long)(ps4_vram_size() >> 20));
    return 0;
 
 fail:
@@ -1193,6 +1212,7 @@ ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
 static void
 ps4_do_free(ac_drm_device *dev, struct amdgpu_bo *b)
 {
+   __atomic_add_fetch(&ps4_vq_gen, 1, __ATOMIC_RELEASE); /* the chain check's cache (v02.33) */
    if (b->cpu_owned)
       sceKernelMunmap(b->cpu, b->size);
    const int rr = sceKernelReleaseDirectMemory(b->phys, b->size + PS4_TAIL);
@@ -1445,6 +1465,7 @@ static int
 ps4_do_unmap(ac_drm_device *dev, struct amdgpu_bo *b, uint32_t bo_handle, uint64_t addr,
              uint64_t size)
 {
+   __atomic_add_fetch(&ps4_vq_gen, 1, __ATOMIC_RELEASE); /* the chain check's cache (v02.33) */
    {
       if (b && b->tail_mapped && addr == b->last_va) {
          ps4_check_tail(dev, b, "unmapped");
@@ -1962,12 +1983,25 @@ ps4_check_ib_chain(ac_drm_device *dev, const uint32_t *ib, unsigned num_dw, uint
          ps4_ib_addr(dev, next, &info);
          struct ps4_vq_info vq;
          memset(&vq, 0, sizeof(vq));
+         /* v02.33: a mapping already checked (and nothing unmapped or freed since) */
+         const uint32_t gen = __atomic_load_n(&ps4_vq_gen, __ATOMIC_ACQUIRE);
+         const bool cache = __atomic_load_n(&ps4_app_opts, __ATOMIC_RELAXED) & 1;
+         bool known = false;
+         for (unsigned c = 0; cache && c < PS4_VQ_CACHE && !known; c++)
+            known = ps4_vq_cache[c].gen == gen && ps4_vq_cache[c].start <= next &&
+                    next + next_dw * 4ull <= ps4_vq_cache[c].end;
          if (!info.valid)
             problem = "chains to an address outside the GPU windows";
-         else if (ps4_vq_ok &&
+         else if (ps4_vq_ok && !known &&
                   (sceKernelVirtualQuery((void *)(uintptr_t)next, 0, &vq, sizeof(vq)) ||
                    !vq.is_direct || (uintptr_t)vq.end < next + next_dw * 4ull))
             problem = "chains to memory that isn't mapped";
+         else if (ps4_vq_ok && !known && cache) {
+            const unsigned c = ps4_vq_next++ % PS4_VQ_CACHE;
+            ps4_vq_cache[c].start = (uintptr_t)vq.start;
+            ps4_vq_cache[c].end = (uintptr_t)vq.end;
+            ps4_vq_cache[c].gen = gen;
+         }
       }
       if (problem) {
          if (ps4_corrupt_reports++ < 4) {
@@ -2054,6 +2088,51 @@ ps4_account_gpu_time(ac_drm_device *dev)
    }
 }
 
+/* rpcs3 (v02.33): where a queue submission's time goes (TSC ticks), for the app's hook ("gpu"):
+ * the command buffer chain check, the wait for a free fence slot, sceGnmSubmitCommandBuffers +
+ * sceGnmSubmitDone, the deferred unmaps/frees. Tekken 6's fight submits took ~700 us each (v02.32),
+ * the menu's ~100 us. */
+uint64_t sceKernelGetTscFrequency(void);
+static struct {
+   uint64_t n, total, check, slot, gnm, deferred, longest;
+} s_submit_stats;
+
+int ac_ps4_get_submit_stats(char *out, size_t size);
+int
+ac_ps4_get_submit_stats(char *out, size_t size)
+{
+   static uint64_t prev[6];
+   const uint64_t now[6] = {__atomic_load_n(&s_submit_stats.n, __ATOMIC_RELAXED),
+                            __atomic_load_n(&s_submit_stats.total, __ATOMIC_RELAXED),
+                            __atomic_load_n(&s_submit_stats.check, __ATOMIC_RELAXED),
+                            __atomic_load_n(&s_submit_stats.slot, __ATOMIC_RELAXED),
+                            __atomic_load_n(&s_submit_stats.gnm, __ATOMIC_RELAXED),
+                            __atomic_load_n(&s_submit_stats.deferred, __ATOMIC_RELAXED)};
+   const uint64_t longest = __atomic_exchange_n(&s_submit_stats.longest, 0, __ATOMIC_RELAXED);
+   const double us = 1e6 / (double)sceKernelGetTscFrequency();
+   const uint64_t n = now[0] - prev[0];
+   const double each = n ? 1.0 / n : 0.0;
+   snprintf(out, size,
+            "queue submits since the last ask: %llu, %.0f us each (command buffer check %.0f, fence slot wait %.0f, "
+            "sceGnmSubmit %.0f, deferred frees %.0f), longest %.0f us",
+            (unsigned long long)n, (now[1] - prev[1]) * us * each, (now[2] - prev[2]) * us * each,
+            (now[3] - prev[3]) * us * each, (now[4] - prev[4]) * us * each, (now[5] - prev[5]) * us * each,
+            longest * us);
+   memcpy(prev, now, sizeof(prev));
+   return 0;
+}
+
+/* rpcs3 (v02.33): the app's PS4 optimizations that live here (ps4_main.cpp ps4_opts_apply): bit 0 =
+ * "submit-check-cache" (ps4_check_ib_chain asks the kernel about each chained command buffer only
+ * once per mapping) */
+static unsigned ps4_app_opts = 1;
+void ac_ps4_set_options(unsigned opts);
+void
+ac_ps4_set_options(unsigned opts)
+{
+   __atomic_store_n(&ps4_app_opts, opts, __ATOMIC_RELAXED);
+}
+
 void ac_ps4_get_gpu_busy(uint64_t *busy_ticks, uint64_t *span_ticks);
 void
 ac_ps4_get_gpu_busy(uint64_t *busy_ticks, uint64_t *span_ticks)
@@ -2080,6 +2159,8 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
    unsigned num_ibs = 0;
    uint64_t user_fence_addr = 0;
    struct drm_amdgpu_cs_chunk *signal_chunk = NULL;
+   const uint64_t tsc_start = __builtin_ia32_rdtsc(); /* s_submit_stats (v02.33) */
+   uint64_t tsc_checked = tsc_start, tsc_slot = tsc_start, tsc_submitted = tsc_start;
 
    for (int i = 0; i < num_chunks; i++) {
       struct drm_amdgpu_cs_chunk *c = &chunks[i];
@@ -2141,6 +2222,7 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
          break;
       }
    }
+   tsc_checked = __builtin_ia32_rdtsc();
    ps4_record_submission(dcb, dcb_sizes, num_ibs, dev->last_seq + 1);
 
    /* Commands that would write where they mustn't: report and disable them (RADV_PS4_SCAN=1;
@@ -2165,6 +2247,7 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
       ps4_wait_seq(dev, dev->last_seq + 1 - FENCE_IB_COUNT, INT64_MAX);
       simple_mtx_lock(&dev->lock);
    }
+   tsc_slot = __builtin_ia32_rdtsc();
    ps4_account_gpu_time(dev);
    const uint64_t seq = ++dev->last_seq;
    uint32_t *fence_ib = dev->fence_ibs + (seq % FENCE_IB_COUNT) * FENCE_IB_DW;
@@ -2221,6 +2304,7 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
    }
    int r = dev->submit(submit_ibs, dcb, dcb_sizes, ccb, ccb_sizes);
    dev->submit_done();
+   tsc_submitted = __builtin_ia32_rdtsc();
    if (seq <= 40 || seq % 1000 == 0)
       ps4_log("radv/ps4: submit %llu: %u IBs (first %p, %u bytes) = %#x, GPU completed %llu, "
               "%llu memory writes checked, %u disabled\n",
@@ -2247,6 +2331,21 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
    }
    simple_mtx_unlock(&dev->lock);
    *seq_no = seq;
+
+   {
+      const uint64_t tsc_end = __builtin_ia32_rdtsc();
+      __atomic_add_fetch(&s_submit_stats.n, 1, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&s_submit_stats.total, tsc_end - tsc_start, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&s_submit_stats.check, tsc_checked - tsc_start, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&s_submit_stats.slot, tsc_slot - tsc_checked, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&s_submit_stats.gnm, tsc_submitted - tsc_slot, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&s_submit_stats.deferred, tsc_end - tsc_submitted, __ATOMIC_RELAXED);
+      uint64_t longest = __atomic_load_n(&s_submit_stats.longest, __ATOMIC_RELAXED);
+      while (tsc_end - tsc_start > longest &&
+             !__atomic_compare_exchange_n(&s_submit_stats.longest, &longest, tsc_end - tsc_start, true,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      }
+   }
    return 0;
 }
 
@@ -2787,8 +2886,37 @@ ac_drm_cs_syncobj_timeline_wait(ac_drm_device *dev, uint32_t *handles, uint64_t 
  * and the app's heap (1-1.3 GiB). Reported as 2 GiB + 1 GiB, RPCS3 (VMA: a budget of 80% of each
  * heap) kept textures cached until direct memory ran out - TTT2 died after 14 minutes, "out of
  * direct memory" (v01.59). 1 GiB + 768 MiB keeps its eviction well inside what is there. */
-#define PS4_VRAM_SIZE (1024ull << 20)
+#define PS4_VRAM_SIZE_BASE (1024ull << 20)
 #define PS4_GTT_SIZE (768ull << 20)
+
+/* rpcs3 (v02.33): a PS4 Pro running the app in its own mode ("Neo": param.sfo supports NEO mode).
+ * The GPU is still described as the base PS4's (2 shader engines, 18 compute units, the same tiling
+ * modes - Neo's default tiling; the Pro's "alternate" tile mode is never asked for), so RADV programs
+ * it exactly as on a base PS4: what this driver knows of the Pro's GPU ends there, and RPCS3 is limited
+ * by its CPU threads, not by the GPU. What is used: the Pro's GPU clock (911 MHz) is reported, and more
+ * direct memory than a base PS4 gives the app (4.5 GiB) goes half to the video memory heap. */
+int sceKernelIsNeoMode(void);
+static bool
+ps4_neo(void)
+{
+   static int s_neo = -1;
+   if (s_neo < 0)
+      s_neo = sceKernelIsNeoMode() != 0;
+   return s_neo;
+}
+
+static uint64_t
+ps4_vram_size(void)
+{
+   static uint64_t s_size;
+   if (!s_size) {
+      const uint64_t base = 4608ull << 20, have = sceKernelGetDirectMemorySize();
+      s_size = PS4_VRAM_SIZE_BASE + (have > base ? MIN2((have - base) / 2, 1024ull << 20) : 0);
+      s_size &= ~(PS4_PAGE - 1);
+   }
+   return s_size;
+}
+#define PS4_VRAM_SIZE ps4_vram_size()
 
 int
 ac_drm_query_gpu_info(ac_drm_device *dev, struct amdgpu_gpu_info *info)
@@ -2798,7 +2926,7 @@ ac_drm_query_gpu_info(ac_drm_device *dev, struct amdgpu_gpu_info *info)
    info->chip_external_rev = 0x14; /* Bonaire range: identified as CHIP_BONAIRE (gfx7) */
    info->family_id = FAMILY_CI;
    info->ids_flags = AMDGPU_IDS_FLAGS_FUSION;
-   info->max_engine_clk = 800000;
+   info->max_engine_clk = ps4_neo() ? 911000 : 800000;
    info->max_memory_clk = 1375000;
    info->num_shader_engines = 2;
    info->num_shader_arrays_per_engine = 1;
@@ -2826,7 +2954,7 @@ ps4_dev_info(ac_drm_device *dev, struct drm_amdgpu_info_device *d)
    d->num_shader_engines = 2;
    d->num_shader_arrays_per_engine = 1;
    d->gpu_counter_freq = 100000;
-   d->max_engine_clock = 800000;
+   d->max_engine_clock = ps4_neo() ? 911000 : 800000;
    d->max_memory_clock = 1375000;
    d->cu_active_number = 18;
    d->cu_bitmap[0][0] = 0x1ff;

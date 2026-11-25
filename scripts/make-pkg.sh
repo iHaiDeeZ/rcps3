@@ -50,9 +50,11 @@ if [ "${SFO_STYLE:-retroarch}" = retroarch ]; then
     set_entry FORMAT Utf8 4 obs
     set_entry SYSTEM_VER Integer 4 0x3fc
 else
-    # Plain OpenOrbis/PSChrome values (known to launch with the default PAID).
+    # Plain OpenOrbis/PSChrome values (known to launch with the default PAID). SFO_ATTRIBUTE replaces
+    # ATTRIBUTE, e.g. 0x800000 = "supports NEO mode": a PS4 Pro runs the app in its own mode (CPU 2.13 GHz
+    # instead of 1.6, the full GPU); a base PS4 ignores it.
     set_entry APP_TYPE Integer 4 1
-    set_entry ATTRIBUTE Integer 4 0
+    set_entry ATTRIBUTE Integer 4 "${SFO_ATTRIBUTE:-0}"
     set_entry CATEGORY Utf8 4 gd
     set_entry SYSTEM_VER Integer 4 0
 fi

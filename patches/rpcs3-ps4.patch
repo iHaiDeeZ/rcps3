@@ -257,10 +257,10 @@ index e8c7ab6e9..b49fbf9b1 100644
  	static const std::string s_dir = []
  	{
 diff --git a/Utilities/JITASM.cpp b/Utilities/JITASM.cpp
-index 962f347bf..8ee964fc7 100644
+index 962f347bf..9cfe20898 100644
 --- a/Utilities/JITASM.cpp
 +++ b/Utilities/JITASM.cpp
-@@ -14,7 +14,7 @@
+@@ -14,14 +14,46 @@
  #define CAN_OVERCOMMIT
  #endif
  
@@ -269,11 +269,26 @@ index 962f347bf..8ee964fc7 100644
  #include <mutex>
  #endif
  
-@@ -22,6 +22,23 @@ LOG_CHANNEL(jit_log, "JIT");
++#ifdef __ORBIS__
++#include <atomic>
++#endif
++
+ LOG_CHANNEL(jit_log, "JIT");
  
++#ifdef __ORBIS__
++// rpcs3/ps4/ps4_hook.cpp: the hook names recompiled code by host address (PPU and SPU functions)
++extern std::atomic<bool> g_ps4_jit_note_on;
++void ps4_jit_note(uptr addr, usz size, std::string_view name);
++#endif
++
  void jit_announce(uptr func, usz size, std::string_view name)
  {
 +#ifdef __ORBIS__
++	if (size && name.size() && g_ps4_jit_note_on.load(std::memory_order_relaxed))
++	{
++		ps4_jit_note(func, size, name);
++	}
++
 +	// PS4 (rpcs3): with the profiler on (/data/rpcs3/profile.txt), every compiled function goes into
 +	// /data/rpcs3/jit.map ("address size name"), so the profiler's "jit" samples can be named -
 +	// PPU functions are named after their PS3 address (__0x...)
@@ -294,7 +309,7 @@ index 962f347bf..8ee964fc7 100644
  #if 0
  	static const struct tmp_perf_map
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..da1171995 100644
+index 322333c11..2626ecc0f 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,26 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -501,13 +516,30 @@ index 322333c11..da1171995 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -2846,8 +2945,90 @@ void thread_base::initialize(void (*error_cb)())
+@@ -2846,8 +2945,115 @@ void thread_base::initialize(void (*error_cb)())
  	set_name(thread_ctrl::get_name_cached());
  }
  
 +#ifdef __ORBIS__
 +extern "C" void ps4_watch_thread(const char* name); // port/ps4_sampler.cpp
 +extern "C" void ps4_sampler_register_thread(const char* name); // port/ps4_sampler.cpp
++bool ps4_opt_on(u32 bit); // rpcs3/ps4/ps4_main.cpp: a PS4 optimization switched on
++void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++
++// PS4 (rpcs3, "audio-prio", v02.33): the calling thread produces sound - a game mixer found by what it
++// does (lv2/sys_event.cpp: it receives cellAudio's events) rather than by its name. Above the
++// emulation from now on (set_native_priority keeps it there).
++void ps4_make_audio_thread(std::string_view why)
++{
++	if (ps4_tls_audio_thread || !ps4_opt_on(128))
++	{
++		return;
++	}
++
++	ps4_tls_audio_thread = true;
++	reinterpret_cast<ps4_set_prio_fn>(&scePthreadSetprio)(scePthreadSelf(), 600);
++	ps4_trace("audio: '%s' %.*s: priority 600, above the emulation", thread_ctrl::get_name().c_str(), static_cast<int>(why.size()), why.data());
++}
 +#endif
 +
  void thread_base::set_name(std::string name)
@@ -542,6 +574,11 @@ index 322333c11..da1171995 100644
 +
 +		// and per game (high-prio-<title ID>.txt)
 +		audio |= ps4_is_high_prio_thread(name);
++
++		// Bandai Namco's sound library (v02.33, "audio-prio"): Tekken 6's mixer "bnusCoreUpdateThread"
++		// and its "bnusCoreDecoderAT3PThread" ran at the emulation's priority behind six busy SPURS
++		// threads - the game's sound stuttered while the output never ran short
++		audio |= name.find("bnus") != umax && ps4_opt_on(128);
 +
 +		if (audio && !ps4_tls_audio_thread)
 +		{
@@ -579,7 +616,10 @@ index 322333c11..da1171995 100644
 +	// and 50-95%). Its thread table keeps the name pointer: a copy that lives on.
 +	// The emulated SPUs too (the first ones to start; the profiler keeps 12 threads): God of War's
 +	// main thread mostly sleeps polling - for SPU jobs? (v01.38)
-+	if (name == "rsx::thread" || name.starts_with("PPU[0x1000000]") || name.starts_with("SPU[") || name.find("Presentation") != umax)
++	// v02.33 (the hook's "samples"/"jit"): every PPU thread, the RSX offloader and cellAudio's thread; the
++	// profiler keeps 24, and a thread's slot is free again when it ends
++	if (name == "rsx::thread" || name.starts_with("PPU[") || name.starts_with("SPU[") || name.find("Presentation") != umax ||
++		name == "RSX Offloader" || name == "cellAudio Thread")
 +	{
 +		static thread_local bool s_registered = false;
 +		if (!s_registered)
@@ -592,7 +632,7 @@ index 322333c11..da1171995 100644
  #ifdef _WIN32
  	if (SetThreadDescriptionImport)
  	{
-@@ -3267,6 +3448,14 @@ thread_base::~thread_base() noexcept
+@@ -3267,6 +3473,14 @@ thread_base::~thread_base() noexcept
  		pthread_join(reinterpret_cast<pthread_t>(m_thread.load()), nullptr);
  #endif
  	}
@@ -607,7 +647,7 @@ index 322333c11..da1171995 100644
  }
  
  bool thread_base::join(bool dtor) const
-@@ -3429,6 +3618,14 @@ void thread_base::exec()
+@@ -3429,6 +3643,14 @@ void thread_base::exec()
  
  void thread_ctrl::set_name(std::string name)
  {
@@ -622,7 +662,7 @@ index 322333c11..da1171995 100644
  	ensure(g_tls_this_thread);
  	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
  	g_tls_this_thread->set_name(std::move(name));
-@@ -3843,6 +4040,19 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3843,6 +4065,19 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -642,7 +682,7 @@ index 322333c11..da1171995 100644
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +4084,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +4109,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -652,7 +692,7 @@ index 322333c11..da1171995 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +4113,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +4138,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -670,7 +710,7 @@ index 322333c11..da1171995 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4176,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4201,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -686,7 +726,7 @@ index 322333c11..da1171995 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4238,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4263,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
@@ -1003,10 +1043,64 @@ index 1cf1a8e78..734db2c91 100644
  	{
  		thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(get_class()));
 diff --git a/rpcs3/Emu/Cell/Modules/cellAudio.cpp b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
-index 2d857debd..9ecab9ab9 100644
+index 2d857debd..85ad9e0e1 100644
 --- a/rpcs3/Emu/Cell/Modules/cellAudio.cpp
 +++ b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
-@@ -1076,6 +1076,37 @@ void cell_audio_thread::operator()()
+@@ -25,6 +25,53 @@ extern atomic_t<recording_mode> g_recording_mode;
+ 
+ extern void lv2_sleep(u64 timeout, ppu_thread* ppu = nullptr);
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3): the event queue keys games gave cellAudioSetNotifyEventQueue - the threads waiting on
++// them are the game's sound mixers (lv2/sys_event.cpp raises them above the emulation, "audio-prio")
++std::atomic<u64> g_ps4_audio_keys[4]{};
++bool ps4_opt_on(u32 bit); // ps4/ps4_main.cpp: a PS4 optimization switched on
++void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++
++namespace
++{
++	// For the hook's "audio" and the "audio:" line in boot-trace.log (every 10 s): how often a game audio
++	// block came late and what became of it
++	struct ps4_audio_counters
++	{
++		atomic_t<u64> periods{0};        // blocks mixed into the output
++		atomic_t<u64> late{0};           // periods that waited for a late game block ("audio-wait")
++		atomic_t<u64> late_arrived{0};   // ... and got it
++		atomic_t<u64> late_wait_us{0};   // time waited for them
++		atomic_t<u64> silent_mixed{0};   // periods mixed with an active port's block missing (silence in its place)
++		atomic_t<u64> skipped{0};        // periods where every port's block was missing (time moved on, nothing played)
++		atomic_t<u64> low_fill{0};       // periods with the output buffer under half its target
++		atomic_t<u32> min_fill_pct{1000};
++	};
++
++	ps4_audio_counters s_ps4_audio, s_ps4_audio_total;
++
++	std::string ps4_audio_counters_text(ps4_audio_counters& c, bool reset)
++	{
++		const auto take = [&](atomic_t<u64>& v) { return reset ? v.exchange(0) : v.load(); };
++		const u64 periods = take(c.periods), late = take(c.late), arrived = take(c.late_arrived), waited = take(c.late_wait_us);
++		const u64 silent = take(c.silent_mixed), skipped = take(c.skipped), low = take(c.low_fill);
++		const u32 min_fill = reset ? c.min_fill_pct.exchange(1000) : c.min_fill_pct.load();
++		return fmt::format("%llu blocks, %llu late game blocks (%llu came in time, %.1f ms waited each), %llu mixed with a port silent, "
++			"%llu skipped (all ports silent), buffer under half %llu times, lowest %u%% of the target",
++			periods, late, arrived, late ? waited / 1000.0 / late : 0.0, silent, skipped, low, min_fill > 999 ? 0 : min_fill);
++	}
++}
++
++// The hook's "audio" (ps4/ps4_main.cpp ps4_audio_status)
++std::string ps4_cell_audio_status()
++{
++	return "cellAudio since start: " + ps4_audio_counters_text(s_ps4_audio_total, false) +
++		fmt::format("\ncellAudio settings: buffer %u ms, time stretching %s, disable sampling skip %s, audio-wait %s, audio-prio %s\n",
++			g_cfg.audio.desired_buffer_duration.get(), g_cfg.audio.enable_time_stretching ? "on" : "off",
++			g_cfg.audio.disable_sampling_skip ? "on" : "off", ps4_opt_on(64) ? "on" : "off", ps4_opt_on(128) ? "on" : "off");
++}
++#endif
++
+ template <>
+ void fmt_class_string<CellAudioError>::format(std::string& out, u64 arg)
+ {
+@@ -1076,6 +1123,44 @@ void cell_audio_thread::operator()()
  				}
  			}
  
@@ -1025,6 +1119,11 @@ index 2d857debd..9ecab9ab9 100644
 +				s_min_fill = std::min(s_min_fill, fill);
 +				s_low_periods += fill < 0.75f;
 +
++				// v02.33: the fill for the late-block counters (where blocks are mixed)
++				const u32 fill_pct = static_cast<u32>(std::min(fill, 9.99f) * 100);
++				s_ps4_audio.min_fill_pct.fetch_op([&](u32& v) { v = std::min(v, fill_pct); });
++				s_ps4_audio_total.min_fill_pct.fetch_op([&](u32& v) { v = std::min(v, fill_pct); });
++
 +				if (!s_stats_start)
 +				{
 +					s_stats_start = timestamp;
@@ -1033,6 +1132,8 @@ index 2d857debd..9ecab9ab9 100644
 +				{
 +					cellAudio.warning("PS4 stats: %u periods, buffer under 75%% of target in %u, lowest %.0f%%; speed changed %u times, slowest %.2f",
 +						s_periods, s_low_periods, s_min_fill * 100, s_changes, s_min_ratio);
++					// v02.33: what became of the game's late audio blocks, in boot-trace.log
++					ps4_trace("audio: %s", ps4_audio_counters_text(s_ps4_audio, true).c_str());
 +					s_stats_start = timestamp;
 +					s_periods = s_changes = s_low_periods = 0;
 +					s_min_ratio = s_last_ratio = ratio;
@@ -1044,6 +1145,128 @@ index 2d857debd..9ecab9ab9 100644
  			//  1.0 means exactly as desired
  			// <1.0 means not as full as desired
  			// >1.0 means more full than desired
+@@ -1116,21 +1201,72 @@ void cell_audio_thread::operator()()
+ 			//cellAudio.error("active=%u, in_progress=%u, untouched=%u, incomplete=%u", active_ports, in_progress, untouched, incomplete);
+ 			bool waited_long_enough = false;
+ 
++#ifdef __ORBIS__
++			// PS4 (rpcs3, "audio-wait", v02.33): with Disable Sampling Skip (PS4 default v7) a game audio
++			// block that came a moment late was mixed as silence - each one a dropout (DMC4's capture: ~26
++			// silent 256-sample blocks a second inside the sound, v01.89; Tekken 6's sound "stutters" with
++			// the output never short). The game's mixer runs on a PPU/SPU thread that the busy emulation
++			// threads delay by a millisecond or two. Wait for its block up to one more period while the
++			// output buffer holds at least half its target (it covers the wait), then mix what is there.
++			static u64 s_ps4_late_period = umax;
++			static u64 s_ps4_late_since = 0;
++			const bool ps4_late_wait = g_cfg.audio.disable_sampling_skip && ps4_opt_on(64) &&
++				time_since_last_period < m_dynamic_period + cfg.audio_block_period &&
++				enqueued_playtime * 2 >= desired_duration_adjusted;
++
++			if (untouched > untouched_expected && s_ps4_late_period != m_counter)
++			{
++				if (ps4_late_wait)
++				{
++					s_ps4_late_period = m_counter;
++					s_ps4_late_since = timestamp;
++					s_ps4_audio.late++;
++					s_ps4_audio_total.late++;
++				}
++			}
++			else if (untouched <= untouched_expected && s_ps4_late_period == m_counter && s_ps4_late_since)
++			{
++				// the late block came in time
++				s_ps4_audio.late_arrived++;
++				s_ps4_audio_total.late_arrived++;
++				s_ps4_audio.late_wait_us += timestamp - s_ps4_late_since;
++				s_ps4_audio_total.late_wait_us += timestamp - s_ps4_late_since;
++				s_ps4_late_since = 0;
++			}
++
++			const bool skip_late = g_cfg.audio.disable_sampling_skip && !(ps4_late_wait && s_ps4_late_period == m_counter);
++#else
++			const bool skip_late = g_cfg.audio.disable_sampling_skip;
++#endif
++
+ 			if (untouched > untouched_expected)
+ 			{
+ 				// Games may sometimes "skip" audio periods entirely if they're falling behind (a sort of "frameskip" for audio)
+ 				// As such, if the game doesn't touch buffers for too long we stop waiting for them
+ 				if (
+ 					(untouched == active_ports && time_since_last_period > cfg.fully_untouched_timeout) ||
+-					(time_since_last_period > cfg.partially_untouched_timeout) || g_cfg.audio.disable_sampling_skip
++					(time_since_last_period > cfg.partially_untouched_timeout) || skip_late
+ 				   )
+ 				{
+ 					expect_untouched(untouched);
+ 
++#ifdef __ORBIS__
++					if (s_ps4_late_period == m_counter && s_ps4_late_since)
++					{
++						s_ps4_audio.late_wait_us += timestamp - s_ps4_late_since;
++						s_ps4_audio_total.late_wait_us += timestamp - s_ps4_late_since;
++						s_ps4_late_since = 0;
++					}
++#endif
++
+ 					if (untouched >= active_ports)
+ 					{
+ 						// There's no audio in any buffer, simply advance time and hope the game recovers
+ 						cellAudio.trace("advancing time: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
++#ifdef __ORBIS__
++						s_ps4_audio.skipped++;
++						s_ps4_audio_total.skipped++;
++#endif
+ 						advance(timestamp);
+ 						continue;
+ 					}
+@@ -1140,6 +1276,10 @@ void cell_audio_thread::operator()()
+ 					// touched and untouched. Mix what is there instead: the untouched ports were memset, so
+ 					// they contribute silence, which is exactly what they hold.
+ 					cellAudio.trace("mixing partially untouched buffers: untouched=%u/%u, enqueued_buffers=%llu", untouched, active_ports, enqueued_buffers);
++#ifdef __ORBIS__
++					s_ps4_audio.silent_mixed++;
++					s_ps4_audio_total.silent_mixed++;
++#endif
+ 					waited_long_enough = true;
+ 				}
+ 				else
+@@ -1239,6 +1379,16 @@ void cell_audio_thread::operator()()
+ 		// Enqueue
+ 		ringbuffer->enqueue();
+ 
++#ifdef __ORBIS__
++		s_ps4_audio.periods++;
++		s_ps4_audio_total.periods++;
++		if (cfg.buffering_enabled && ringbuffer->get_enqueued_playtime() * 2 < cfg.desired_buffer_duration)
++		{
++			s_ps4_audio.low_fill++;
++			s_ps4_audio_total.low_fill++;
++		}
++#endif
++
+ 		// Advance time
+ 		advance(timestamp);
+ 	}
+@@ -2200,6 +2350,19 @@ error_code AudioSetNotifyEventQueue(ppu_thread& ppu, u64 key, u32 iFlags)
+ 
+ 	g_audio.key_count %= lv2_event_port::id_count;
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3): the threads that wait on this queue are the game's sound mixers (sys_event.cpp
++	// raises them above the emulation: "audio-prio")
++	for (auto& k : g_ps4_audio_keys)
++	{
++		u64 expected = 0;
++		if (k.load() == key || k.compare_exchange_strong(expected, key))
++		{
++			break;
++		}
++	}
++#endif
++
+ 	return CELL_OK;
+ }
+ 
 diff --git a/rpcs3/Emu/Cell/Modules/cellMic.h b/rpcs3/Emu/Cell/Modules/cellMic.h
 index 5f9eb7954..f6e3a4048 100644
 --- a/rpcs3/Emu/Cell/Modules/cellMic.h
@@ -4571,7 +4794,7 @@ index 1cc28a3b5..3ba73cd13 100644
  			return { CELL_EPERM, thread_id };
  		}
 diff --git a/rpcs3/Emu/Cell/lv2/sys_event.cpp b/rpcs3/Emu/Cell/lv2/sys_event.cpp
-index b405788ca..abcc464f3 100644
+index b405788ca..310328ac4 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_event.cpp
 +++ b/rpcs3/Emu/Cell/lv2/sys_event.cpp
 @@ -1,4 +1,5 @@
@@ -4580,7 +4803,41 @@ index b405788ca..abcc464f3 100644
  #include "sys_event.h"
  
  #include "Emu/IdManager.h"
-@@ -466,6 +467,10 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
+@@ -14,6 +15,33 @@
+ 
+ LOG_CHANNEL(sys_event);
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3, "audio-prio", v02.33): a PPU thread receiving cellAudio's events (a queue whose key the game
++// gave cellAudioSetNotifyEventQueue) is the game's sound mixer. It goes above the emulation's threads, as
++// threads named like sound ones do (Utilities/Thread.cpp): busy SPU/RSX threads delayed it and its
++// blocks came late (Tekken 6's mixer is "bnusCoreUpdateThread", a name the list didn't know).
++extern std::atomic<u64> g_ps4_audio_keys[4]; // Modules/cellAudio.cpp
++void ps4_make_audio_thread(std::string_view why); // Utilities/Thread.cpp
++
++static bool ps4_is_audio_queue(u64 key)
++{
++	if (!key)
++	{
++		return false;
++	}
++
++	for (const auto& k : g_ps4_audio_keys)
++	{
++		if (k.load(std::memory_order_relaxed) == key)
++		{
++			return true;
++		}
++	}
++
++	return false;
++}
++#endif
++
+ lv2_event_queue::lv2_event_queue(u32 protocol, s32 type, s32 size, u64 name, u64 ipc_key) noexcept
+ 	: id(idm::last_id<lv2_event_queue>())
+ 	, protocol{static_cast<u8>(protocol)}
+@@ -466,6 +494,10 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
  {
  	ppu.state += cpu_flag::wait;
  
@@ -4591,6 +4848,20 @@ index b405788ca..abcc464f3 100644
  	sys_event.trace("sys_event_queue_receive(equeue_id=0x%x, *0x%x, timeout=0x%llx)", equeue_id, dummy_event, timeout);
  
  	ppu.gpr[3] = CELL_OK;
+@@ -477,6 +509,13 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
+ 			return CELL_EINVAL;
+ 		}
+ 
++#ifdef __ORBIS__
++		if (ps4_is_audio_queue(queue.key))
++		{
++			ps4_make_audio_thread("receives cellAudio's events");
++		}
++#endif
++
+ 		lv2_obj::prepare_for_sleep(ppu);
+ 
+ 		std::lock_guard lock(queue.mutex);
 diff --git a/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp b/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp
 index e5c556d3b..c990d1f89 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp
@@ -5624,6 +5895,21 @@ index 000000000..bd5057c8e
 +		};
 +	}
 +}
+diff --git a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
+index 683e6dbec..90c31ea43 100644
+--- a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
++++ b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
+@@ -186,6 +186,10 @@ namespace rsx
+ 			add_signed_slider(&g_cfg.video.vblank_rate, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_VBLANK_FREQUENCY, " Hz", 30, {}, 30);
+ 			add_checkbox(&g_cfg.video.vblank_ntsc, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_VBLANK_NTSC);
+ 			add_checkbox(&g_cfg.video.handle_tiled_memory, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_RSX_MEMORY_TILING);
++#ifdef __ORBIS__
++			// PS4 (rpcs3): every PS4 optimization at once - off for comparing with the upstream code paths
++			add_checkbox(&g_cfg.misc.ps4_optimizations, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_PS4_OPTIMIZATIONS);
++#endif
+ 
+ 			apply_layout();
+ 		}
 diff --git a/rpcs3/Emu/RSX/Overlays/overlay_fonts.h b/rpcs3/Emu/RSX/Overlays/overlay_fonts.h
 index 8bdd3df5c..a60f4d885 100644
 --- a/rpcs3/Emu/RSX/Overlays/overlay_fonts.h
@@ -5778,22 +6064,31 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..1b00258b3 100644
+index bc04cb611..002ff0641 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
-@@ -18,6 +18,11 @@ using spu_rdata_t = std::byte[128];
+@@ -18,6 +18,20 @@ using spu_rdata_t = std::byte[128];
  extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
  extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
  
 +#ifdef __ORBIS__
 +bool ps4_rsx_idle_sleep(u64 us); // ps4/ps4_main.cpp
-+extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 1 = fifo-batch off
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 1 = fifo-batch off, 512 = fifo-put-cache off
++
++// PS4 (rpcs3, "fifo-put-cache", v02.33): the commands before a PUT value once read stay valid (the PPU
++// writes only past PUT, and a jump makes set_get forget the value), so a packet that starts there needs
++// no new read of PUT. Each packet read PUT twice (its start, its first argument): PUT shares its cache
++// line with GET and the PPU writes it on another core (Tekken 6: ~1.3% of the RSX thread, v02.32 profile)
++static inline bool ps4_put_known(u32 put_seen, u32 pos)
++{
++	return static_cast<s32>(put_seen - pos) > 0 && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 512);
++}
 +#endif
 +
  namespace rsx
  {
  	namespace FIFO
-@@ -36,15 +41,19 @@ namespace rsx
+@@ -36,15 +50,19 @@ namespace rsx
  
  		void FIFO_control::sync_get() const
  		{
@@ -5820,7 +6115,29 @@ index bc04cb611..1b00258b3 100644
  		}
  
  		void FIFO_control::restore_state(u32 cmd, u32 count, u32 position)
-@@ -221,6 +230,7 @@ namespace rsx
+@@ -53,6 +71,9 @@ namespace rsx
+ 			m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
+ 			m_remaining_commands = count;
+ 			m_fifo_pos = position - (count ? 4 : 0);
++#ifdef __ORBIS__
++			m_put_seen = m_fifo_pos; // read PUT again at the restored position
++#endif
+ 			m_args_ptr = m_iotable->get_addr(m_fifo_pos);
+ 			m_command_reg = (m_cmd & 0xffff) + m_command_inc * (((m_cmd >> 18) - count) & 0x7ff) - m_command_inc;
+ 		}
+@@ -61,7 +82,11 @@ namespace rsx
+ 		{
+ 			m_fifo_pos += 4;
+ 
++#ifdef __ORBIS__
++			if (!m_cache_size && wait && !ps4_put_known(m_put_seen, m_fifo_pos) && read_put<false>() == m_fifo_pos)
++#else
+ 			if (!m_cache_size && wait && read_put<false>() == m_fifo_pos)
++#endif
+ 			{
+ 				// NOTE: Only supposed to be invoked to wait for a single arg on command[0] (4 bytes)
+ 				// Wait for put to allow us to procceed execution
+@@ -221,6 +246,7 @@ namespace rsx
  		void FIFO_control::set_get(u32 get, u32 spin_cmd)
  		{
  			invalidate_cache();
@@ -5828,7 +6145,7 @@ index bc04cb611..1b00258b3 100644
  
  			m_thread->last_code_jump = m_fifo_pos;
  
-@@ -312,11 +322,33 @@ namespace rsx
+@@ -312,11 +338,33 @@ namespace rsx
  				}
  				else
  				{
@@ -5862,15 +6179,27 @@ index bc04cb611..1b00258b3 100644
  
  					m_args_ptr += 4;
  					arg = vm::read32(m_args_ptr);
-@@ -393,6 +425,7 @@ namespace rsx
+@@ -392,7 +440,19 @@ namespace rsx
+ 
  			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
  			{
++#ifdef __ORBIS__
++				// "fifo-put-cache": the PUT read before, while this packet lies before it
++				u32 put = m_put_seen;
++
++				if (!ps4_put_known(put, m_fifo_pos))
++				{
++					put = read_put();
++					m_put_seen = put;
++				}
++#else
  				const u32 put = read_put();
 +				m_put_seen = put;
++#endif
  
  				if (put == m_fifo_pos)
  				{
-@@ -404,6 +437,10 @@ namespace rsx
+@@ -404,6 +464,10 @@ namespace rsx
  				if (const u32 addr = m_iotable->get_addr(m_fifo_pos); addr + 1)
  				{
  					m_cmd = vm::read32(addr);
@@ -5881,7 +6210,7 @@ index bc04cb611..1b00258b3 100644
  				}
  				else
  				{
-@@ -665,7 +702,9 @@ namespace rsx
+@@ -665,7 +729,9 @@ namespace rsx
  		}
  	}
  
@@ -5892,7 +6221,7 @@ index bc04cb611..1b00258b3 100644
  	{
  		FIFO::register_pair command;
  		fifo_ctrl->read(command);
-@@ -684,7 +723,7 @@ namespace rsx
+@@ -684,7 +750,7 @@ namespace rsx
  					performance_counters.state = FIFO::state::nop;
  				}
  
@@ -5901,7 +6230,7 @@ index bc04cb611..1b00258b3 100644
  			}
  			case FIFO::FIFO_EMPTY:
  			{
-@@ -695,21 +734,27 @@ namespace rsx
+@@ -695,21 +761,27 @@ namespace rsx
  				}
  				else
  				{
@@ -5932,7 +6261,7 @@ index bc04cb611..1b00258b3 100644
  			}
  			}
  
-@@ -738,7 +783,7 @@ namespace rsx
+@@ -738,7 +810,7 @@ namespace rsx
  
  				//rsx_log.warning("rsx jump(0x%x) #addr=0x%x, cmd=0x%x, get=0x%x, put=0x%x", offs, m_ioAddress + get, cmd, get, put);
  				fifo_ctrl->set_get(offs, cmd);
@@ -5941,7 +6270,7 @@ index bc04cb611..1b00258b3 100644
  			}
  			if ((cmd & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD)
  			{
-@@ -747,14 +792,14 @@ namespace rsx
+@@ -747,14 +819,14 @@ namespace rsx
  					// Only one layer is allowed in the call stack.
  					rsx_log.error("FIFO: CALL found inside a subroutine (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -5958,7 +6287,7 @@ index bc04cb611..1b00258b3 100644
  			}
  			if ((cmd & RSX_METHOD_RETURN_MASK) == RSX_METHOD_RETURN_CMD)
  			{
-@@ -762,7 +807,7 @@ namespace rsx
+@@ -762,7 +834,7 @@ namespace rsx
  				{
  					rsx_log.error("FIFO: RET found without corresponding CALL (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -5967,7 +6296,7 @@ index bc04cb611..1b00258b3 100644
  				}
  
  				// Optimize returning to another CALL
-@@ -778,14 +823,14 @@ namespace rsx
+@@ -778,14 +850,14 @@ namespace rsx
  							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
  							last_known_code_start = ctrl->get;
  							fifo_ret_addr += 4;
@@ -5984,7 +6313,7 @@ index bc04cb611..1b00258b3 100644
  			}
  
  			// If we reached here, this is likely an error
-@@ -910,6 +955,10 @@ namespace rsx
+@@ -910,6 +982,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
  
@@ -5995,7 +6324,7 @@ index bc04cb611..1b00258b3 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +979,26 @@ namespace rsx
+@@ -930,6 +1006,26 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -6674,6 +7003,20 @@ index 4925d8830..a7e712b67 100644
  
  		// Signal fence
  		submit_info.pfence->signal_flushed();
+diff --git a/rpcs3/Emu/RSX/VK/VKCommandStream.h b/rpcs3/Emu/RSX/VK/VKCommandStream.h
+index 72c0fee56..fe513d735 100644
+--- a/rpcs3/Emu/RSX/VK/VKCommandStream.h
++++ b/rpcs3/Emu/RSX/VK/VKCommandStream.h
+@@ -10,6 +10,9 @@ namespace vk
+ 	enum rctrl_command : u32 // callback commands
+ 	{
+ 		rctrl_queue_submit = 0x80000000,
++#ifdef __ORBIS__
++		rctrl_ps4_present = 0x80000001, // PS4 (rpcs3): present a frame behind its submit (VKPresent.cpp)
++#endif
+ 	};
+ 
+ 	struct submit_packet
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
 index 0f387462b..9ab24c378 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
@@ -6899,7 +7242,7 @@ index 0f387462b..9ab24c378 100644
  	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
  	{
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..745cce8fe 100644
+index 929b70d9c..3f4787653 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 @@ -1029,6 +1029,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
@@ -6925,6 +7268,68 @@ index 929b70d9c..745cce8fe 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
+@@ -2725,6 +2733,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+ 		free(packet);
+ 		break;
+ 	}
++#ifdef __ORBIS__
++	case vk::rctrl_ps4_present:
++	{
++		// PS4 (rpcs3, async-present): the frame's submit (queued before this job) is done; present its
++		// image - ps4_vulkan.cpp queues the flip behind everything submitted. Under the submit lock: the
++		// RSX thread's own (synchronous) submits use the same queue.
++		vk::acquire_global_submit_lock();
++		const VkResult error = m_swapchain->present(VK_NULL_HANDLE, static_cast<u32>(reinterpret_cast<uptr>(args)));
++		vk::release_global_submit_lock();
++
++		if (error != VK_SUCCESS)
++		{
++			m_ps4_present_error = static_cast<s32>(error);
++		}
++
++		m_ps4_presents_done++;
++		break;
++	}
++#endif
+ 	default:
+ 		rsx::thread::renderctl(request_code, args);
+ 	}
+diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.h b/rpcs3/Emu/RSX/VK/VKGSRender.h
+index 6b7ea5af1..52d093a01 100644
+--- a/rpcs3/Emu/RSX/VK/VKGSRender.h
++++ b/rpcs3/Emu/RSX/VK/VKGSRender.h
+@@ -97,6 +97,15 @@ private:
+ 	std::unique_ptr<vk::swapchain_base> m_swapchain;
+ 	vk::instance m_instance;
+ 	vk::render_device *m_device;
++#ifdef __ORBIS__
++	// PS4 (rpcs3, "async-present"): presents queued to the Multithreaded RSX offloader and done there
++	// (VKPresent.cpp), and the last error one returned (handled at the next flip)
++	atomic_t<u64> m_ps4_presents_queued{0};
++	atomic_t<u64> m_ps4_presents_done{0};
++	atomic_t<s32> m_ps4_present_error{0};
++	void ps4_wait_present(u64 ticket);
++	void ps4_handle_present_result(VkResult error);
++#endif
+ 
+ 	//Vulkan internals
+ 	std::unique_ptr<vk::query_pool_manager> m_occlusion_query_manager;
+diff --git a/rpcs3/Emu/RSX/VK/VKGSRenderTypes.hpp b/rpcs3/Emu/RSX/VK/VKGSRenderTypes.hpp
+index f817fe363..f0a86dcb3 100644
+--- a/rpcs3/Emu/RSX/VK/VKGSRenderTypes.hpp
++++ b/rpcs3/Emu/RSX/VK/VKGSRenderTypes.hpp
+@@ -181,6 +181,11 @@ namespace vk
+ 
+ 		u32 present_image = -1;
+ 		command_buffer_chunk* swap_command_buffer = nullptr;
++#ifdef __ORBIS__
++		// PS4 (rpcs3): its present, queued to the offloader (VKPresent.cpp): done once
++		// VKGSRender::m_ps4_presents_done reaches this
++		u64 ps4_present_ticket = 0;
++#endif
+ 
+ 		data_heap_manager::managed_heap_snapshot_t heap_snapshot;
+ 		u64 last_frame_sync_time = 0;
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 index 5621c6519..ec468c672 100644
 --- a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
@@ -7131,20 +7536,98 @@ index c9bed759b..d3c2d1be4 100644
  
  namespace rpcs3
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index c1db90ad0..2d17b271e 100644
+index c1db90ad0..8f4f4c6db 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-@@ -151,11 +151,24 @@ void VKGSRender::present(vk::frame_context_t *ctx)
+@@ -11,6 +11,10 @@
+ #include "upscalers/nearest_pass.hpp"
+ #include "util/asm.hpp"
+ #include "util/video_provider.h"
++#ifdef __ORBIS__
++#include "VKCommandStream.h"
++#include "Emu/RSX/RSXOffload.h"
++#endif
+ 
+ extern atomic_t<bool> g_user_asked_for_screenshot;
+ extern atomic_t<recording_mode> g_recording_mode;
+@@ -146,16 +150,91 @@ bool VKGSRender::reinitialize_swapchain()
+ 	return true;
+ }
+ 
++#ifdef __ORBIS__
++bool ps4_opt_on(u32 bit); // ps4/ps4_main.cpp: a PS4 optimization switched on
++
++// A present the offloader did returned an error: as present() would have handled it (next flip)
++void VKGSRender::ps4_handle_present_result(VkResult error)
++{
++	switch (error)
++	{
++	case VK_SUCCESS:
++		break;
++	case VK_SUBOPTIMAL_KHR:
++		should_reinitialize_swapchain = true;
++		break;
++	case VK_ERROR_OUT_OF_DATE_KHR:
++		swapchain_unavailable = true;
++		break;
++	default:
++		rsx_log.error("VkPresent returned unexpected error code %lld. Will attempt to recreate the swapchain.", static_cast<s64>(error));
++		swapchain_unavailable = true;
++		break;
++	}
++}
++
++// Until the offloader has done the present with this ticket (frame_context_cleanup: before the frame's
++// context and swapchain image are used again; normally long done by then)
++void VKGSRender::ps4_wait_present(u64 ticket)
++{
++	if (m_ps4_presents_done.load() >= ticket)
++	{
++		return;
++	}
++
++	const u64 start = get_system_time();
++	while (m_ps4_presents_done.load() < ticket)
++	{
++		if (get_system_time() - start > 2'000'000)
++		{
++			rsx_log.error("PS4: present %llu not done by the offloader after 2 s (done %llu)", ticket, m_ps4_presents_done.load());
++			m_ps4_presents_done = ticket;
++			break;
++		}
++
++		std::this_thread::yield();
++	}
++}
++#endif
++
+ void VKGSRender::present(vk::frame_context_t *ctx)
+ {
  	ensure(ctx->present_image != umax);
  
++#ifdef __ORBIS__
++	// PS4 (rpcs3, "async-present", v02.33): with Multithreaded RSX the frame's queue submit is the
++	// offloader's job, and present waited here for it (vk::fence::wait_flush: 6.6-9% of the RSX thread in
++	// Tekken 6 fights, v02.32 - "present waited ~66 ms per second"). Now the present itself goes to the
++	// offloader, behind the submit (its jobs run in order), and the RSX thread goes on with the next frame.
++	// ps4_vulkan.cpp's present only queues the flip for its flip thread, which waits for the GPU.
++	if (g_cfg.video.multithreaded_rsx && ps4_opt_on(32) && !swapchain_unavailable)
++	{
++		ctx->ps4_present_ticket = ++m_ps4_presents_queued;
++		g_fxo->get<rsx::dma_manager>().backend_ctrl(vk::rctrl_ps4_present, reinterpret_cast<void*>(static_cast<uptr>(ctx->present_image)));
++		ctx->present_image = -1;
++		return;
++	}
++#endif
++
  	// Partial CS flush
 +#ifdef __ORBIS__
 +	extern std::atomic<u64> g_ps4_present_wait_us; // ps4/ps4_main.cpp
 +	const u64 wait_start = get_system_time();
- 	ctx->swap_command_buffer->flush();
++	ctx->swap_command_buffer->flush();
 +	g_ps4_present_wait_us += get_system_time() - wait_start;
 +#else
-+	ctx->swap_command_buffer->flush();
+ 	ctx->swap_command_buffer->flush();
 +#endif
  
  	if (!swapchain_unavailable)
@@ -7159,7 +7642,7 @@ index c1db90ad0..2d17b271e 100644
  		{
  		case VK_SUCCESS:
  			break;
-@@ -221,6 +234,13 @@ void VKGSRender::queue_swap_request()
+@@ -221,6 +300,13 @@ void VKGSRender::queue_swap_request()
  		m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
  		close_and_submit_command_buffer();
  	}
@@ -7173,7 +7656,19 @@ index c1db90ad0..2d17b271e 100644
  	else
  	{
  		close_and_submit_command_buffer(nullptr,
-@@ -422,8 +442,26 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
+@@ -245,6 +331,11 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
+ {
+ 	ensure(ctx->swap_command_buffer);
+ 
++#ifdef __ORBIS__
++	// its present (if the offloader does it) has happened: the image goes back to the swapchain
++	ps4_wait_present(ctx->ps4_present_ticket);
++#endif
++
+ 	// Perform hard swap here
+ 	if (ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT) != VK_SUCCESS)
+ 	{
+@@ -422,8 +513,32 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
  	return image_to_flip;
  }
  
@@ -7186,6 +7681,12 @@ index c1db90ad0..2d17b271e 100644
  void VKGSRender::flip(const rsx::display_flip_info_t& info)
  {
 +#ifdef __ORBIS__
++	// an error from a present the offloader did (async-present)
++	if (const s32 error = m_ps4_present_error.exchange(0))
++	{
++		ps4_handle_present_result(static_cast<VkResult>(error));
++	}
++
 +	g_ps4_vram_used = vk::vmm_get_application_memory_usage(m_device->get_memory_mapping().device_local);
 +
 +	// the driver's pipeline cache to disk every 2 minutes while it grows (VKPipelineCompiler.cpp)
@@ -7200,7 +7701,7 @@ index c1db90ad0..2d17b271e 100644
  	// Check swapchain condition/status
  	if (!m_swapchain->supports_automatic_wm_reports())
  	{
-@@ -592,7 +630,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+@@ -592,7 +707,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
  	ensure(m_current_frame->swap_command_buffer == nullptr);
  
  	u64 timeout = m_swapchain->get_swap_image_count() <= 2? 0ull: 100000000ull;
@@ -7212,7 +7713,7 @@ index c1db90ad0..2d17b271e 100644
  	{
  		switch (status)
  		{
-@@ -972,6 +1014,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+@@ -972,6 +1091,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
  		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
  	}
  
@@ -7461,6 +7962,18 @@ index c918fd5a5..c5fb5967c 100644
  		// Check EBOOT.BIN (before updates - disc games)
  		ppu_exec_object ppu_exec;
  		ppu_exec.open(elf_file);
+diff --git a/rpcs3/Emu/localized_string_id.h b/rpcs3/Emu/localized_string_id.h
+index 0bbe6fd81..81ff6d73c 100644
+--- a/rpcs3/Emu/localized_string_id.h
++++ b/rpcs3/Emu/localized_string_id.h
+@@ -249,6 +249,7 @@ enum class localized_string_id
+ 	HOME_MENU_SETTINGS_ADVANCED_ACCURATE_RSX_RESERVATION_ACCESS,
+ 	HOME_MENU_SETTINGS_ADVANCED_SLEEP_TIMERS_ACCURACY,
+ 	HOME_MENU_SETTINGS_ADVANCED_RSX_MEMORY_TILING,
++	HOME_MENU_SETTINGS_ADVANCED_PS4_OPTIMIZATIONS,
+ 	HOME_MENU_SETTINGS_ADVANCED_MAX_SPURS_THREADS,
+ 	HOME_MENU_SETTINGS_ADVANCED_DRIVER_WAKE_UP_DELAY,
+ 	HOME_MENU_SETTINGS_ADVANCED_VBLANK_FREQUENCY,
 diff --git a/rpcs3/Emu/perf_meter.cpp b/rpcs3/Emu/perf_meter.cpp
 index d01fc97f0..c8cd5770d 100644
 --- a/rpcs3/Emu/perf_meter.cpp
@@ -7506,7 +8019,7 @@ index d01fc97f0..c8cd5770d 100644
  {
  	std::lock_guard lock(s_perf_mutex);
 diff --git a/rpcs3/Emu/system_config.h b/rpcs3/Emu/system_config.h
-index 2d53c68ed..d1bab5101 100644
+index 2d53c68ed..1f0dfadd4 100644
 --- a/rpcs3/Emu/system_config.h
 +++ b/rpcs3/Emu/system_config.h
 @@ -38,6 +38,8 @@ struct cfg_root : cfg::node
@@ -7518,6 +8031,19 @@ index 2d53c68ed..d1bab5101 100644
  		cfg::_bool accurate_cache_line_stores{ this, "Accurate Cache Line Stores", false };
  		cfg::_bool rsx_accurate_res_access{this, "Accurate RSX reservation access", false, true};
  		cfg::_bool ppu_reservation_priority_over_spu{this, "PPU Reservation Priority Over SPUs", false, true};
+@@ -390,6 +392,12 @@ struct cfg_root : cfg::node
+ 		cfg::_bool silence_all_logs{ this, "Silence All Logs", false, true };
+ 		cfg::string title_format{ this, "Window Title Format", "FPS: %F | %R | %V | %T [%t]", true };
+ 		cfg::_bool pause_during_home_menu{this, "Pause Emulation During Home Menu", false, false };
++#ifdef __ORBIS__
++		// PS4 (rpcs3): every PS4-specific optimization at once (off: the upstream code paths, for comparing)
++		cfg::_bool ps4_optimizations{ this, "PS4 Optimizations", true, true };
++		// PS4 (rpcs3): the hook, a command port into the running emulator (TCP 9520, rpcs3/ps4/ps4_hook.cpp)
++		cfg::_bool ps4_hook{ this, "PS4 Hook", false };
++#endif
+ 		cfg::_bool play_music_during_boot{this, "Play music during boot sequence", true, true };
+ 		cfg::_bool enable_gamemode{ this, "Enable GameMode", false, false };
+ 
 diff --git a/rpcs3/Emu/title.cpp b/rpcs3/Emu/title.cpp
 index 62306f072..916939f3a 100644
 --- a/rpcs3/Emu/title.cpp
@@ -7620,10 +8146,10 @@ index 6d9e4e939..bb8c3f577 100644
  		return std::make_shared<xinput_pad_handler>();
 diff --git a/rpcs3/ps4/CMakeLists.txt b/rpcs3/ps4/CMakeLists.txt
 new file mode 100644
-index 000000000..439c6f337
+index 000000000..51fa21d48
 --- /dev/null
 +++ b/rpcs3/ps4/CMakeLists.txt
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +# rpcs3: RPCS3 on PS4 homebrew. Built with the rpcs3 toolchain (toolchain/ps4-rpcs3.cmake,
 +# ps4-love-style.cmake: PS4_RUNTIME_SOURCES, ps4_link_mesa, ps4_add_eboot).
 +
@@ -7643,6 +8169,7 @@ index 000000000..439c6f337
 +    ps4_firmware.cpp
 +    ps4_framegen.cpp
 +    ps4_gs_frame.cpp
++    ps4_hook.cpp
 +    ps4_pad_handler.cpp
 +    ps4_save_dialog.cpp
 +    ps4_stubs.cpp
@@ -8256,10 +8783,10 @@ index 000000000..876c5e918
 +print(f"{output}: {len(seen)} entry points")
 diff --git a/rpcs3/ps4/ps4_audio_backend.cpp b/rpcs3/ps4/ps4_audio_backend.cpp
 new file mode 100644
-index 000000000..63feac2c2
+index 000000000..bff2396b0
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_audio_backend.cpp
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,236 @@
 +#include "stdafx.h"
 +#include "ps4_audio_backend.h"
 +#include "ps4_platform.h"
@@ -8290,6 +8817,18 @@ index 000000000..63feac2c2
 +	// libkernel declares these without parameters
 +	using set_affinity_fn = s32 (*)(OrbisPthread, u64);
 +	using set_prio_fn = s32 (*)(OrbisPthread, int);
++
++	// since start, for the hook's "audio" (v02.33): grains played, those the emulator had less than a
++	// grain ready for (the rest silence), the silence inserted
++	std::atomic<u64> s_grains{0}, s_short_grains{0}, s_missing_frames{0};
++}
++
++std::string ps4_audio_out_status()
++{
++	const u64 grains = s_grains.load(), short_grains = s_short_grains.load();
++	return fmt::format("PS4 audio out since start: %llu grains of %u frames (%.0f s), %llu short (%.1f ms of silence inserted)\n",
++		grains, c_grain_frames, grains * static_cast<f64>(c_grain_frames) / c_output_rate, short_grains,
++		s_missing_frames.load() * 1000.0 / c_output_rate);
 +}
 +
 +ps4_audio_backend::ps4_audio_backend()
@@ -8430,11 +8969,14 @@ index 000000000..63feac2c2
 +		if (playing)
 +		{
 +			grains++;
++			s_grains++;
 +
 +			if (written < bytes)
 +			{
 +				short_grains++;
 +				missing_bytes += bytes - written;
++				s_short_grains++;
++				s_missing_frames += (bytes - written) / (bytes / c_grain_frames);
 +			}
 +		}
 +
@@ -11712,12 +12254,661 @@ index 000000000..cba36ce1a
 +
 +	void update_title(double fps = 0.0) override;
 +};
+diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
+new file mode 100755
+index 000000000..a2241bb31
+--- /dev/null
++++ b/rpcs3/ps4/ps4_hook.cpp
+@@ -0,0 +1,643 @@
++// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
++// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
++// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
++// the PS4 optimizations switched live, controller input, screenshots. Modelled on Dolphin for PS4's
++// JIT Lab hook (DolphinNoGUI/PS4Hook.cpp); the client is tools/ps4hook.py in the repo.
++//
++// On with /data/rpcs3/hook.txt or Miscellaneous > "PS4 Hook" in config.yml (read at start). One text
++// command per line; every reply ends with a line holding only ".". "help" lists the commands.
++#include "stdafx.h"
++#include "ps4_platform.h"
++
++#include "Emu/System.h"
++#include "Emu/system_config.h"
++#include "Emu/IdManager.h"
++#include "Emu/Cell/PPUThread.h"
++#include "Emu/Cell/SPUThread.h"
++#include "Utilities/Thread.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#include <netinet/in.h>
++#include <poll.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <orbis/libkernel.h>
++
++// port/ps4_crashlog.cpp, port/ps4_sampler.cpp
++extern "C" void (*ps4_boot_trace_tap)(const char* line, double seconds);
++extern "C" int ps4_sampler_ring(int index, const char** name, u64* out, int max);
++extern "C" int ps4_sampler_on();
++extern "C" void ps4_sampler_set_enabled(int on);
++extern "C" int ps4_thread_busy_snapshot(char* out, size_t size, double* age_seconds);
++extern "C" uptr ps4_text_start();
++// port/mesa/ac_ps4_drm.c: GPU busy and spanned time so far (GPU clock ticks), queue submission costs
++// since the last call
++extern "C" void ac_ps4_get_gpu_busy(uint64_t* busy_ticks, uint64_t* span_ticks);
++extern "C" int ac_ps4_get_submit_stats(char* out, size_t size);
++
++// rpcs3/ps4/ps4_main.cpp
++std::string ps4_remote_command(const std::string& line); // remote.txt's commands (press, boot, ...)
++std::string ps4_cfg_command(const std::string& args);    // "Video/Strict Rendering Mode = true"
++std::string ps4_opt_command(const std::string& args);    // the PS4 optimizations
++std::string ps4_console_info();                          // base PS4 / Pro, Neo mode, CPU clock
++std::string ps4_audio_status();                          // cellAudio and PS4 AudioOut counters
++
++namespace
++{
++	constexpr int c_port = 9520;
++	const auto s_start = std::chrono::steady_clock::now();
++
++	double now_s()
++	{
++		return std::chrono::duration<double>(std::chrono::steady_clock::now() - s_start).count();
++	}
++
++	std::string format(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
++	std::string format(const char* fmt, ...)
++	{
++		char buffer[2048];
++		va_list args;
++		va_start(args, fmt);
++		std::vsnprintf(buffer, sizeof(buffer), fmt, args);
++		va_end(args);
++		return buffer;
++	}
++
++	std::vector<std::string> split(const std::string& text)
++	{
++		std::vector<std::string> words;
++		usz i = 0;
++		while (i < text.size())
++		{
++			while (i < text.size() && (text[i] == ' ' || text[i] == '\t'))
++				i++;
++			const usz from = i;
++			while (i < text.size() && text[i] != ' ' && text[i] != '\t')
++				i++;
++			if (i > from)
++				words.emplace_back(text.substr(from, i - from));
++		}
++		return words;
++	}
++
++	// Every boot trace line, in a ring the tap fills without locking (it runs on any thread, also in
++	// signal handlers). A reader can rarely see a slot being rewritten: one garbled line.
++	constexpr u32 c_trace_lines = 1024;
++	constexpr usz c_trace_width = 2048;
++	char s_trace[c_trace_lines][c_trace_width];
++	std::atomic<u32> s_trace_pos{0};
++
++	void trace_tap(const char* line, double seconds)
++	{
++		// each writer its own slot (lines from several threads at once all stay)
++		const u32 slot = s_trace_pos.fetch_add(1, std::memory_order_acq_rel);
++		char* out = s_trace[slot % c_trace_lines];
++		const int used = std::snprintf(out, c_trace_width, "[%8.3f] %s", seconds, line);
++		if (used > 0)
++		{
++			usz end = std::min<usz>(used, c_trace_width - 1);
++			while (end > 0 && (out[end - 1] == '\n' || out[end - 1] == '\r'))
++				out[--end] = 0;
++		}
++	}
++
++	// The newest trace line whose text (after its time) starts with `prefix`, or empty
++	std::string latest_line(std::string_view prefix)
++	{
++		const u32 pos = s_trace_pos.load(std::memory_order_acquire);
++		for (u32 i = 0; i < std::min(pos, c_trace_lines); i++)
++		{
++			const char* line = s_trace[(pos - 1 - i) % c_trace_lines];
++			const char* text = std::strchr(line, ']');
++			if (text && text[1] == ' ' && std::string_view(text + 2).starts_with(prefix))
++				return line;
++		}
++		return {};
++	}
++
++	// ---------------------------------------------------------------------------------------------
++	// Recompiled code by host address (Utilities/JITASM.cpp jit_announce while the hook is on - it is
++	// started before anything compiles): PPU functions by their PS3 address, SPU functions by their
++	// local storage address
++	struct jit_symbol
++	{
++		u64 addr;
++		u32 size_kind; // size, kind in the top 4 bits (0 PPU, 1 SPU, 2 other)
++		u32 info;      // PPU/SPU address, else the index of the name
++	};
++
++	std::mutex s_jit_mutex;
++	std::vector<jit_symbol> s_jit;
++	std::vector<std::string> s_jit_names;
++	bool s_jit_sorted = true;
++
++	enum jit_kind : u32
++	{
++		jit_ppu = 0,
++		jit_spu = 1,
++		jit_other = 2,
++		jit_none = 15,
++	};
++
++	struct jit_hit
++	{
++		u32 kind = jit_none;
++		u32 info = 0;
++		u64 addr = 0;
++		u32 size = 0;
++	};
++
++	jit_hit jit_find(u64 address)
++	{
++		std::lock_guard lock(s_jit_mutex);
++		if (!s_jit_sorted)
++		{
++			std::stable_sort(s_jit.begin(), s_jit.end(), [](const jit_symbol& a, const jit_symbol& b) { return a.addr < b.addr; });
++			s_jit_sorted = true;
++		}
++		auto it = std::upper_bound(s_jit.begin(), s_jit.end(), address, [](u64 a, const jit_symbol& s) { return a < s.addr; });
++		if (it == s_jit.begin())
++			return {};
++		--it;
++		const u32 size = it->size_kind & 0x0fffffff;
++		if (address >= it->addr + std::max<u32>(size, 1))
++			return {};
++		return {it->size_kind >> 28, it->info, it->addr, size};
++	}
++
++	std::string jit_name(u32 kind, u32 info)
++	{
++		switch (kind)
++		{
++		case jit_ppu: return format("ppu 0x%08x", info);
++		case jit_spu: return format("spu 0x%05x", info);
++		case jit_other:
++		{
++			std::lock_guard lock(s_jit_mutex);
++			return info < s_jit_names.size() ? s_jit_names[info] : std::string("?");
++		}
++		default: return "recompiled code (unnamed)";
++		}
++	}
++
++	std::atomic<bool> s_enabled{false};
++
++	// ---------------------------------------------------------------------------------------------
++	// Samples: what each sampled thread did over its latest samples
++
++	struct thread_samples
++	{
++		int index;
++		std::string name;
++		std::vector<u64> samples;
++	};
++
++	std::vector<thread_samples> collect_samples(const std::string& which, int count)
++	{
++		std::vector<thread_samples> out;
++		std::vector<u64> ring(4096);
++		for (int i = 0;; i++)
++		{
++			const char* name = nullptr;
++			const int n = ps4_sampler_ring(i, &name, ring.data(), std::clamp(count, 1, 4096));
++			if (n < 0)
++				break;
++			if (n == 0)
++				continue;
++			if (!which.empty() && which != "all" && which != std::to_string(i) && std::string_view(name).find(which) == umax)
++				continue;
++			out.push_back({i, name, std::vector<u64>(ring.begin(), ring.begin() + n)});
++		}
++		return out;
++	}
++
++	constexpr u64 c_caller_tag = 1ull << 62;
++	constexpr u64 c_text_window = 0x8000000;
++
++	// "samples": per thread, counts by kind - e (RPCS3's own code: address relative to .text, 16-byte
++	// buckets; the PC names them with the build's ELF), j (recompiled code, by function), s (system
++	// library address: mostly waiting)
++	std::string samples_reply(const std::string& which, int count)
++	{
++		const uptr text = ps4_text_start();
++		std::string out;
++		for (const auto& t : collect_samples(which, count))
++		{
++			std::unordered_map<u64, int> elf, sys;
++			std::map<std::pair<u32, u32>, int> jit;
++			for (u64 s : t.samples)
++			{
++				if (s & c_caller_tag)
++					sys[(s & ~c_caller_tag) & ~0xfull]++;
++				else if (s >= text && s < text + c_text_window)
++					elf[(s - text) & ~0xfull]++;
++				else
++				{
++					const jit_hit h = jit_find(s);
++					jit[{h.kind, h.kind == jit_none ? 0u : h.info}]++;
++				}
++			}
++			out += format("thread %d %s samples %zu\n", t.index, t.name.c_str(), t.samples.size());
++			std::vector<std::pair<int, std::string>> lines;
++			for (const auto& [a, n] : elf)
++				lines.emplace_back(n, format("e 0x%llx", static_cast<unsigned long long>(a)));
++			for (const auto& [a, n] : sys)
++				lines.emplace_back(n, format("s 0x%llx", static_cast<unsigned long long>(a)));
++			for (const auto& [k, n] : jit)
++				lines.emplace_back(n, "j " + jit_name(k.first, k.second));
++			std::sort(lines.rbegin(), lines.rend());
++			for (usz i = 0; i < lines.size() && i < 800; i++)
++				out += format("%d %s\n", lines[i].first, lines[i].second.c_str());
++		}
++		if (out.empty())
++			out = "no samples (profiler off? \"profiler on\", then wait a few seconds)\n";
++		return out;
++	}
++
++	// "jit": the recompiled functions each thread ran most, with their share of the thread's samples
++	std::string jit_reply(const std::string& which, int top)
++	{
++		const uptr text = ps4_text_start();
++		std::string out;
++		for (const auto& t : collect_samples(which, 4096))
++		{
++			std::map<std::pair<u32, u32>, int> hits;
++			int jit_total = 0, elf_total = 0, sys_total = 0;
++			for (u64 s : t.samples)
++			{
++				if (s & c_caller_tag)
++					sys_total++;
++				else if (s >= text && s < text + c_text_window)
++					elf_total++;
++				else
++				{
++					const jit_hit h = jit_find(s);
++					hits[{h.kind, h.kind == jit_none ? 0u : h.info}]++;
++					jit_total++;
++				}
++			}
++			const double n = static_cast<double>(t.samples.size());
++			out += format("thread %d %s: %zu samples - recompiled code %.1f%%, RPCS3 %.1f%%, system (mostly waiting) %.1f%%\n",
++				t.index, t.name.c_str(), t.samples.size(), 100 * jit_total / n, 100 * elf_total / n, 100 * sys_total / n);
++			std::vector<std::pair<int, std::pair<u32, u32>>> sorted;
++			for (const auto& [k, c] : hits)
++				sorted.emplace_back(c, k);
++			std::sort(sorted.rbegin(), sorted.rend());
++			for (usz i = 0; i < sorted.size() && static_cast<int>(i) < top; i++)
++				out += format("  %5.1f%% %5d  %s\n", 100 * sorted[i].first / n, sorted[i].first,
++					jit_name(sorted[i].second.first, sorted[i].second.second).c_str());
++		}
++		if (out.empty())
++			out = "no samples (profiler off? \"profiler on\", then wait a few seconds)\n";
++		return out;
++	}
++
++	// ---------------------------------------------------------------------------------------------
++	// The emulated threads
++
++	std::string ppu_reply()
++	{
++		if (!Emu.IsRunning() && !Emu.IsPaused())
++			return "no game running\n";
++		std::string out;
++		idm::select<named_thread<ppu_thread>>([&](u32 id, named_thread<ppu_thread>& ppu)
++		{
++			const auto name = ppu.ppu_tname.load();
++			const auto state = +ppu.state;
++			out += format("ppu 0x%x %-30s cia 0x%08x lr 0x%08llx prio %lld %s%s%s\n", id, name ? name->c_str() : "?", ppu.cia,
++				static_cast<unsigned long long>(ppu.lr), static_cast<long long>(static_cast<s64>(ppu.prio.load().prio)),
++				state & cpu_flag::wait ? "waiting" : "running", state & cpu_flag::suspend ? " suspended" : "",
++				state & cpu_flag::exit ? " exited" : "");
++		});
++		return out;
++	}
++
++	std::string spu_reply()
++	{
++		if (!Emu.IsRunning() && !Emu.IsPaused())
++			return "no game running\n";
++		std::string out;
++		idm::select<named_thread<spu_thread>>([&](u32 id, named_thread<spu_thread>& spu)
++		{
++			const auto name = spu.spu_tname.load();
++			const auto state = +spu.state;
++			out += format("spu 0x%x %-30s pc 0x%05x %s%s\n", id, name ? name->c_str() : "?", spu.pc,
++				state & cpu_flag::wait ? "waiting" : "running", state & cpu_flag::stop ? " stopped" : "");
++		});
++		return out;
++	}
++
++	// ---------------------------------------------------------------------------------------------
++
++	const char* c_help =
++		"Status (one command per line, every reply ends with a line \".\"):\n"
++		"  info                       version, game, console (Pro / Neo mode, CPU clock), profiler, uptime\n"
++		"  status                     the latest perf / rsx / submit / audio / gpu lines\n"
++		"  threads                    every thread's CPU time (busy %) in the latest 5 s report\n"
++		"  watch [seconds]            the trace lines as they come (default 10 s, max 600)\n"
++		"  trace [lines]              the last trace lines (boot-trace.log)\n"
++		"  mark <text>                a marker line in the trace\n"
++		"Profiling:\n"
++		"  profiler on|off            the sampler (each sampled thread ~500 times a second)\n"
++		"  samples [thread|all] [n]   where each sampled thread spent its latest n samples:\n"
++		"                             e = RPCS3 code (address relative to .text), j = recompiled code, s = system\n"
++		"  jit [thread|all] [n]       the recompiled PPU/SPU functions each thread ran most\n"
++		"  ppu | spu                  the emulated PPU / SPU threads: state, address\n"
++		"  gpu                        GPU busy share and queue submission costs (since the last ask)\n"
++		"  audio                      cellAudio and PS4 audio output counters\n"
++		"Control:\n"
++		"  opt [<name>|all on|off]    the PS4 optimizations (the list without arguments)\n"
++		"  cfg <path> [= <value>]     a setting by its config.yml path, e.g. cfg Video/Frame limit = 30\n"
++		"  press <b>[+<b>] [ms] | hold <b> | release [<b>] | stick lx ly [rx ry] | stick off | pad on|off\n"
++		"                             buttons: cross circle square triangle up down left right l1 r1 l2 r2 l3 r3 start select\n"
++		"  screenshot [n] [ms]        -> /data/rpcs3/screenshots\n"
++		"  boot <path> | boot-direct <path> | quit | savestate | wait <ms>\n"
++		"  rsx-opt, rsx-skip, rsx-draw, capture   as in remote.txt\n";
++
++	std::string run(const std::string& command)
++	{
++		const auto words = split(command);
++		if (words.empty())
++			return {};
++		const std::string& verb = words[0];
++		const auto arg = [&](usz i) { return i < words.size() ? words[i] : std::string(); };
++		const std::string rest = command.size() > verb.size() ? command.substr(command.find(verb) + verb.size()) : std::string();
++		const std::string args = rest.empty() ? rest : rest.substr(std::min(rest.find_first_not_of(" \t"), rest.size()));
++
++		if (verb == "help")
++			return c_help;
++		if (verb == "ping")
++			return "pong\n";
++		if (verb == "info")
++		{
++			return format("version %s\ngame %s %s\nstate %s\nconsole %s\nprofiler %s\noptimizations %s\nuptime %.0f s\n",
++				ps4::app_version().c_str(), Emu.GetTitleID().c_str(), Emu.GetTitle().c_str(),
++				Emu.IsRunning() ? "running" : Emu.IsPaused() ? "paused" : Emu.IsStopped() ? "stopped" : "starting",
++				ps4_console_info().c_str(), ps4_sampler_on() ? "on" : "off", ps4_opt_command("summary").c_str(), now_s());
++		}
++		if (verb == "status")
++		{
++			std::string out;
++			for (std::string_view prefix : {"perf:", "rsx:", "rsx work:", "submits:", "gpu:", "gpu waits:", "audio:", "sync:", "snr:", "precise sleeps:"})
++			{
++				if (std::string line = latest_line(prefix); !line.empty())
++					out += line + "\n";
++			}
++			return out.empty() ? std::string("no performance lines yet (they come every 5 s)\n") : out;
++		}
++		if (verb == "threads")
++		{
++			std::vector<char> buffer(8192);
++			double age = -1;
++			const int n = ps4_thread_busy_snapshot(buffer.data(), buffer.size(), &age);
++			if (n <= 0)
++				return "no thread report yet (every 5 s)\n";
++			return format("report %.1f s ago, %d threads at 1%% or more (name<TAB>busy %%):\n", age, n) + buffer.data();
++		}
++		if (verb == "trace")
++		{
++			const u32 want = std::clamp(words.size() > 1 ? std::atoi(arg(1).c_str()) : 40, 1, static_cast<int>(c_trace_lines));
++			const u32 pos = s_trace_pos.load(std::memory_order_acquire);
++			std::string out;
++			for (u32 i = pos - std::min({pos, want, c_trace_lines}); i != pos; i++)
++				out += std::string(s_trace[i % c_trace_lines]) + "\n";
++			return out;
++		}
++		if (verb == "mark")
++		{
++			ps4_trace("mark: %s", args.c_str());
++			return "ok\n";
++		}
++		if (verb == "profiler")
++		{
++			if (arg(1) == "on" || arg(1) == "off")
++				ps4_sampler_set_enabled(arg(1) == "on");
++			return format("profiler %s\n", ps4_sampler_on() ? "on" : "off");
++		}
++		if (verb == "samples")
++			return samples_reply(arg(1), words.size() > 2 ? std::atoi(arg(2).c_str()) : 4096);
++		if (verb == "jit")
++			return jit_reply(arg(1), words.size() > 2 ? std::max(1, std::atoi(arg(2).c_str())) : 25);
++		if (verb == "ppu")
++			return ppu_reply();
++		if (verb == "spu")
++			return spu_reply();
++		if (verb == "gpu")
++		{
++			// since the last ask: the share of the time the GPU had work (its own clock, 100 MHz)
++			static uint64_t s_busy = 0, s_span = 0;
++			uint64_t busy = 0, span = 0;
++			ac_ps4_get_gpu_busy(&busy, &span);
++			std::string out = format("gpu busy %.1f%% of %.0f ms since the last ask\n",
++				span > s_span ? 100.0 * (busy - s_busy) / (span - s_span) : 0.0, (span - s_span) / 1e5);
++			s_busy = busy;
++			s_span = span;
++			char line[1024];
++			if (ac_ps4_get_submit_stats(line, sizeof(line)) == 0)
++				out += std::string(line) + "\n";
++			return out;
++		}
++		if (verb == "audio")
++			return ps4_audio_status();
++		if (verb == "opt")
++			return ps4_opt_command(args);
++		if (verb == "cfg")
++			return ps4_cfg_command(args);
++		return ps4_remote_command(command);
++	}
++
++	bool send_all(int fd, const std::string& text)
++	{
++		usz sent = 0;
++		while (sent < text.size())
++		{
++			const ssize_t n = ::send(fd, text.data() + sent, text.size() - sent, 0);
++			if (n <= 0)
++				return false;
++			sent += n;
++		}
++		return true;
++	}
++
++	bool reply(int fd, std::string text)
++	{
++		if (!text.empty() && text.back() != '\n')
++			text += '\n';
++		return send_all(fd, text + ".\n");
++	}
++
++	// Streams new trace lines for some seconds; any input from the client ends it early
++	bool watch(int fd, double seconds)
++	{
++		u32 seen = s_trace_pos.load(std::memory_order_acquire);
++		const double until = now_s() + std::clamp(seconds, 0.5, 600.0);
++		while (now_s() < until && s_enabled.load())
++		{
++			std::string out;
++			const u32 pos = s_trace_pos.load(std::memory_order_acquire);
++			if (pos - seen > c_trace_lines)
++				seen = pos - c_trace_lines;
++			for (; seen != pos; seen++)
++				out += std::string(s_trace[seen % c_trace_lines]) + "\n";
++			if (!out.empty() && !send_all(fd, out))
++				return false;
++			pollfd p{fd, POLLIN, 0};
++			if (::poll(&p, 1, 200) > 0)
++			{
++				char discard[256];
++				if (::recv(fd, discard, sizeof(discard), 0) <= 0)
++					return false;
++				break;
++			}
++		}
++		return reply(fd, "");
++	}
++
++	void serve_client(int fd)
++	{
++		ps4_trace("hook: client connected");
++		send_all(fd, format("RPCS3 for PS4 %s hook, game %s (help)\n.\n", ps4::app_version().c_str(), Emu.GetTitleID().c_str()));
++		std::string pending;
++		char buffer[4096];
++		while (s_enabled.load())
++		{
++			pollfd p{fd, POLLIN, 0};
++			const int ready = ::poll(&p, 1, 500);
++			if (ready < 0)
++				break;
++			if (ready == 0)
++				continue;
++			const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
++			if (n <= 0)
++				break;
++			pending.append(buffer, n);
++			usz end;
++			bool alive = true;
++			while (alive && (end = pending.find('\n')) != umax)
++			{
++				std::string command = pending.substr(0, end);
++				pending.erase(0, end + 1);
++				if (!command.empty() && command.back() == '\r')
++					command.pop_back();
++				const auto words = split(command);
++				if (words.empty())
++					alive = reply(fd, "");
++				else if (words[0] == "bye" || words[0] == "exit")
++					alive = false;
++				else if (words[0] == "watch")
++					alive = watch(fd, words.size() > 1 ? std::atof(words[1].c_str()) : 10.0);
++				else
++					alive = reply(fd, run(command));
++			}
++			if (!alive || pending.size() > 65536)
++				break;
++		}
++		::close(fd);
++		ps4_trace("hook: client left");
++	}
++
++	[[noreturn]] void server_thread()
++	{
++		thread_ctrl::set_name("PS4 Hook");
++		// above the emulation (700): a busy game must not lock the hook out
++		scePthreadSetprio(scePthreadSelf(), 600);
++		// a client vanishing mid-reply must not end the program (writing to a closed connection raises SIGPIPE)
++		::signal(SIGPIPE, SIG_IGN);
++		int listener = -1;
++		while (true)
++		{
++			if (listener < 0)
++			{
++				listener = ::socket(AF_INET, SOCK_STREAM, 0);
++				const int yes = 1;
++				::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
++				sockaddr_in address{};
++				address.sin_family = AF_INET;
++				address.sin_port = htons(c_port);
++				address.sin_addr.s_addr = htonl(INADDR_ANY);
++				if (listener < 0 || ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
++					::listen(listener, 2) < 0)
++				{
++					ps4_trace("hook: can't listen on port %d (errno %d)", c_port, errno);
++					if (listener >= 0)
++						::close(listener);
++					listener = -1;
++					std::this_thread::sleep_for(std::chrono::seconds(5));
++					continue;
++				}
++				ps4_trace("hook: listening on port %d", c_port);
++			}
++			pollfd p{listener, POLLIN, 0};
++			if (::poll(&p, 1, 500) <= 0)
++				continue;
++			const int client = ::accept(listener, nullptr, nullptr);
++			if (client < 0)
++				continue;
++			const int nodelay = 1;
++			::setsockopt(client, IPPROTO_TCP, 1 /* TCP_NODELAY */, &nodelay, sizeof(nodelay));
++			serve_client(client);
++		}
++	}
++}
++
++// Utilities/JITASM.cpp: every function the recompilers announce, while the hook is on
++std::atomic<bool> g_ps4_jit_note_on{false};
++
++void ps4_jit_note(uptr addr, usz size, std::string_view name)
++{
++	jit_symbol s{addr, static_cast<u32>(std::min<usz>(size, 0x0fffffff)), 0};
++	u32 kind = jit_other;
++	if (name.starts_with("__0x"))
++	{
++		kind = jit_ppu;
++		s.info = static_cast<u32>(std::strtoul(std::string(name.substr(4)).c_str(), nullptr, 16));
++	}
++	else if (name.starts_with("__spu-") && name.size() > 8 && name[7] == 'x')
++	{
++		// "__spu-0x01234-<hash>" (a program), "__spu-cx01234-..." (a chunk), "__spu-fx01234-..." (a function)
++		kind = jit_spu;
++		s.info = static_cast<u32>(std::strtoul(std::string(name.substr(8, 5)).c_str(), nullptr, 16));
++	}
++	s.size_kind |= kind << 28;
++
++	std::lock_guard lock(s_jit_mutex);
++	if (kind == jit_other)
++	{
++		s.info = static_cast<u32>(s_jit_names.size());
++		s_jit_names.emplace_back(name);
++	}
++	if (!s_jit.empty() && s_jit.back().addr > s.addr)
++	{
++		s_jit_sorted = false;
++	}
++	s_jit.push_back(s);
++}
++
++// Started from main() (ps4_main.cpp) when /data/rpcs3/hook.txt exists or "PS4 Hook" is set
++void ps4_hook_start()
++{
++	if (s_enabled.exchange(true))
++	{
++		return;
++	}
++
++	ps4_boot_trace_tap = trace_tap;
++	g_ps4_jit_note_on = true;
++	std::thread(server_thread).detach();
++}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..a0a67c316
+index 000000000..915fc823e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2274 @@
+@@ -0,0 +1,2539 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -11955,24 +13146,48 @@ index 000000000..a0a67c316
 +// VKGSRender::present: microseconds it waited for the frame's submit (done by the Multithreaded RSX offloader)
 +std::atomic<u64> g_ps4_submit_stats[3]{}, g_ps4_present_wait_us{0};
 +
-+// RSX thread optimizations that can be switched off - to measure each one while a game runs, and for
-+// games one might break: /data/rpcs3/no-<name>.txt at start, remote "rsx-opt <name> on|off" (v02.28)
++// The PS4 optimizations, each of which can be switched off - to measure each one while a game runs, and
++// for games one might break: /data/rpcs3/no-<name>.txt at start, remote/hook "opt <name> on|off" (v02.28:
++// "rsx-opt"). All of them at once: Miscellaneous > "PS4 Optimizations" (config.yml, the home menu's
++// Advanced page, hook "opt all on|off"; v02.33): off = the upstream code paths, for comparisons.
++// g_ps4_rsx_off holds the bits of those switched off now (all of them with the master switch off).
 +std::atomic<u32> g_ps4_rsx_off{0};
++static std::atomic<u32> s_ps4_opt_user_off{0}; // switched off one by one
++static std::atomic<bool> s_ps4_opt_master{true};
 +
 +struct ps4_rsx_opt
 +{
 +	const char* name;
 +	u32 bit;
++	const char* what;
 +};
 +
 +static constexpr ps4_rsx_opt c_ps4_rsx_opts[] =
 +{
-+	{"fifo-batch", 1},   // Emu/RSX/RSXFIFO.cpp: up to 16 FIFO packets per run_FIFO call
-+	{"texture-memo", 2}, // Emu/RSX/VK/VKDraw.cpp: texture lookups remembered within a frame
-+	{"program-memo", 4}, // Emu/RSX/RSXThread.cpp: shader analyses and lookups remembered
-+	{"offload-poll", 8}, // Emu/RSX/RSXOffload.cpp: the Multithreaded RSX offloader stays awake 2 ms
-+	{"pipeline-memo", 16}, // Emu/RSX/Program/ProgramStateCache.h: pipelines found recently remembered
++	{"fifo-batch", 1, "RSX FIFO: up to 16 packets per call, GET stored once (RSXFIFO.cpp)"},
++	{"texture-memo", 2, "texture lookups remembered within a frame (VKDraw.cpp)"},
++	{"program-memo", 4, "shader analyses and lookups remembered (RSXThread.cpp)"},
++	{"offload-poll", 8, "the Multithreaded RSX offloader stays awake 2 ms (RSXOffload.cpp)"},
++	{"pipeline-memo", 16, "pipelines found recently remembered (ProgramStateCache.h)"},
++	{"async-present", 32, "the offloader presents the frame after its submit; the RSX thread goes on (VKPresent.cpp)"},
++	{"audio-wait", 64, "cellAudio waits up to a period for a late game audio block instead of mixing silence (cellAudio.cpp)"},
++	{"audio-prio", 128, "the game's sound threads (cellAudio event receivers, bnus*) above the emulation (Thread.cpp)"},
++	{"submit-check-cache", 256, "queue submits ask the kernel about each chained command buffer once per mapping (ac_ps4_drm.c)"},
++	{"fifo-put-cache", 512, "RSX FIFO packets before a PUT value already read don't read PUT again (RSXFIFO.cpp)"},
 +};
++
++extern "C" void ac_ps4_set_options(unsigned opts); // port/mesa/ac_ps4_drm.c
++
++static void ps4_opts_apply()
++{
++	g_ps4_rsx_off = s_ps4_opt_master ? s_ps4_opt_user_off.load() : 0xffffffffu;
++	ac_ps4_set_options((g_ps4_rsx_off & 256) ? 0u : 1u);
++}
++
++bool ps4_opt_on(u32 bit)
++{
++	return !(g_ps4_rsx_off.load(std::memory_order_relaxed) & bit);
++}
 +
 +// A setting by its path in config.yml ("Video/Strict Rendering Mode"), or nullptr
 +static cfg::_base* ps4_cfg_find(std::string_view path)
@@ -12008,9 +13223,14 @@ index 000000000..a0a67c316
 +	return cur;
 +}
 +
-+// "texture-memo,program-memo": the optimizations switched off now
++// "texture-memo,program-memo": the optimizations switched off now ("all" with the master switch off)
 +static std::string ps4_rsx_opts_off()
 +{
++	if (!s_ps4_opt_master)
++	{
++		return "all (PS4 Optimizations off)";
++	}
++
 +	std::string off;
 +
 +	for (const auto& opt : c_ps4_rsx_opts)
@@ -12023,6 +13243,66 @@ index 000000000..a0a67c316
 +	}
 +
 +	return off;
++}
++
++// The hook's "opt" (ps4_hook.cpp): the list, "<name> on|off", "all on|off"
++std::string ps4_opt_command(const std::string& args)
++{
++	const std::vector<std::string> t = fmt::split(args, {" ", "\t"});
++
++	if (t.size() == 1 && t[0] == "summary")
++	{
++		const std::string off = ps4_rsx_opts_off();
++		return s_ps4_opt_master ? fmt::format("on%s%s", off.empty() ? "" : ", off: ", off) : std::string("OFF (all of them)");
++	}
++
++	if (t.size() >= 2 && t[0] == "all")
++	{
++		const bool on = t[1] != "off";
++		g_cfg.misc.ps4_optimizations.set(on);
++		s_ps4_opt_master = on;
++		ps4_opts_apply();
++		ps4_trace("opt: PS4 optimizations %s", on ? "on" : "off");
++	}
++	else if (t.size() >= 2)
++	{
++		const auto opt = std::find_if(std::begin(c_ps4_rsx_opts), std::end(c_ps4_rsx_opts), [&](const ps4_rsx_opt& o) { return t[0] == o.name; });
++
++		if (opt == std::end(c_ps4_rsx_opts))
++		{
++			return fmt::format("error no optimization '%s' (\"opt\" lists them)\n", t[0]);
++		}
++
++		if (t[1] == "off")
++		{
++			s_ps4_opt_user_off |= opt->bit;
++		}
++		else
++		{
++			s_ps4_opt_user_off &= ~opt->bit;
++		}
++
++		ps4_opts_apply();
++		ps4_trace("opt: %s %s", opt->name, t[1] == "off" ? "off" : "on");
++	}
++	else if (!t.empty())
++	{
++		return "error opt [<name>|all on|off]\n";
++	}
++
++	if (args.empty() || t.empty())
++	{
++		std::string out = fmt::format("PS4 optimizations %s\n", s_ps4_opt_master ? "on" : "OFF (all of them)");
++
++		for (const auto& opt : c_ps4_rsx_opts)
++		{
++			out += fmt::format("  %-18s %-3s %s\n", opt.name, (g_ps4_rsx_off & opt.bit) ? "off" : "on", opt.what);
++		}
++
++		return out;
++	}
++
++	return fmt::format("ok (off now: %s)\n", ps4_rsx_opts_off().empty() ? "none" : ps4_rsx_opts_off());
 +}
 +
 +// logs::listener::sync_all, for at most `ms`: the log writer got no core while the emulation's
@@ -12937,6 +14217,25 @@ index 000000000..a0a67c316
 +		ps4_trace("defaults v12: VRAM allocation limit 896 MB");
 +	}
 +
++	// PS4 defaults v13: Desired Audio Buffer Duration 100 -> 50 ms. The sound came ~0.1 s after the
++	// picture (Tekken 6: hits heard late), and the buffer never ran low in play: cellAudio's lowest
++	// fill was 88% of the 100 ms target over a 20-minute Tekken 6 session (v02.32), the output never
++	// short of a grain. Dropouts came from the game's late audio blocks mixed as silence (fixed by
++	// "audio-wait"/"audio-prio", v02.33), not from the buffer.
++	void apply_defaults_v13()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v13";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.audio.desired_buffer_duration.set(50);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v13 written\n"));
++		ps4_trace("defaults v13: audio buffer 50 ms");
++	}
++
 +	void apply_defaults_v4()
 +	{
 +		const std::string marker = ps4::c_data_root + "/.defaults-v4";
@@ -13355,6 +14654,12 @@ index 000000000..a0a67c316
 +			else
 +			{
 +				ps4_trace("cfg: %s = %s", path.c_str(), setting->to_string().c_str());
++
++				// audio settings take effect when cellAudio is told (as after the home menu's settings)
++				if (set && path.starts_with("Audio/"))
++				{
++					audio::configure_audio();
++				}
 +			}
 +		}
 +		else if (cmd == "rsx-opt" && t.size() >= 3)
@@ -13367,12 +14672,23 @@ index 000000000..a0a67c316
 +			}
 +			else if (t[2] == "off")
 +			{
-+				g_ps4_rsx_off |= opt->bit;
++				s_ps4_opt_user_off |= opt->bit;
 +			}
 +			else
 +			{
-+				g_ps4_rsx_off &= ~opt->bit;
++				s_ps4_opt_user_off &= ~opt->bit;
 +			}
++
++			ps4_opts_apply();
++		}
++		else if (cmd == "opt")
++		{
++			ps4_trace("%s", ps4_opt_command(line.substr(std::min(line.size(), usz{4}))).c_str());
++		}
++		else if (cmd == "cfg-save")
++		{
++			Emulator::SaveSettings(g_cfg.to_string(), "");
++			ps4_trace("cfg: settings saved to config.yml");
 +		}
 +		else
 +		{
@@ -13391,6 +14707,15 @@ index 000000000..a0a67c316
 +			while (true)
 +			{
 +				std::this_thread::sleep_for(std::chrono::seconds(1));
++
++				// Miscellaneous > "PS4 Optimizations" changed (the home menu's Advanced page): every PS4
++				// optimization follows within a second
++				if (const bool master = g_cfg.misc.ps4_optimizations.get(); master != s_ps4_opt_master)
++				{
++					s_ps4_opt_master = master;
++					ps4_opts_apply();
++					ps4_trace("PS4 optimizations %s (setting)", master ? "on" : "off");
++				}
 +
 +				std::string text;
 +				{
@@ -13743,6 +15068,9 @@ index 000000000..a0a67c316
 +	return v;
 +}
 +
++// the hook's remote commands: what they trace on the hook's thread is also its reply
++static thread_local std::string* s_trace_capture = nullptr;
++
 +void ps4_trace(const char* fmt, ...)
 +{
 +	char line[1024];
@@ -13751,6 +15079,117 @@ index 000000000..a0a67c316
 +	std::vsnprintf(line, sizeof(line), fmt, args);
 +	va_end(args);
 +	ps4_boot_trace(line);
++
++	if (s_trace_capture)
++	{
++		*s_trace_capture += line;
++		*s_trace_capture += '\n';
++	}
++}
++
++// The hook (ps4_hook.cpp): remote.txt's commands, their trace lines as the reply
++std::string ps4_remote_command(const std::string& line)
++{
++	std::string out;
++	s_trace_capture = &out;
++	run_remote_line(line);
++	s_trace_capture = nullptr;
++
++	// the "remote: <line>" echo first
++	if (const usz nl = out.find('\n'); nl != umax && out.starts_with("remote: "))
++	{
++		out.erase(0, nl + 1);
++	}
++
++	return out.empty() ? std::string("ok\n") : out;
++}
++
++std::string ps4_cfg_command(const std::string& args)
++{
++	if (args.empty())
++	{
++		return "error cfg <path> [= <value>], e.g. cfg Video/Frame limit = 30 (cfg-save writes config.yml)\n";
++	}
++
++	return ps4_remote_command("cfg " + args);
++}
++
++// The console, measured once at start (main): base PS4 or Pro, Neo mode, the CPU's clock
++static std::string s_console_info = "?";
++
++std::string ps4_console_info()
++{
++	return s_console_info;
++}
++
++// cellAudio (Emu/Cell/Modules/cellAudio.cpp) and the PS4 audio output (ps4_audio_backend.cpp)
++std::string ps4_cell_audio_status();
++std::string ps4_audio_out_status();
++
++std::string ps4_audio_status()
++{
++	return ps4_cell_audio_status() + ps4_audio_out_status();
++}
++
++// rpcs3/ps4/ps4_hook.cpp
++void ps4_hook_start();
++
++// The console, logged at start ("console:" in boot-trace.log) and in the hook's "info". A PS4 Pro runs
++// an app in its own mode ("Neo", param.sfo: supports NEO mode, v02.33) with the CPU at 2.13 GHz
++// instead of 1.6 - about a third more for every emulated thread - and the Pro's full GPU; an app
++// without it runs like on a base PS4 unless the system's Boost Mode raises the clocks. Measured: a
++// chain of dependent adds, one cycle each on the Jaguar cores (the faster of two runs, so a thread
++// switch in one doesn't spoil it; the method of Crema's CremaHost.h).
++static void detect_console()
++{
++	double best = 0.0;
++
++	for (int run = 0; run < 2; run++)
++	{
++		const auto t0 = std::chrono::steady_clock::now();
++		u64 chain = 0, iterations = 1500000;
++		asm volatile("1:\n\t"
++					 "add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\t"
++					 "add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\t"
++					 "dec %1\n\tjnz 1b"
++					 : "+r"(chain), "+r"(iterations)
++					 :
++					 : "cc");
++		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++		if (seconds > 0.0)
++		{
++			best = std::max(best, static_cast<double>(chain) / seconds / 1e6);
++		}
++	}
++
++	const bool pro = sceKernelHasNeoMode() != 0;
++	const bool neo = sceKernelIsNeoMode() != 0;
++	const int mhz = static_cast<int>(best + 0.5);
++	extern usz ps4_direct_size_for_info() __asm__("sceKernelGetDirectMemorySize");
++	const usz direct_mib = ps4_direct_size_for_info() >> 20;
++
++	if (!pro)
++	{
++		s_console_info = fmt::format("PS4 (CPU %.2f GHz measured, direct memory %u MiB)", mhz / 1000.0, static_cast<u32>(direct_mib));
++	}
++	else
++	{
++		s_console_info = fmt::format("PS4 Pro, %s (CPU %.2f GHz measured, direct memory %u MiB)",
++			neo ? "Pro (Neo) mode: full GPU" : mhz >= 1900 ? "base mode with Boost Mode on" : "base mode (Boost Mode off)",
++			mhz / 1000.0, static_cast<u32>(direct_mib));
++	}
++
++	ps4_trace("console: %s", s_console_info.c_str());
++
++	// More direct memory than a base PS4 gives the app (4.5 GiB; a Pro in its own mode may give more):
++	// RADV's video memory heap grows by half the extra (port/mesa/ac_ps4_drm.c), and so does RPCS3's video
++	// memory limit (PS4 defaults v12: 896 MB) for this run
++	if (direct_mib > 4608 && g_cfg.video.vk.vram_allocation_limit.get() == 896)
++	{
++		const u32 extra = static_cast<u32>(std::min<usz>((direct_mib - 4608) / 2, 1024));
++		g_cfg.video.vk.vram_allocation_limit.set(896 + extra);
++		ps4_trace("console: %u MiB more direct memory than a base PS4: VRAM allocation limit %u MB for this run", static_cast<u32>(direct_mib - 4608), 896 + extra);
++	}
 +}
 +
 +// Emulator::GracefulShutdown & co. wait like this on the desktop's Qt main thread: keep running the
@@ -13789,10 +15228,12 @@ index 000000000..a0a67c316
 +	{
 +		if (fs::is_file(ps4::c_data_root + "/no-" + opt.name + ".txt"))
 +		{
-+			g_ps4_rsx_off |= opt.bit;
-+			ps4_trace("rsx: %s off (no-%s.txt)", opt.name, opt.name);
++			s_ps4_opt_user_off |= opt.bit;
++			ps4_trace("opt: %s off (no-%s.txt)", opt.name, opt.name);
 +		}
 +	}
++
++	ps4_opts_apply();
 +
 +	// /data/rpcs3/mesa-env.txt: "NAME=value" lines put in the environment before Vulkan starts - Mesa/RADV
 +	// options (RADV_DEBUG=nofastclears: no fast-clear eliminate passes recorded when render targets are
@@ -13876,8 +15317,23 @@ index 000000000..a0a67c316
 +	apply_defaults_v10();
 +	apply_defaults_v11();
 +	apply_defaults_v12();
++	apply_defaults_v13();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
++
++	// Miscellaneous > "PS4 Optimizations" (on unless set off): all the PS4 optimizations at once
++	s_ps4_opt_master = g_cfg.misc.ps4_optimizations.get();
++	ps4_opts_apply();
++	ps4_trace("PS4 optimizations %s%s%s", s_ps4_opt_master ? "on" : "off (setting)", ps4_rsx_opts_off().empty() || !s_ps4_opt_master ? "" : ", off: ",
++		s_ps4_opt_master ? ps4_rsx_opts_off().c_str() : "");
++
++	// The hook (TCP 9520, ps4_hook.cpp): before anything compiles, so recompiled code gets its names
++	if (fs::is_file(ps4::c_data_root + "/hook.txt") || g_cfg.misc.ps4_hook.get())
++	{
++		ps4_hook_start();
++	}
++
++	detect_console();
 +
 +	ps4::install_pending_firmware();
 +	// Packages are installed from the Packages page of Big Picture mode, when the user picks one
@@ -16258,6 +17714,18 @@ index 000000000..e2b768141
 +		return QString(text);
 +	}
 +};
+diff --git a/rpcs3/rpcs3qt/localized_emu.h b/rpcs3/rpcs3qt/localized_emu.h
+index c95885d55..f24d71ecf 100644
+--- a/rpcs3/rpcs3qt/localized_emu.h
++++ b/rpcs3/rpcs3qt/localized_emu.h
+@@ -269,6 +269,7 @@ private:
+ 		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_ACCURATE_RSX_RESERVATION_ACCESS: return tr("Accurate RSX reservation access", "Advanced");
+ 		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_SLEEP_TIMERS_ACCURACY: return tr("Sleep Timers Accuracy", "Advanced");
+ 		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_RSX_MEMORY_TILING: return tr("Handle RSX Memory Tiling", "Advanced");
++		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_PS4_OPTIMIZATIONS: return tr("PS4 Optimizations", "Advanced");
+ 		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_MAX_SPURS_THREADS: return tr("Max SPURS Threads", "Advanced");
+ 		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_DRIVER_WAKE_UP_DELAY: return tr("Driver Wake-Up Delay", "Advanced");
+ 		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_VBLANK_FREQUENCY: return tr("VBlank Frequency", "Advanced");
 diff --git a/rpcs3/util/atomic.cpp b/rpcs3/util/atomic.cpp
 index e1503ac01..910b885ad 100644
 --- a/rpcs3/util/atomic.cpp

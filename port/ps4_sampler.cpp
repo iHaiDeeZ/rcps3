@@ -43,14 +43,20 @@ constexpr int kRipIndex = 20, kRspIndex = 23;
 // function that called into them: the first eboot code address on the stack, tagged.
 constexpr uint64_t kSystemLibs = 0x800000000ULL, kCallerTag = 1ULL << 62;
 constexpr uintptr_t kTextWindow = 0x8000000;  // rpcs3: its code is 67 MiB
-constexpr int kMaxThreads = 12;  // Crema: the GPU thread, the 3 emulated cores, the recompiler; rpcs3: + SPU threads
+// Crema: the GPU thread, the 3 emulated cores, the recompiler; rpcs3: + SPU threads, and since v02.33
+// every PPU thread and the RSX offloader (slots of threads that ended are reused)
+constexpr int kMaxThreads = 24;
 constexpr int kMaxSamples = 16384;  // per thread and window (10 s at 1 kHz fits)
 
 // rpcs3: for samples inside a system library (a wait, a sleep), the first eboot code addresses on
 // the stack too - who is waiting, and for what. RPCS3's busy threads spent most samples in
 // libkernel's _umtx_op (God of War, v01.37), which alone says nothing.
 constexpr int kWaitPcs = 4;
-constexpr int kMaxWaitStacks = 8192;
+constexpr int kMaxWaitStacks = 4096;
+
+// rpcs3 (v02.33): each thread's latest samples, as the handler took them, for the live hook
+// (rpcs3/ps4/ps4_hook.cpp "samples", "top", "jit"): ~8 s at the sampler's real rate
+constexpr uint32_t kRing = 4096;
 
 // rpcs3: inclusive profile of one thread (the RSX thread): every sample's call chain through the
 // frame pointers (the eboot keeps them: push rbp; mov rsp, rbp), so time is charged to the callers
@@ -68,6 +74,9 @@ struct ThreadSamples {
     std::atomic<int> count{0};
     uint64_t wait_stacks[kMaxWaitStacks][kWaitPcs];
     std::atomic<int> wait_count{0};
+    uint64_t ring[kRing];
+    std::atomic<uint32_t> ring_pos{0};
+    std::atomic<uint32_t> generation{0};  // a new thread in the slot
 };
 
 ThreadSamples g_threads[kMaxThreads];
@@ -118,6 +127,15 @@ void profHandler(int, siginfo_t*, void* context) {
             continue;
         const auto* regs =
             reinterpret_cast<const uint64_t*>(static_cast<char*>(context) + kMcontextOffset);
+        // rpcs3 (v02.33): the live hook's ring - every sample, whether or not the window has room
+        {
+            uint64_t raw = regs[kRipIndex];
+            if (raw >= kSystemLibs && raw < 2 * kSystemLibs)
+                raw |= kCallerTag;
+            const uint32_t pos = t.ring_pos.load(std::memory_order_relaxed);
+            t.ring[pos % kRing] = raw;
+            t.ring_pos.store(pos + 1, std::memory_order_release);
+        }
         const int n = t.count.load(std::memory_order_relaxed);
         if (n < kMaxSamples) {
             uint64_t sample = regs[kRipIndex];
@@ -447,11 +465,16 @@ void* samplerThread(void*) {
         }
         nanosleep(&period, nullptr);
         const int threads = g_thread_count.load(std::memory_order_acquire);
-        for (int i = 0; i < threads; i++)
-            pthread_kill(g_threads[i].thread.load(std::memory_order_relaxed), kSigProf);
+        for (int i = 0; i < threads; i++) {
+            // rpcs3: a slot whose thread ended is free (thread 0) until a new thread takes it
+            if (const pthread_t thread = g_threads[i].thread.load(std::memory_order_relaxed); thread != pthread_t{})
+                pthread_kill(thread, kSigProf);
+        }
         if (now() - window_start >= 10.0) {
             writeModuleList(fd);
             for (int i = 0; i < threads; i++) {
+                if (g_threads[i].thread.load(std::memory_order_relaxed) == pthread_t{} && !g_threads[i].count.load())
+                    continue;
                 report(fd, g_threads[i], window_start - start);
                 reportWaits(fd, g_threads[i]);
             }
@@ -885,6 +908,46 @@ extern "C" void ps4_thread_cpu_tick() {
     }
 }
 
+namespace {
+// rpcs3 (v02.33): the last busy report, every thread at 1% or more, for the live hook
+struct BusyEntry {
+    char name[32];
+    int percent;
+};
+BusyEntry g_busy[kMaxWatched];
+int g_busy_count = 0;
+uint64_t g_busy_time = 0;
+std::atomic<bool> g_busy_lock{false};
+
+void publishBusySnapshot(const int* percents, int count, uint64_t elapsed) {
+    if (!elapsed)
+        return;
+    BusyEntry sorted[kMaxWatched];
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        if (percents[i] < 1)
+            continue;
+        BusyEntry e;
+        snprintf(e.name, sizeof(e.name), "%s", g_watched[i].name);
+        e.percent = percents[i];
+        int at = n++;
+        while (at > 0 && sorted[at - 1].percent < e.percent) {
+            sorted[at] = sorted[at - 1];
+            at--;
+        }
+        sorted[at] = e;
+    }
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    while (g_busy_lock.exchange(true, std::memory_order_acquire)) {
+    }
+    memcpy(g_busy, sorted, sizeof(BusyEntry) * n);
+    g_busy_count = n;
+    g_busy_time = static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec;
+    g_busy_lock.store(false, std::memory_order_release);
+}
+}  // namespace
+
 // How busy each watched thread was since the previous call: its self-reported CPU time
 // (ps4_thread_cpu_tick), else its CPU clock read from here (pthread_getcpuclockid, where the
 // system allows it). "name N%" for those at or above min_percent, busiest first, into `out`.
@@ -926,6 +989,8 @@ extern "C" void ps4_thread_busy_report(char* out, size_t size, int min_percent) 
             percents[i] = static_cast<int>((ns - s_prev_cpu[i]) * 100 / elapsed);
         s_prev_cpu[i] = ns;
     }
+    // rpcs3 (v02.33): every thread at 1% or more, for the live hook (ps4_thread_busy_snapshot)
+    publishBusySnapshot(percents, count, elapsed);
     size_t length = 0;
     out[0] = 0;
     for (;;) {
@@ -941,11 +1006,71 @@ extern "C" void ps4_thread_busy_report(char* out, size_t size, int min_percent) 
     }
 }
 
+// rpcs3 (v02.33): the last busy report's threads (all at 1% or more, busiest first) as
+// "name<TAB>percent" lines, and the report's age in seconds; 0 lines before the first report
+extern "C" int ps4_thread_busy_snapshot(char* out, size_t size, double* age_seconds) {
+    while (g_busy_lock.exchange(true, std::memory_order_acquire)) {
+    }
+    size_t length = 0;
+    out[0] = 0;
+    for (int i = 0; i < g_busy_count && length + 48 < size; i++)
+        length += snprintf(out + length, size - length, "%s\t%d\n", g_busy[i].name, g_busy[i].percent);
+    const int count = g_busy_count;
+    const uint64_t at = g_busy_time;
+    g_busy_lock.store(false, std::memory_order_release);
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (age_seconds)
+        *age_seconds = at ? ((static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec) - at) / 1e9 : -1;
+    return count;
+}
+
+namespace {
+// rpcs3 (v02.33): a sampler slot is freed when its thread ends (pthread key destructor) and taken by
+// the next thread that registers - every PPU thread is sampled now, and games start and end many
+pthread_key_t g_sample_key;
+std::atomic<int> g_sample_key_state{0};  // 0 none, 1 creating, 2 ready
+void unsampleThread(void* value) {
+    const int i = static_cast<int>(reinterpret_cast<uintptr_t>(value)) - 1;
+    if (i < 0 || i >= kMaxThreads)
+        return;
+    g_threads[i].thread.store(pthread_t{}, std::memory_order_release);
+}
+}  // namespace
+
 extern "C" void ps4_sampler_register_thread(const char* name) {
     ps4_watch_thread(name);
-    const int index = g_thread_count.load();
-    if (index >= kMaxThreads)
+    int state = 0;
+    if (g_sample_key_state.compare_exchange_strong(state, 1)) {
+        pthread_key_create(&g_sample_key, unsampleThread);
+        g_sample_key_state.store(2, std::memory_order_release);
+    }
+    while (g_sample_key_state.load(std::memory_order_acquire) != 2)
+        sched_yield();
+    // a free slot (its thread ended) first, else a new one
+    static std::atomic<bool> s_lock{false};
+    while (s_lock.exchange(true, std::memory_order_acquire)) {
+    }
+    int index = -1;
+    const int used = g_thread_count.load();
+    for (int i = 0; i < used && index < 0; i++) {
+        if (g_threads[i].thread.load(std::memory_order_acquire) == pthread_t{} && g_incl_owner.load() != &g_threads[i])
+            index = i;
+    }
+    if (index < 0 && used < kMaxThreads)
+        index = used;
+    if (index < 0) {
+        s_lock.store(false, std::memory_order_release);
         return;
+    }
+    // reserve it before letting go of the lock
+    g_threads[index].thread.store(pthread_self(), std::memory_order_release);
+    if (index == used)
+        g_thread_count.store(index + 1, std::memory_order_release);
+    s_lock.store(false, std::memory_order_release);
+    pthread_setspecific(g_sample_key, reinterpret_cast<void*>(static_cast<uintptr_t>(index) + 1));
+    g_threads[index].generation.fetch_add(1, std::memory_order_acq_rel);
+    g_threads[index].ring_pos.store(0, std::memory_order_release);
     g_threads[index].name = name;
     void* stack_addr = nullptr;
     size_t stack_size = 0;
@@ -956,11 +1081,36 @@ extern "C" void ps4_sampler_register_thread(const char* name) {
     pthread_attr_destroy(&attr);
     g_threads[index].stack_start = reinterpret_cast<uintptr_t>(stack_addr);
     g_threads[index].stack_end = stack_size ? reinterpret_cast<uintptr_t>(stack_addr) + stack_size : 0;
-    // rpcs3: call chains (inclusive profile) for the graphics thread
-    if (strcmp(name, "rsx::thread") == 0 && !g_incl_owner.load())
+    // rpcs3: call chains (inclusive profile) for the graphics thread - the newest one (Big Picture's
+    // RSX thread ends when a game starts; v02.32 kept chains of that idle one)
+    if (strcmp(name, "rsx::thread") == 0)
         g_incl_owner.store(&g_threads[index]);
-    g_threads[index].thread.store(pthread_self());
-    g_thread_count.store(index + 1, std::memory_order_release);
+}
+
+// rpcs3 (v02.33), for the live hook: slot `index`'s thread name and its latest samples (oldest
+// first, at most `max`): raw instruction pointers, system-library ones tagged with bit 62. -1 past
+// the last slot, 0 for a free slot.
+extern "C" int ps4_sampler_ring(int index, const char** name, uint64_t* out, int max) {
+    if (index < 0 || index >= g_thread_count.load(std::memory_order_acquire))
+        return -1;
+    ThreadSamples& t = g_threads[index];
+    *name = t.name ? t.name : "?";
+    if (t.thread.load(std::memory_order_acquire) == pthread_t{})
+        return 0;
+    const uint32_t end = t.ring_pos.load(std::memory_order_acquire);
+    const uint32_t n = std::min<uint32_t>({end, kRing, static_cast<uint32_t>(std::max(max, 0))});
+    for (uint32_t i = 0; i < n; i++)
+        out[i] = t.ring[(end - n + i) % kRing];
+    return static_cast<int>(n);
+}
+
+extern "C" int ps4_sampler_on() {
+    return g_sampler_on.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+// .text's start (eboot addresses in the hook's replies are relative to it, like samples.log's)
+extern "C" uintptr_t ps4_text_start() {
+    return reinterpret_cast<uintptr_t>(__text_start);
 }
 
 extern "C" void ps4_sampler_start() {

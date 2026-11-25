@@ -1,0 +1,44 @@
+# The hook (RPCS3 for PS4 v02.33+)
+
+A command port into the running emulator: TCP 9520 on the console, one text command per line,
+every reply ends with a line holding only `.`. Modelled on Dolphin for PS4's JIT Lab hook.
+
+On when `/data/rpcs3/hook.txt` exists at start, or with Miscellaneous > `PS4 Hook: true` in
+`config.yml`. Off by default: anyone on the network could drive the emulator through it.
+
+Client: `tools/ps4hook.py` (Python 3, Windows or WSL). Console address: `--ip` or `PS4_IP`.
+
+```
+python tools/ps4hook.py --ip 192.168.0.90 status         # latest perf / rsx / submit / audio lines
+python tools/ps4hook.py threads                           # every thread's CPU time in the last 5 s report
+python tools/ps4hook.py top rsx                           # where the RSX thread's time goes, by function
+python tools/ps4hook.py jit main_thread 30                # the recompiled PPU functions the main thread runs most
+python tools/ps4hook.py gaps 30                           # what limits the game, and where that thread's time goes
+python tools/ps4hook.py bench 30                          # averages: fps, speed, per-thread busy, RSX per-frame work
+python tools/ps4hook.py ab all 30 2                       # every PS4 optimization on vs off, 2 rounds of 30 s phases
+python tools/ps4hook.py ab async-present 30 2             # one optimization on vs off
+python tools/ps4hook.py press cross                       # controller input (on top of the player's)
+python tools/ps4hook.py                                   # interactive; "help" lists the commands
+```
+
+## Commands (on the console)
+
+| Command | What |
+| --- | --- |
+| `info` | version, game, console (PS4 / PS4 Pro, Neo mode, measured CPU clock), profiler, optimizations |
+| `status` | the latest `perf:`, `rsx:`, `rsx work:`, `submits:`, `gpu waits:`, `audio:`, `sync:` lines |
+| `threads` | every thread at 1% CPU or more in the latest 5 s report |
+| `watch [s]`, `trace [n]`, `mark <text>` | trace lines as they come / the last ones / a marker |
+| `profiler on\|off` | the sampler (each sampled thread ~500 times a second: RSX, offloader, every PPU and SPU thread, cellAudio) |
+| `samples [thread] [n]` | the latest samples by kind: `e` RPCS3 code (ELF address), `j` recompiled code (PPU/SPU function), `s` system library |
+| `jit [thread] [n]` | the recompiled PPU/SPU functions each thread ran most |
+| `ppu`, `spu` | the emulated threads: state, address |
+| `gpu` | GPU busy share and where queue submissions spend their time, since the last ask |
+| `audio` | cellAudio counters (late game audio blocks, silence mixed, buffer fill) and the PS4 audio output's |
+| `opt [<name>\|all on\|off]` | the PS4 optimizations; `all off` = the upstream code paths (also Home menu > Settings > Advanced > PS4 Optimizations) |
+| `cfg <path> [= <value>]`, `cfg-save` | any setting by its config.yml path (Audio settings take effect at once); write config.yml |
+| `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
+
+`samples`/`jit`/`top` need the profiler on (`profiler on`, then a few seconds). Recompiled code is
+named only when the hook was on from the start (it records every function the recompilers announce).
+RPCS3's own code is named by `ps4hook.py` with `~/rpcs3-build/oelf/v<version>.elf`.
