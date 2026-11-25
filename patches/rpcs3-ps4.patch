@@ -6050,21 +6050,117 @@ index 8bdd3df5c..a60f4d885 100644
  					m_instance = new fontmgr;
  
 diff --git a/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp b/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp
-index 4467bb21d..3181380cd 100644
+index 4467bb21d..2e0683f2e 100644
 --- a/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp
 +++ b/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp
-@@ -12,6 +12,10 @@
+@@ -12,6 +12,79 @@
  
  #include "util/cpu_stats.hpp"
  
 +#ifdef __ORBIS__
++#include "util/sysinfo.hpp"
++
++#include <charconv>
++#include <string_view>
++
 +std::string ps4_console_label(); // rpcs3/ps4/ps4_main.cpp (v02.35): "PS4 Pro, Boost Mode on (CPU 2.08 GHz)"
++
++// port/ps4_sampler.cpp: the PS4 monitor's latest per-thread CPU report ("name<TAB>percent" lines, every
++// thread at 1% or more, every 5 s) and the app's live thread count
++extern "C" int ps4_thread_busy_snapshot(char* out, size_t size, double* age_seconds);
++extern "C" int ps4_thread_count();
++
++namespace
++{
++	// PS4 (rpcs3, v02.36): the CPU Utilization lines read 0.0% on the PS4 - thread_ctrl::get_cycles needs
++	// another thread's CPU clock (pthread_getcpuclockid) and cpu_stats::get_usage needs times(), and the
++	// PS4 has neither. The monitor's report instead (the hook's "threads"): each kind's share of the 7 cores
++	// (100% = every core busy), as RPCS3 shows it on a PC, updated every 5 s.
++	struct ps4_cpu_split
++	{
++		f32 ppu = 0.f, spu = 0.f, rsx = 0.f, total = 0.f;
++	};
++
++	bool ps4_read_cpu_split(ps4_cpu_split& out)
++	{
++		char text[4096];
++		if (ps4_thread_busy_snapshot(text, sizeof(text), nullptr) <= 0)
++		{
++			return false;
++		}
++
++		u32 ppu = 0, spu = 0, rsx = 0, all = 0;
++		for (std::string_view rest = text; !rest.empty();)
++		{
++			const usz eol = rest.find('\n');
++			const std::string_view line = rest.substr(0, eol);
++			rest = eol == std::string_view::npos ? std::string_view{} : rest.substr(eol + 1);
++
++			const usz tab = line.rfind('\t');
++			u32 percent = 0;
++			if (tab == std::string_view::npos || std::from_chars(line.data() + tab + 1, line.data() + line.size(), percent).ec != std::errc{})
++			{
++				continue;
++			}
++
++			const std::string_view name = line.substr(0, tab);
++			all += percent;
++
++			if (name.starts_with("PPU["))
++			{
++				ppu += percent;
++			}
++			else if (name.starts_with("SPU["))
++			{
++				spu += percent;
++			}
++			else if (name == "rsx::thread")
++			{
++				rsx += percent;
++			}
++		}
++
++		const f32 cores = static_cast<f32>(std::max<u32>(1, utils::get_thread_count()));
++		out.ppu = std::min(100.f, static_cast<f32>(ppu) / cores);
++		out.spu = std::min(100.f, static_cast<f32>(spu) / cores);
++		out.rsx = std::min(100.f, static_cast<f32>(rsx) / cores);
++		out.total = std::min(100.f, static_cast<f32>(all) / cores);
++		return true;
++	}
++}
 +#endif
 +
  namespace rsx
  {
  	namespace overlays
-@@ -625,6 +629,14 @@ namespace rsx
+@@ -576,6 +649,26 @@ namespace rsx
+ 						break;
+ 					}
+ 					}
++
++#ifdef __ORBIS__
++					// PS4 (rpcs3, v02.36): CPU Utilization from the monitor's per-thread report (ps4_read_cpu_split
++					// above), the thread count from the watched threads (no /proc)
++					if (m_detail == detail_level::low || m_detail == detail_level::medium || m_detail == detail_level::high)
++					{
++						if (ps4_cpu_split split; ps4_read_cpu_split(split))
++						{
++							m_ppu_usage = split.ppu;
++							m_spu_usage = split.spu;
++							m_rsx_usage = split.rsx;
++							m_cpu_usage = split.total;
++						}
++
++						if (m_detail == detail_level::high)
++						{
++							m_total_threads = static_cast<u32>(std::max(0, ps4_thread_count()));
++						}
++					}
++#endif
+ 				}
+ 
+ 				// 2. Format output string
+@@ -625,6 +718,14 @@ namespace rsx
  				}
  				}
  

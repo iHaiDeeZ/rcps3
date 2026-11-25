@@ -1025,6 +1025,17 @@ extern "C" int ps4_thread_busy_snapshot(char* out, size_t size, double* age_seco
     return count;
 }
 
+// rpcs3 (v02.36): the app's threads right now - every thread is watched (the pthread_create wrap),
+// up to kMaxWatched - for the performance overlay's thread count (no /proc here)
+extern "C" int ps4_thread_count() {
+    const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    int live = 0;
+    for (int i = 0; i < count; i++)
+        if (g_watched[i].thread.load(std::memory_order_relaxed) != pthread_t{})
+            live++;
+    return live;
+}
+
 namespace {
 // rpcs3 (v02.33): a sampler slot is freed when its thread ends (pthread key destructor) and taken by
 // the next thread that registers - every PPU thread is sampled now, and games start and end many

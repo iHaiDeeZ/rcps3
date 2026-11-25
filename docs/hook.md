@@ -54,6 +54,14 @@ performance overlay (Medium and High detail), RPCS3.log's header (`Console: ...`
 Big Picture mode until the user answers No to "Show this at start next time?" (Miscellaneous >
 `PS4 Pro Boost Mode Tip`; home menu: Settings > Advanced, on a Pro only).
 
+## Performance overlay CPU lines (v02.36+)
+
+RPCS3's overlay reads CPU use from other threads' CPU clocks and `times()`, which the PS4 doesn't
+have (it showed 0.0%). On the PS4 the CPU Utilization lines come from the same 5 s per-thread report
+as `threads`: PPU = every `PPU[...]` thread, SPU = every `SPU[...]` thread, RSX = `rsx::thread`,
+Total = every thread at 1% or more, each as a share of the 7 cores (100% = all busy), as on a PC.
+The thread count (High detail) is the app's live threads. The numbers change every 5 s.
+
 `samples`/`jit`/`top` need the profiler on (`profiler on`, then a few seconds). Recompiled code is
 named only when the hook was on from the start (it records every function the recompilers announce).
 RPCS3's own code is named by `ps4hook.py` with `~/rpcs3-build/oelf/v<version>.elf`.
