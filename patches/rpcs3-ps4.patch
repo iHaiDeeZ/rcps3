@@ -5534,22 +5534,28 @@ index 705c22b95..b8420d9d4 100644
  			u64 last_check_val = start;
  
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
-index 25bb78081..94d9b5861 100644
+index 25bb78081..5f8602107 100644
 --- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
 +++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.cpp
-@@ -5,6 +5,11 @@
+@@ -5,6 +5,17 @@
  
  atomic_t<bool> g_big_picture_mode_active = false;
  
 +#ifdef __ORBIS__
 +// rpcs3/ps4/ps4_main.cpp: a second game in one process restarts the app into it (true = never returns)
 +bool ps4_boot_in_fresh_process(const std::string& path, const std::string& title_id = {});
++// rpcs3/ps4/ps4_main.cpp (v02.35): which PS4 - "PS4 Pro, Boost Mode on (CPU 2.08 GHz)"
++std::string ps4_console_label();
++namespace ps4
++{
++	std::string app_version();
++}
 +#endif
 +
  namespace rsx
  {
  	namespace overlays
-@@ -15,6 +20,13 @@ namespace rsx
+@@ -15,6 +26,13 @@ namespace rsx
  			{
  				rsx_log.notice("Big Picture Mode: starting boot handoff for '%s' (path='%s')", title_id, path);
  
@@ -5563,6 +5569,45 @@ index 25bb78081..94d9b5861 100644
  				Emu.CallFromMainThread([path, title_id]()
  				{
  					// Keep the game window alive across the handoff instead of closing and reopening it.
+@@ -52,6 +70,16 @@ namespace rsx
+ 			m_description.auto_resize();
+ 			m_description.back_color.a = 0.f;
+ 
++#ifdef __ORBIS__
++			// PS4 (rpcs3, v02.35): which PS4 runs RPCS3 and how fast its CPU runs, top right (Crema's About,
++			// the recomps' menus)
++			m_console_display.set_font(14);
++			m_console_display.set_text(fmt::format("%s   |   RPCS3 for PS4 v%s", ps4_console_label(), ps4::app_version()));
++			m_console_display.auto_resize();
++			m_console_display.set_pos(virtual_width - (20 + m_console_display.w), (m_description.y + m_description.h) - m_console_display.h);
++			m_console_display.back_color.a = 0.f;
++#endif
++
+ 			fade_animation.duration_sec = 0.15f;
+ 
+ 			return_code = selection_code::canceled;
+@@ -143,6 +171,9 @@ namespace rsx
+ 			result.add(m_dim_background.get_compiled());
+ 			result.add(m_main_menu.get_compiled());
+ 			result.add(m_description.get_compiled());
++#ifdef __ORBIS__
++			result.add(m_console_display.get_compiled());
++#endif
+ 
+ 			fade_animation.apply(result);
+ 
+diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.h b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.h
+index 3ddebe153..26e421530 100644
+--- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.h
++++ b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture.h
+@@ -23,6 +23,7 @@ namespace rsx
+ 			big_picture_main_menu m_main_menu;
+ 			overlay_element m_dim_background{};
+ 			label m_description{};
++			label m_console_display{}; // PS4 (rpcs3): which PS4, top right
+ 
+ 			animation_color_interpolate fade_animation{};
+ 		};
 diff --git a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp b/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
 index 100d27d98..8cd992e45 100644
 --- a/rpcs3/Emu/RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
@@ -5895,17 +5940,86 @@ index 000000000..bd5057c8e
 +		};
 +	}
 +}
+diff --git a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.cpp b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.cpp
+index 0a9e45ace..cedd05b21 100644
+--- a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.cpp
++++ b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.cpp
+@@ -7,6 +7,10 @@
+ 
+ extern atomic_t<bool> g_user_asked_for_screenshot;
+ 
++#ifdef __ORBIS__
++std::string ps4_console_label(); // rpcs3/ps4/ps4_main.cpp (v02.35): "PS4 Pro, Boost Mode on (CPU 2.08 GHz)"
++#endif
++
+ namespace rsx
+ {
+ 	namespace overlays
+@@ -36,6 +40,15 @@ namespace rsx
+ 			m_time_display.set_pos(virtual_width - (20 + m_time_display.w), (m_description.y + m_description.h) - m_time_display.h);
+ 			m_time_display.back_color.a = 0.f;
+ 
++#ifdef __ORBIS__
++			// PS4 (rpcs3, v02.35): which PS4 runs the game and how fast its CPU runs, above the clock
++			m_console_display.set_font(14);
++			m_console_display.set_text(ps4_console_label());
++			m_console_display.auto_resize();
++			m_console_display.set_pos(virtual_width - (20 + m_console_display.w), m_time_display.y - m_console_display.h);
++			m_console_display.back_color.a = 0.f;
++#endif
++
+ 			fade_animation.duration_sec = 0.15f;
+ 
+ 			return_code = selection_code::canceled;
+@@ -149,6 +162,9 @@ namespace rsx
+ 			result.add(m_main_menu.get_compiled());
+ 			result.add(m_description.get_compiled());
+ 			result.add(m_time_display.get_compiled());
++#ifdef __ORBIS__
++			result.add(m_console_display.get_compiled());
++#endif
+ 
+ 			fade_animation.apply(result);
+ 
+diff --git a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.h b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.h
+index ddd002989..dd1269eeb 100644
+--- a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.h
++++ b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu.h
+@@ -25,6 +25,7 @@ namespace rsx
+ 			overlay_element m_dim_background{};
+ 			label m_description{};
+ 			label m_time_display{};
++			label m_console_display{}; // PS4 (rpcs3): which PS4, above the clock
+ 
+ 			animation_color_interpolate fade_animation{};
+ 		};
 diff --git a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
-index 683e6dbec..90c31ea43 100644
+index 683e6dbec..b2ea9bd7e 100644
 --- a/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
 +++ b/rpcs3/Emu/RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
-@@ -186,6 +186,10 @@ namespace rsx
+@@ -2,6 +2,10 @@
+ #include "overlay_home_menu_settings.h"
+ #include "Emu/system_config.h"
+ 
++#ifdef __ORBIS__
++bool ps4_console_pro_base_mode(); // rpcs3/ps4/ps4_main.cpp: a PS4 Pro in base mode
++#endif
++
+ namespace rsx
+ {
+ 	namespace overlays
+@@ -186,6 +190,15 @@ namespace rsx
  			add_signed_slider(&g_cfg.video.vblank_rate, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_VBLANK_FREQUENCY, " Hz", 30, {}, 30);
  			add_checkbox(&g_cfg.video.vblank_ntsc, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_VBLANK_NTSC);
  			add_checkbox(&g_cfg.video.handle_tiled_memory, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_RSX_MEMORY_TILING);
 +#ifdef __ORBIS__
 +			// PS4 (rpcs3): every PS4 optimization at once - off for comparing with the upstream code paths
 +			add_checkbox(&g_cfg.misc.ps4_optimizations, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_PS4_OPTIMIZATIONS);
++			// v02.35: a PS4 Pro only - the Boost Mode tip at the start of Big Picture mode (Crema's settings row)
++			if (ps4_console_pro_base_mode())
++			{
++				add_checkbox(&g_cfg.misc.ps4_boost_tip, localized_string_id::HOME_MENU_SETTINGS_ADVANCED_PS4_BOOST_TIP);
++			}
 +#endif
  
  			apply_layout();
@@ -5935,6 +6049,36 @@ index 8bdd3df5c..a60f4d885 100644
  				if (m_instance == nullptr)
  					m_instance = new fontmgr;
  
+diff --git a/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp b/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp
+index 4467bb21d..3181380cd 100644
+--- a/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp
++++ b/rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp
+@@ -12,6 +12,10 @@
+ 
+ #include "util/cpu_stats.hpp"
+ 
++#ifdef __ORBIS__
++std::string ps4_console_label(); // rpcs3/ps4/ps4_main.cpp (v02.35): "PS4 Pro, Boost Mode on (CPU 2.08 GHz)"
++#endif
++
+ namespace rsx
+ {
+ 	namespace overlays
+@@ -625,6 +629,14 @@ namespace rsx
+ 				}
+ 				}
+ 
++#ifdef __ORBIS__
++				// PS4 (rpcs3, v02.35): which PS4 and its CPU clock, in the detailed levels (the recomps' counters)
++				if (m_detail == detail_level::medium || m_detail == detail_level::high)
++				{
++					fmt::append(perf_text, "\n\n%s", ps4_console_label());
++				}
++#endif
++
+ 				m_body.set_text(perf_text);
+ 
+ 				if (perf_text.empty())
 diff --git a/rpcs3/Emu/RSX/Program/ProgramStateCache.h b/rpcs3/Emu/RSX/Program/ProgramStateCache.h
 index e1bdc8852..54d6db826 100644
 --- a/rpcs3/Emu/RSX/Program/ProgramStateCache.h
@@ -7963,14 +8107,15 @@ index c918fd5a5..c5fb5967c 100644
  		ppu_exec_object ppu_exec;
  		ppu_exec.open(elf_file);
 diff --git a/rpcs3/Emu/localized_string_id.h b/rpcs3/Emu/localized_string_id.h
-index 0bbe6fd81..81ff6d73c 100644
+index 0bbe6fd81..f1e1ead15 100644
 --- a/rpcs3/Emu/localized_string_id.h
 +++ b/rpcs3/Emu/localized_string_id.h
-@@ -249,6 +249,7 @@ enum class localized_string_id
+@@ -249,6 +249,8 @@ enum class localized_string_id
  	HOME_MENU_SETTINGS_ADVANCED_ACCURATE_RSX_RESERVATION_ACCESS,
  	HOME_MENU_SETTINGS_ADVANCED_SLEEP_TIMERS_ACCURACY,
  	HOME_MENU_SETTINGS_ADVANCED_RSX_MEMORY_TILING,
 +	HOME_MENU_SETTINGS_ADVANCED_PS4_OPTIMIZATIONS,
++	HOME_MENU_SETTINGS_ADVANCED_PS4_BOOST_TIP,
  	HOME_MENU_SETTINGS_ADVANCED_MAX_SPURS_THREADS,
  	HOME_MENU_SETTINGS_ADVANCED_DRIVER_WAKE_UP_DELAY,
  	HOME_MENU_SETTINGS_ADVANCED_VBLANK_FREQUENCY,
@@ -8019,7 +8164,7 @@ index d01fc97f0..c8cd5770d 100644
  {
  	std::lock_guard lock(s_perf_mutex);
 diff --git a/rpcs3/Emu/system_config.h b/rpcs3/Emu/system_config.h
-index 2d53c68ed..1f0dfadd4 100644
+index 2d53c68ed..cfe4782f8 100644
 --- a/rpcs3/Emu/system_config.h
 +++ b/rpcs3/Emu/system_config.h
 @@ -38,6 +38,8 @@ struct cfg_root : cfg::node
@@ -8031,7 +8176,7 @@ index 2d53c68ed..1f0dfadd4 100644
  		cfg::_bool accurate_cache_line_stores{ this, "Accurate Cache Line Stores", false };
  		cfg::_bool rsx_accurate_res_access{this, "Accurate RSX reservation access", false, true};
  		cfg::_bool ppu_reservation_priority_over_spu{this, "PPU Reservation Priority Over SPUs", false, true};
-@@ -390,6 +392,12 @@ struct cfg_root : cfg::node
+@@ -390,6 +392,15 @@ struct cfg_root : cfg::node
  		cfg::_bool silence_all_logs{ this, "Silence All Logs", false, true };
  		cfg::string title_format{ this, "Window Title Format", "FPS: %F | %R | %V | %T [%t]", true };
  		cfg::_bool pause_during_home_menu{this, "Pause Emulation During Home Menu", false, false };
@@ -8040,6 +8185,9 @@ index 2d53c68ed..1f0dfadd4 100644
 +		cfg::_bool ps4_optimizations{ this, "PS4 Optimizations", true, true };
 +		// PS4 (rpcs3): the hook, a command port into the running emulator (TCP 9520, rpcs3/ps4/ps4_hook.cpp)
 +		cfg::_bool ps4_hook{ this, "PS4 Hook", false };
++		// PS4 (rpcs3, v02.35): a PS4 Pro with Boost Mode off - the tip at the start of Big Picture mode
++		// (rpcs3/ps4/ps4_firmware.cpp); answering No to it sets this off
++		cfg::_bool ps4_boost_tip{ this, "PS4 Pro Boost Mode Tip", true, true };
 +#endif
  		cfg::_bool play_music_during_boot{this, "Play music during boot sequence", true, true };
  		cfg::_bool enable_gamemode{ this, "Enable GameMode", false, false };
@@ -9255,10 +9403,10 @@ index 000000000..eb3a2e72e
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..bbf08c73d
+index 000000000..e079dc774
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,598 @@
 +// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
 +// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
@@ -9280,6 +9428,8 @@ index 000000000..bbf08c73d
 +#include "Emu/Cell/Modules/cellMsgDialog.h"
 +#include "Emu/RSX/Overlays/overlay_manager.h"
 +#include "Emu/RSX/Overlays/overlay_message_dialog.h"
++#include "Emu/System.h"
++#include "Emu/system_config.h"
 +
 +#include <algorithm>
 +#include <chrono>
@@ -9743,6 +9893,49 @@ index 000000000..bbf08c73d
 +	{
 +		std::this_thread::sleep_for(std::chrono::seconds(3)); // Big Picture up first
 +		show_firmware_dialog(text, false, {});
++	}).detach();
++}
++
++// v02.35: a PS4 Pro with Boost Mode off runs RPCS3's CPU at 1.6 GHz; with it on, at 2.13 GHz - a third more
++// for every emulated thread (Tekken 6's Arcade fights: 54.5 fps on a Pro with Boost Mode, 42.8 on a base
++// PS4). Boost Mode is the PS4's own setting, which an app can't change: Crema's tip says how, at the start
++// of Big Picture mode until the user answers No (Miscellaneous "PS4 Pro Boost Mode Tip"; the home menu's
++// Advanced settings on a Pro).
++void ps4::show_boost_tip_in_background(bool force)
++{
++	if (!force)
++	{
++		if (!ps4_console_boost_mode_off() || !g_cfg.misc.ps4_boost_tip.get())
++		{
++			return;
++		}
++
++		// never over the firmware's or the last error's dialog (main calls this one first)
++		if (utils::get_firmware_version().empty() || fs::is_file(c_data_root + "/download-firmware.txt") ||
++			fs::is_file(c_data_root + "/last-error.txt"))
++		{
++			return;
++		}
++	}
++
++	ps4_trace("console: %s - the Boost Mode tip%s", ps4_console_label().c_str(), force ? " (asked for)" : "");
++
++	std::thread([]()
++	{
++		std::this_thread::sleep_for(std::chrono::seconds(3)); // Big Picture up first
++
++		show_firmware_dialog("PS4 Pro Boost Mode\n\n"
++			"Your PS4 Pro can run RPCS3's CPU about a third faster (2.13 GHz instead of 1.6 GHz).\n\n"
++			"PS4 Settings > System > Boost Mode: turn it on, then close RPCS3 and start it again.\n\n"
++			"Show this at start next time?", true, [](bool yes)
++		{
++			if (!yes && g_cfg.misc.ps4_boost_tip.get())
++			{
++				g_cfg.misc.ps4_boost_tip.set(false);
++				Emulator::SaveSettings(g_cfg.to_string(), "");
++				ps4_trace("console: Boost Mode tip off (Advanced settings: PS4 Pro Boost Mode Tip)");
++			}
++		});
 +	}).detach();
 +}
 +
@@ -12987,10 +13180,10 @@ index 000000000..18407993c
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..0a19ae149
+index 000000000..b3eb07981
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2562 @@
+@@ -0,0 +1,2632 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -14585,6 +14778,7 @@ index 000000000..0a19ae149
 +	//   cfg <path> [= <value>]  show or change a setting while the game runs, path as in config.yml
 +	//                      ("cfg Video/Strict Rendering Mode = true"); not saved. Settings read only at
 +	//                      boot need a restart (custom_configs/)
++	//   boost-tip          the PS4 Pro Boost Mode tip, now, on any console (to look at it)
 +	// boot-direct also replays RSX captures (captures/*.rrc.gz): the frame over and over
 +	//   rsx-skip <first> <last> | off  leave those draws out of every frame (numbered from 0)
 +	//   rsx-draw <n>       the state of the next frame's draw n in boot-trace.log (render targets, blend,
@@ -14771,6 +14965,11 @@ index 000000000..0a19ae149
 +		{
 +			Emulator::SaveSettings(g_cfg.to_string(), "");
 +			ps4_trace("cfg: settings saved to config.yml");
++		}
++		else if (cmd == "boost-tip")
++		{
++			// the PS4 Pro Boost Mode tip, now, on any console (to look at it)
++			ps4::show_boost_tip_in_background(true);
 +		}
 +		else
 +		{
@@ -15196,7 +15395,102 @@ index 000000000..0a19ae149
 +	return ps4_remote_command("cfg " + args);
 +}
 +
-+// The console, measured once at start (main): base PS4 or Pro, Neo mode, the CPU's clock
++// The console (v02.35, the way Crema's CremaHost.h and the recomp ports do it): which PS4 runs RPCS3 and how
++// fast its CPU really runs. A PS4 Pro runs its CPU at 2.13 GHz instead of 1.6 GHz when Boost Mode is on (PS4
++// Settings > System > Boost Mode): about a third more for every emulated thread. The regular package doesn't
++// ask for the Pro's own mode (param.sfo "supports NEO mode"): the Pro's GPU hung in it (v02.33-34, Tekken 6's
++// first 3D frame), and it gives the CPU nothing more than Boost Mode. Shown in Big Picture mode, the home menu,
++// the performance overlay, RPCS3.log, boot-trace.log ("console:") and the hook's "info"; a Pro with Boost
++// Mode off gets a tip at the start of Big Picture mode (ps4_firmware.cpp).
++namespace
++{
++	struct ps4_console_t
++	{
++		bool pro = false;   // a PS4 Pro (sceKernelHasNeoMode)
++		bool neo = false;   // in the Pro's own mode (sceKernelIsNeoMode: the "-neo" test package only)
++		bool boost = false; // a Pro in base mode with Boost Mode on
++		int mhz = 0;        // the CPU clock, measured
++	};
++
++	// A chain of dependent adds, one cycle each on the Jaguar cores: the faster of two runs of 12 million
++	// (7.5 ms each at 1.6 GHz), so a thread switch in one doesn't spoil it
++	int measure_cpu_mhz()
++	{
++		double best = 0.0;
++
++		for (int run = 0; run < 2; run++)
++		{
++			const auto t0 = std::chrono::steady_clock::now();
++			u64 chain = 0, iterations = 1500000;
++			asm volatile("1:\n\t"
++						 "add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\t"
++						 "add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\t"
++						 "dec %1\n\tjnz 1b"
++						 : "+r"(chain), "+r"(iterations)
++						 :
++						 : "cc");
++			const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++			if (seconds > 0.0)
++			{
++				best = std::max(best, static_cast<double>(chain) / seconds / 1e6);
++			}
++		}
++
++		return static_cast<int>(best + 0.5);
++	}
++
++	// measured once a process (the first call: RPCS3.log's header, main)
++	const ps4_console_t& ps4_console()
++	{
++		static const ps4_console_t s_console = []()
++		{
++			ps4_console_t c;
++			c.pro = sceKernelHasNeoMode() != 0;
++			c.neo = sceKernelIsNeoMode() != 0;
++			c.mhz = measure_cpu_mhz();
++			// 2.13 GHz with Boost Mode (measured ~2080-2130), 1.6 GHz without (~1585-1600)
++			c.boost = c.pro && !c.neo && c.mhz >= 1900;
++			return c;
++		}();
++
++		return s_console;
++	}
++}
++
++// "PS4 Pro, Boost Mode on (CPU 2.08 GHz)", "PS4 (CPU 1.59 GHz)": Crema's words. Big Picture mode, the home
++// menu and the performance overlay (Emu/RSX/Overlays) show it.
++std::string ps4_console_label()
++{
++	const ps4_console_t& c = ps4_console();
++	const std::string clock = fmt::format("CPU %.2f GHz", c.mhz / 1000.0);
++
++	if (!c.pro)
++	{
++		return fmt::format("PS4 (%s)", clock);
++	}
++
++	if (c.neo)
++	{
++		return fmt::format("PS4 Pro, Pro mode (%s)", clock);
++	}
++
++	return fmt::format("PS4 Pro, Boost Mode %s (%s)", c.boost ? "on" : "off", clock);
++}
++
++// A Pro in base mode: Boost Mode would run RPCS3's CPU a third faster (on: it does). The home menu's
++// Advanced settings have the Boost Mode tip's switch on a Pro only.
++bool ps4_console_pro_base_mode()
++{
++	const ps4_console_t& c = ps4_console();
++	return c.pro && !c.neo;
++}
++
++bool ps4_console_boost_mode_off()
++{
++	return ps4_console_pro_base_mode() && !ps4_console().boost;
++}
++
++// The hook's "info": the label and the direct memory the app got (detect_console, main)
 +static std::string s_console_info = "?";
 +
 +std::string ps4_console_info()
@@ -15216,52 +15510,15 @@ index 000000000..0a19ae149
 +// rpcs3/ps4/ps4_hook.cpp
 +void ps4_hook_start();
 +
-+// The console, logged at start ("console:" in boot-trace.log) and in the hook's "info". A PS4 Pro runs
-+// an app in its own mode ("Neo", param.sfo: supports NEO mode, v02.33) with the CPU at 2.13 GHz
-+// instead of 1.6 - about a third more for every emulated thread - and the Pro's full GPU; an app
-+// without it runs like on a base PS4 unless the system's Boost Mode raises the clocks. Measured: a
-+// chain of dependent adds, one cycle each on the Jaguar cores (the faster of two runs, so a thread
-+// switch in one doesn't spoil it; the method of Crema's CremaHost.h).
++// The console (ps4_console above), in boot-trace.log ("console:") and the hook's "info"
 +static void detect_console()
 +{
-+	double best = 0.0;
-+
-+	for (int run = 0; run < 2; run++)
-+	{
-+		const auto t0 = std::chrono::steady_clock::now();
-+		u64 chain = 0, iterations = 1500000;
-+		asm volatile("1:\n\t"
-+					 "add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\t"
-+					 "add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\t"
-+					 "dec %1\n\tjnz 1b"
-+					 : "+r"(chain), "+r"(iterations)
-+					 :
-+					 : "cc");
-+		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-+		if (seconds > 0.0)
-+		{
-+			best = std::max(best, static_cast<double>(chain) / seconds / 1e6);
-+		}
-+	}
-+
-+	const bool pro = sceKernelHasNeoMode() != 0;
-+	const bool neo = sceKernelIsNeoMode() != 0;
-+	const int mhz = static_cast<int>(best + 0.5);
 +	extern usz ps4_direct_size_for_info() __asm__("sceKernelGetDirectMemorySize");
 +	const usz direct_mib = ps4_direct_size_for_info() >> 20;
 +
-+	if (!pro)
-+	{
-+		s_console_info = fmt::format("PS4 (CPU %.2f GHz measured, direct memory %u MiB)", mhz / 1000.0, static_cast<u32>(direct_mib));
-+	}
-+	else
-+	{
-+		s_console_info = fmt::format("PS4 Pro, %s (CPU %.2f GHz measured, direct memory %u MiB)",
-+			neo ? "Pro (Neo) mode: full GPU" : mhz >= 1900 ? "base mode with Boost Mode on" : "base mode (Boost Mode off)",
-+			mhz / 1000.0, static_cast<u32>(direct_mib));
-+	}
-+
-+	ps4_trace("console: %s", s_console_info.c_str());
++	s_console_info = fmt::format("%s, direct memory %u MiB", ps4_console_label(), static_cast<u32>(direct_mib));
++	ps4_trace("console: %s - measured %d MHz, direct memory %u MiB%s", ps4_console_label().c_str(), ps4_console().mhz,
++		static_cast<u32>(direct_mib), ps4_console_boost_mode_off() ? " (Boost Mode would run the CPU at 2.13 GHz)" : "");
 +
 +	// More direct memory than a base PS4 gives the app (4.5 GiB; a Pro in its own mode may give more):
 +	// RADV's video memory heap grows by half the extra (port/mesa/ac_ps4_drm.c), and so does RPCS3's video
@@ -15366,7 +15623,11 @@ index 000000000..0a19ae149
 +		logs::stored_message sys{sys_log.always()};
 +		sys.text = utils::get_system_info();
 +
-+		logs::set_init({std::move(ver), std::move(sys)});
++		// which PS4 (v02.35): "Console: PS4 Pro, Boost Mode on (CPU 2.08 GHz)"
++		logs::stored_message con{sys_log.always()};
++		con.text = "Console: " + ps4_console_label();
++
++		logs::set_init({std::move(ver), std::move(sys), std::move(con)});
 +	}
 +
 +	create_callbacks();
@@ -15537,6 +15798,8 @@ index 000000000..0a19ae149
 +			else
 +			{
 +				g_ps4_boot_stage = 2;
++				// first: it stays away when the firmware's or the last error's dialog will show
++				ps4::show_boost_tip_in_background(false);
 +				ps4::download_firmware_in_background();
 +				ps4::show_last_error_in_background();
 +			}
@@ -16149,10 +16412,10 @@ index 000000000..1a5546fd1
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..317669ab2
+index 000000000..6312a569b
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,69 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -16193,12 +16456,21 @@ index 000000000..317669ab2
 +	// to the game list, ps4_main.cpp): what happened, in a message once Big Picture mode is up
 +	void show_last_error_in_background();
 +
++	// rpcs3/ps4/ps4_firmware.cpp (v02.35): a PS4 Pro with Boost Mode off - how to run RPCS3's CPU a third
++	// faster, at the start of Big Picture mode until the user says not to; force: now, on any console
++	void show_boost_tip_in_background(bool force);
++
 +	// rpcs3/ps4/ps4_firmware.cpp: installs the .pkg files in /data/rpcs3/packages
 +	void install_pending_packages();
 +
 +	// rpcs3/ps4/ps4_gs_frame.cpp: frames presented (for the performance monitor)
 +	u64 frames_presented();
 +}
++
++// rpcs3/ps4/ps4_main.cpp (v02.35): which PS4, measured once - "PS4 Pro, Boost Mode on (CPU 2.08 GHz)"
++std::string ps4_console_label();
++bool ps4_console_pro_base_mode();  // a PS4 Pro in base mode (Boost Mode on or off)
++bool ps4_console_boost_mode_off(); // ... with Boost Mode off
 +
 +// One line in /data/rpcs3/boot-trace.log (port/ps4_crashlog.cpp), printf style.
 +void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -17824,14 +18096,15 @@ index 000000000..e2b768141
 +	}
 +};
 diff --git a/rpcs3/rpcs3qt/localized_emu.h b/rpcs3/rpcs3qt/localized_emu.h
-index c95885d55..f24d71ecf 100644
+index c95885d55..73be32319 100644
 --- a/rpcs3/rpcs3qt/localized_emu.h
 +++ b/rpcs3/rpcs3qt/localized_emu.h
-@@ -269,6 +269,7 @@ private:
+@@ -269,6 +269,8 @@ private:
  		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_ACCURATE_RSX_RESERVATION_ACCESS: return tr("Accurate RSX reservation access", "Advanced");
  		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_SLEEP_TIMERS_ACCURACY: return tr("Sleep Timers Accuracy", "Advanced");
  		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_RSX_MEMORY_TILING: return tr("Handle RSX Memory Tiling", "Advanced");
 +		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_PS4_OPTIMIZATIONS: return tr("PS4 Optimizations", "Advanced");
++		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_PS4_BOOST_TIP: return tr("PS4 Pro Boost Mode Tip at Start", "Advanced");
  		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_MAX_SPURS_THREADS: return tr("Max SPURS Threads", "Advanced");
  		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_DRIVER_WAKE_UP_DELAY: return tr("Driver Wake-Up Delay", "Advanced");
  		case localized_string_id::HOME_MENU_SETTINGS_ADVANCED_VBLANK_FREQUENCY: return tr("VBlank Frequency", "Advanced");

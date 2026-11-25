@@ -25,7 +25,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 
 | Command | What |
 | --- | --- |
-| `info` | version, game, console (PS4 / PS4 Pro, Neo mode, measured CPU clock), profiler, optimizations |
+| `info` | version, game, console (`PS4 Pro, Boost Mode on (CPU 2.08 GHz)`: model, Boost Mode, measured CPU clock), profiler, optimizations |
 | `status` | the latest `perf:`, `rsx:`, `rsx work:`, `submits:`, `gpu waits:`, `audio:`, `sync:` lines |
 | `threads` | every thread at 1% CPU or more in the latest 5 s report |
 | `watch [s]`, `trace [n]`, `mark <text>` | trace lines as they come / the last ones / a marker |
@@ -38,6 +38,21 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `opt [<name>\|all on\|off]` | the PS4 optimizations; `all off` = the upstream code paths (also Home menu > Settings > Advanced > PS4 Optimizations) |
 | `cfg <path> [= <value>]`, `cfg-save` | any setting by its config.yml path (Audio settings take effect at once); write config.yml |
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
+| `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
+
+## Which PS4 (v02.35+)
+
+RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
+`sceKernelIsNeoMode` (the Pro's own mode, only the `-neo` test package) and the CPU clock measured
+with a chain of dependent adds (2.13 GHz Boost Mode measures ~2.08; 1.6 GHz measures ~1.59). A Pro
+measured at 1.9 GHz or more has Boost Mode on. Boost Mode is the PS4's own setting (Settings >
+System > Boost Mode), which an app can't change.
+
+Shown in the Big Picture header (top right, with the version), the home menu (above the clock), the
+performance overlay (Medium and High detail), RPCS3.log's header (`Console: ...`), boot-trace.log
+(`console: ... - measured N MHz`) and `info`. A Pro with Boost Mode off gets a tip at the start of
+Big Picture mode until the user answers No to "Show this at start next time?" (Miscellaneous >
+`PS4 Pro Boost Mode Tip`; home menu: Settings > Advanced, on a Pro only).
 
 `samples`/`jit`/`top` need the profiler on (`profiler on`, then a few seconds). Recompiled code is
 named only when the hook was on from the start (it records every function the recompilers announce).
