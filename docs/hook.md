@@ -46,6 +46,14 @@ packet's first argument read with its header when it is in the same IO page and 
 already read) and `fifo-lean-loop` (a packet's registers without the per-register frame-capture and
 flattener checks). Tekken 6 sends ~95 packets a draw, most of them one register each.
 
+v02.38: `audio-stretch-wait` - with time stretching on and Disable Sampling Skip off (PS4 defaults v14),
+cellAudio waits up to 8 periods (43 ms) for the game's sound instead of 2, and takes a port for quiet
+for 16 periods instead of 340 ms. Games whose sound engine runs with their frame loop (Tekken 6: only
+55-60% of the periods had game audio at 36 fps, the rest played as silence) now sound slower when the
+game is slow, not broken up. The `audio:` line's "blocks" is the periods mixed with game audio (1875 per
+10 s is real time). Home menu > Settings > Video: Frame Skip, frames drawn / skipped (fewer frames
+drawn = less RSX work; the game still runs every frame).
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
