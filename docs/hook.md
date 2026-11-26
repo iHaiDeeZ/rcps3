@@ -40,6 +40,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
 | `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
 | `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest; emulation 650, audio/input 600 (v02.37+) |
+| `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
 
 PS4 optimization switches added in v02.37 (`opt <name> on|off`, `ab <name>`): `fifo-fast-read` (a
 packet's first argument read with its header when it is in the same IO page and before a PUT value
@@ -65,6 +66,24 @@ live. The `vk record:` line (in `status`): calls queued, segments, submits that 
 and how long, calls made directly (commands the queue can't copy), errors. Measured on a base PS4,
 Tekken 6 menu scene (~580 draws): 46.5 -> 51.0 fps, RSX thread draw time 2.0 -> 0.5 ms a frame, the
 recorder ~17% of a core; Practice fight (~763 draws) 44 fps.
+
+v02.42: `fifo-fast-path` - plain RSX method packets are read straight from FIFO memory in one tight loop
+(handlers get the FIFO state they expect). Tekken 6 menu scene (~600 draws, base PS4): 50.6 -> 51.5 fps
+(+1.6%, both rounds); the FIFO's share of the RSX thread 16.6% -> 14.2%. The RSX Recorder takes 512 calls
+per segment (was 128). The "(unnamed)" thread at ~13% in `threads` while profiling was the profiler's own
+sampler (named "Profiler" from v02.43).
+
+v02.43: `submit-no-dma-sync` - the RSX thread no longer waits for the offloader to finish everything queued
+(including the previous queue submit) before closing a command buffer; the submit is queued behind the
+offloader's copies anyway. `submit-done-throttle` - sceGnmSubmitDone at most every 12 ms instead of after
+every submit: `gpu` now shows sceGnmSubmitCommandBuffers and sceGnmSubmitDone apart (v02.42: the pair took
+0.5 ms a submit in the menu, 1.3 ms in a fight, while the GPU was 17-21% busy).
+
+Measured on a base PS4 (v02.42, Tekken 6): the menu is limited by the PPU main thread (86% busy; frame
+skip took the RSX thread 91% -> 87% and the frame rate stayed 51); a heavy Practice fight (937 draws,
+37.7 fps) by the chain of PPU main thread (69%, waiting on event queues and conditions), SPU jobs (6
+kernels ~55% each) and the RSX thread (92%): frame skip, Max SPURS Threads 4/5/6 and a higher priority for
+the RSX and main threads changed nothing measurable. All threads together use ~583% of the 7 cores.
 
 ## Which PS4 (v02.35+)
 

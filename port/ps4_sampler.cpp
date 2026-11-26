@@ -448,7 +448,13 @@ void dumpJitCode() {
 
 std::atomic<bool> g_sampler_on{false};
 
+}  // namespace
+extern "C" void ps4_watch_thread(const char* name);
+namespace {
+
 void* samplerThread(void*) {
+    // by name in the busy report (it was one of the "(unnamed)" threads: ~13% of a core while sampling)
+    ps4_watch_thread("Profiler");
     const int fd = open("/data/rpcs3/samples.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0)
         return nullptr;
@@ -686,8 +692,10 @@ extern "C" __attribute__((weak)) void ps4_crash_jit_info(int fd, uint64_t rip, i
 extern "C" __attribute__((weak)) void ps4_recompiler_status(int fd);  // the emulator's (Crema)
 extern "C" __attribute__((weak)) void ps4_hang_guest_threads(int fd);  // the emulator's (Crema)
 
-// Writes every watched thread's stack to `path` (appending), headed by `reason`.
-extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
+// Writes the stacks of the watched threads whose name starts with `prefix` (nullptr: every one) to
+// `path` (appending), headed by `reason`; `guest` adds the emulator's own view (its recompiler,
+// the emulated threads) after them.
+static void dumpStacks(const char* path, const char* reason, const char* prefix, bool guest) {
     const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0) {
         char line[200];
@@ -706,6 +714,8 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
         t.done.store(0);
         if (t.thread.load() == pthread_t{})
             continue;  // exited (slot free)
+        if (prefix && strncmp(t.name, prefix, strlen(prefix)) != 0)
+            continue;
         // A thread that gets no core never runs the handler: the PS4 schedules by strict priority,
         // and busy threads at its level kept every other one off the cores (Tekken 6, v02.20: five
         // spinning SPURS threads, the whole app silent). It answers at the top priority, then goes back.
@@ -761,11 +771,22 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
     }
     // The emulator's view last: it takes locks and allocates, and in a freeze (the freeze watch) may
     // never return - the host stacks above are already written by then.
-    if (ps4_recompiler_status)
+    if (guest && ps4_recompiler_status)
         ps4_recompiler_status(fd);
-    if (ps4_hang_guest_threads)
+    if (guest && ps4_hang_guest_threads)
         ps4_hang_guest_threads(fd);
     close(fd);
+}
+
+// Writes every watched thread's stack to `path` (appending), headed by `reason`.
+extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
+    dumpStacks(path, reason, nullptr, true);
+}
+
+// The same for the threads whose name starts with `prefix` ("" = every one), host stacks only: a
+// look at a running app (rpcs3's hook "stacks": which code a thread the profiler doesn't sample is in).
+extern "C" void ps4_dump_thread_stacks_matching(const char* path, const char* reason, const char* prefix) {
+    dumpStacks(path, reason, prefix, false);
 }
 
 // Every watched thread whose name starts with `prefix` to `priority` (the freeze watch's test: do the

@@ -6414,7 +6414,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..be549714b 100644
+index bc04cb611..734c1d0c3 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -18,6 +18,20 @@ using spu_rdata_t = std::byte[128];
@@ -6763,12 +6763,146 @@ index bc04cb611..be549714b 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1079,26 @@ namespace rsx
+@@ -930,6 +1079,173 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
 +		return !(state & cpu_flag::again);
 +	}
++
++#ifdef __ORBIS__
++	// PS4 (rpcs3, "fifo-fast-path", v02.42): plain packets straight from FIFO memory. With threaded Vulkan
++	// recording (v02.41) the FIFO was the RSX thread's largest cost - ~23% (run_FIFO_packet 11.2%,
++	// FIFO_control::read 10.2%, Tekken 6 fight): every packet, most of them one register, went through
++	// read() and run_FIFO_packet() with their entries and exits, the PUT and address checks, and the
++	// per-register capture/flattener checks. A packet is taken here when it is a method packet, header
++	// and arguments in one 1 MiB IO page and before a PUT value already read, nothing pending (memwatch,
++	// an aborted packet); anything else - flow control, NOPs, a PUT to read again - is left to the
++	// normal path, which picks up exactly where this stopped. Before a register's handler runs, the
++	// FIFO state is what read()/read_unsafe() would have left (handlers read or skip the arguments that
++	// follow: transform programs and constants, inline transfers); after it, arguments it took are
++	// skipped, and a handler that asks to run again, moves the FIFO or starts a capture stops this.
++	// Returns the packets done.
++	u32 thread::ps4_fifo_fast(u32 max_packets)
++	{
++		auto& f = *fifo_ctrl;
++		rsx_state* const regs = m_ctx->register_state;
++		u32 commands = 0;
++		u32 done = 0;
++
++		for (; done < max_packets; done++)
++		{
++			if (f.m_remaining_commands || f.m_memwatch_addr)
++			{
++				break;
++			}
++
++			const u32 pos = f.m_fifo_pos;
++
++			if (!ps4_put_known(f.m_put_seen, pos))
++			{
++				break;
++			}
++
++			const u32 ea = f.m_iotable->get_addr(pos);
++			if (ea == umax)
++			{
++				break;
++			}
++
++			const u32 cmd = vm::read32(ea);
++			const u32 count = (cmd >> 18) & 0x7ff;
++
++			if ((cmd & RSX_METHOD_NON_METHOD_CMD_MASK) || !count)
++			{
++				break;
++			}
++
++			const u32 bytes = 4 + count * 4;
++
++			if ((pos & 0xfffff) + bytes > 0x100000 || static_cast<s32>(f.m_put_seen - (pos + bytes)) < 0)
++			{
++				break;
++			}
++
++			const bool increment = (cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) != RSX_METHOD_NON_INCREMENT_CMD;
++			const u32 first = cmd & 0xfffc;
++			const auto args = vm::_ptr<const be_t<u32>>(ea + 4);
++			f.m_cmd = cmd;
++			utils::prefetch_read(reinterpret_cast<const u8*>(args) + 256);
++
++			bool stop = false;
++
++			for (u32 i = 0; i < count;)
++			{
++				const u32 method = first + (increment ? i * 4 : 0);
++				const u32 reg = (method & 0xffff) >> 2;
++				const u32 value = args[i];
++				commands++;
++
++				regs->decode(reg, value);
++
++				if (const auto handler = methods[reg])
++				{
++					// The FIFO at this argument, as the normal path leaves it
++					f.m_fifo_pos = pos + 4 + i * 4;
++					f.m_args_ptr = ea + 4 + i * 4;
++					f.m_remaining_commands = count - 1 - i;
++					f.m_command_reg = method;
++					f.m_command_inc = increment ? 4 : 0;
++
++					handler(m_ctx, reg, value);
++
++					if (state & cpu_flag::again)
++					{
++						regs->decode(reg, regs->latch);
++						stop = true;
++						break;
++					}
++
++					// Moved by the handler (a jump, an abort, a recovery): the normal path from here
++					if (f.m_cmd != cmd || f.m_remaining_commands >= count ||
++						f.m_fifo_pos != pos + 4 + (count - 1 - f.m_remaining_commands) * 4)
++					{
++						stop = true;
++						break;
++					}
++
++					// Past the arguments it took (skip_methods)
++					i = count - f.m_remaining_commands;
++
++					if (capture_current_frame || m_flattener.is_enabled()) [[unlikely]]
++					{
++						stop = true;
++						break;
++					}
++				}
++				else
++				{
++					if (regs->latch != value)
++					{
++						// Something changed, set signal flags if any specified
++						m_graphics_state |= state_signals[reg];
++					}
++
++					i++;
++				}
++			}
++
++			if (stop)
++			{
++				break;
++			}
++
++			// The packet done, as read_unsafe() leaves it after its last argument
++			f.m_fifo_pos = pos + bytes;
++			f.m_remaining_commands = 0;
++		}
++
++		m_frame_stats.fifo_commands += commands;
++		return done;
++	}
++#endif
 +
 +	void thread::run_FIFO()
 +	{
@@ -6778,10 +6912,23 @@ index bc04cb611..be549714b 100644
 +		// packet kept that line moving between the cores, and every packet paid a round of on_task and this
 +		// function's entry (Tekken 6: ~21% of the RSX thread in FIFO overhead, v02.25 profile)
 +		// "fifo-batch" off (no-fifo-batch.txt, remote rsx-opt): one packet per call as upstream
-+		const bool batch = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 1);
++		const u32 off = g_ps4_rsx_off.load(std::memory_order_relaxed);
++		const bool batch = !(off & 1);
++		u32 fast = 0;
 +
-+		for (u32 i = 0, n = batch ? 16 : 1; i < n && run_FIFO_packet(); i++)
++		// "fifo-fast-path" (v02.42): as many of them as possible straight from FIFO memory, the rest (and the
++		// packet the fast path stopped at) the normal way
++		if (batch && !(off & 32768) && !capture_current_frame && !m_flattener.is_enabled() && !g_cfg.core.rsx_fifo_accuracy &&
++			performance_counters.state == FIFO::state::running)
 +		{
++			fast = ps4_fifo_fast(64);
++		}
++
++		if (!(state & cpu_flag::again))
++		{
++			for (u32 i = 0, n = batch ? (fast ? 1u : 16u) : 1u; i < n && run_FIFO_packet(); i++)
++			{
++			}
 +		}
 +#else
 +		run_FIFO_packet();
@@ -6791,10 +6938,21 @@ index bc04cb611..be549714b 100644
  	}
  }
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.h b/rpcs3/Emu/RSX/RSXFIFO.h
-index 007b71d99..7276f9645 100644
+index 007b71d99..1ad9546da 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.h
 +++ b/rpcs3/Emu/RSX/RSXFIFO.h
-@@ -142,6 +142,7 @@ namespace rsx
+@@ -128,6 +128,10 @@ namespace rsx
+ 
+ 		class FIFO_control
+ 		{
++#ifdef __ORBIS__
++			// PS4 (rpcs3, v02.42): rsx::thread::ps4_fifo_fast reads packets here directly
++			friend class ::rsx::thread;
++#endif
+ 		private:
+ 			mutable rsx::thread* m_thread;
+ 			RsxDmaControl* m_ctrl = nullptr;
+@@ -142,6 +146,7 @@ namespace rsx
  			u32 m_remaining_commands = 0;
  			u32 m_args_ptr = 0;
  			u32 m_cmd = ~0u;
@@ -6969,6 +7127,21 @@ index 9c711e552..333cc74bc 100644
  	}
  
  	// Synchronization
+diff --git a/rpcs3/Emu/RSX/RSXOffload.h b/rpcs3/Emu/RSX/RSXOffload.h
+index 6e1e5d747..8c928d141 100644
+--- a/rpcs3/Emu/RSX/RSXOffload.h
++++ b/rpcs3/Emu/RSX/RSXOffload.h
+@@ -81,6 +81,10 @@ namespace rsx
+ 		void join();
+ 		void set_mem_fault_flag();
+ 		void clear_mem_fault_flag();
++#ifdef __ORBIS__
++		// PS4 (rpcs3, v02.43): the offloader is in fault recovery (sync() from the RSX thread would return false)
++		bool ps4_mem_fault() const { return m_mem_fault_flag.load(); }
++#endif
+ 
+ 		// Fault recovery
+ 		utils::address_range32 get_fault_range(bool writing) const;
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
 index cae668571..beb2d1ebf 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
@@ -7478,7 +7651,7 @@ index cae668571..beb2d1ebf 100644
  
  	f64 thread::get_cached_display_refresh_rate()
 diff --git a/rpcs3/Emu/RSX/RSXThread.h b/rpcs3/Emu/RSX/RSXThread.h
-index ea0742bbd..fab1204c4 100644
+index ea0742bbd..14fdb93c1 100644
 --- a/rpcs3/Emu/RSX/RSXThread.h
 +++ b/rpcs3/Emu/RSX/RSXThread.h
 @@ -115,6 +115,15 @@ namespace rsx
@@ -7497,11 +7670,14 @@ index ea0742bbd..fab1204c4 100644
  
  		primitive_class m_current_draw_mode = primitive_class::polygon;
  
-@@ -352,6 +361,7 @@ namespace rsx
+@@ -352,6 +361,10 @@ namespace rsx
  		virtual void emit_geometry(u32) {}
  
  		void run_FIFO();
 +		bool run_FIFO_packet(); // RSXFIFO.cpp: one packet; false: stop the batch
++#ifdef __ORBIS__
++		u32 ps4_fifo_fast(u32 max_packets); // RSXFIFO.cpp (v02.42): plain packets straight from FIFO memory
++#endif
  
  	public:
  		thread(const thread&) = delete;
@@ -7779,7 +7955,7 @@ index 0f387462b..9ab24c378 100644
  	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
  	{
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..3f4787653 100644
+index 929b70d9c..421ec8973 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 @@ -1029,6 +1029,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
@@ -7805,7 +7981,36 @@ index 929b70d9c..3f4787653 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
-@@ -2725,6 +2733,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+@@ -2382,6 +2390,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
+ 	prepare_rtts(context);
+ }
+ 
++#ifdef __ORBIS__
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 65536 = submit-no-dma-sync off
++#endif
++
+ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore, VkPipelineStageFlags pipeline_stage_flags)
+ {
+ 	ensure(!m_queue_status.test_and_set(flush_queue_state::flushing));
+@@ -2391,7 +2403,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
+ 
+ 	// Workaround for deadlock occuring during RSX offloader fault
+ 	// TODO: Restructure command submission infrastructure to avoid this condition
++#ifdef __ORBIS__
++	// PS4 (rpcs3, v02.43): "submit-no-dma-sync" - the RSX thread waited here until the offloader had done
++	// everything queued, which includes the previous queue submit (0.5-1.3 ms in sceGnmSubmit on Tekken 6).
++	// The submits below go to the same offloader, behind every copy queued so far, and fences wait for
++	// their submit (wait_flush): the wait is only needed while the offloader recovers from a fault
++	auto& ps4_dma = g_fxo->get<rsx::dma_manager>();
++	const bool sync_success = (g_cfg.video.multithreaded_rsx && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 65536) && !ps4_dma.ps4_mem_fault()) ||
++		ps4_dma.sync();
++#else
+ 	const bool sync_success = g_fxo->get<rsx::dma_manager>().sync();
++#endif
+ 	const VkBool32 force_flush = !sync_success;
+ 
+ 	if (vk::test_status_interrupt(vk::heap_dirty))
+@@ -2725,6 +2747,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
  		free(packet);
  		break;
  	}
@@ -13043,10 +13248,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..13f5960bb
+index 000000000..edd0e66c8
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,677 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -13095,6 +13300,7 @@ index 000000000..13f5960bb
 +extern "C" void ps4_sampler_set_enabled(int on);
 +extern "C" int ps4_thread_busy_snapshot(char* out, size_t size, double* age_seconds);
 +extern "C" uptr ps4_text_start();
++extern "C" void ps4_dump_thread_stacks_matching(const char* path, const char* reason, const char* prefix);
 +// port/mesa/ac_ps4_drm.c: GPU busy and spanned time so far (GPU clock ticks), queue submission costs
 +// since the last call
 +extern "C" void ac_ps4_get_gpu_busy(uint64_t* busy_ticks, uint64_t* span_ticks);
@@ -13408,6 +13614,8 @@ index 000000000..13f5960bb
 +		"                             e = RPCS3 code (address relative to .text), j = recompiled code, s = system\n"
 +		"  jit [thread|all] [n]       the recompiled PPU/SPU functions each thread ran most\n"
 +		"  ppu | spu                  the emulated PPU / SPU threads: state, address\n"
++		"  stacks [name|all] [n]      host stacks of the threads whose name starts with <name> (_ = space),\n"
++		"                             n rounds 100 ms apart: e.g. stacks (unnamed) 10 (symbolize with the oelf)\n"
 +		"  gpu                        GPU busy share and queue submission costs (since the last ask)\n"
 +		"  audio                      cellAudio and PS4 audio output counters\n"
 +		"Control:\n"
@@ -13487,6 +13695,32 @@ index 000000000..13f5960bb
 +			return ppu_reply();
 +		if (verb == "spu")
 +			return spu_reply();
++		if (verb == "stacks")
++		{
++			// any thread's host stack, also one the profiler doesn't sample (an unnamed one): the
++			// port's hang dump for the matching threads, without the emulator's view
++			std::string prefix = arg(1) == "all" ? std::string() : arg(1);
++			std::replace(prefix.begin(), prefix.end(), '_', ' ');
++			const int rounds = std::clamp(words.size() > 2 ? std::atoi(arg(2).c_str()) : 1, 1, 40);
++			const std::string path = "/data/rpcs3/stacks.log";
++			std::string out;
++			for (int round = 0; round < rounds; round++)
++			{
++				if (round)
++					std::this_thread::sleep_for(std::chrono::milliseconds(100));
++				::unlink(path.c_str());
++				ps4_dump_thread_stacks_matching(path.c_str(), format("stacks, round %d", round + 1).c_str(), prefix.c_str());
++				if (FILE* f = std::fopen(path.c_str(), "rb"))
++				{
++					char chunk[4096];
++					usz n;
++					while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0)
++						out.append(chunk, n);
++					std::fclose(f);
++				}
++			}
++			return out.empty() ? std::string("no thread matched\n") : out;
++		}
 +		if (verb == "gpu")
 +		{
 +			// since the last ask: the share of the time the GPU had work (its own clock, 100 MHz)
@@ -13608,6 +13842,7 @@ index 000000000..13f5960bb
 +	[[noreturn]] void server_thread()
 +	{
 +		thread_ctrl::set_name("PS4 Hook");
++		ps4_watch_thread("PS4 Hook"); // set_name names thread_base threads only: this one showed as "(unnamed)"
 +		// above the emulation (700): a busy game must not lock the hook out
 +		scePthreadSetprio(scePthreadSelf(), 600);
 +		// a client vanishing mid-reply must not end the program (writing to a closed connection raises SIGPIPE)
@@ -13696,10 +13931,10 @@ index 000000000..13f5960bb
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..d27fa6244
+index 000000000..9864e501b
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2688 @@
+@@ -0,0 +1,2692 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -13977,6 +14212,9 @@ index 000000000..d27fa6244
 +	{"audio-stretch-wait", 4096, "with time stretching, cellAudio waits up to 8 periods for the game's sound, so a slow game's sound slows down instead of breaking up (cellAudio.cpp)"},
 +	{"audio-smooth-stretch", 8192, "time stretching's speed from the buffer's average fill over 250 ms, 5% steps, 0.4-1.0 (cellAudio.cpp)"},
 +	{"vk-threaded-record", 16384, "Vulkan commands recorded on a worker thread (RSX Recorder) instead of the RSX thread; read when the device is created (ps4_vulkan.cpp)"},
++	{"fifo-fast-path", 32768, "RSX FIFO: plain method packets straight from FIFO memory, one tight loop, handlers given the FIFO state they expect (RSXFIFO.cpp)"},
++	{"submit-no-dma-sync", 65536, "the RSX thread doesn't wait for the offloader (and its previous queue submit) before closing a command buffer; the submit goes behind the offloader's copies anyway (VKGSRender.cpp)"},
++	{"submit-done-throttle", 131072, "sceGnmSubmitDone at most every 12 ms instead of after every queue submit (ac_ps4_drm.c)"},
 +};
 +
 +extern "C" void ac_ps4_set_options(unsigned opts); // port/mesa/ac_ps4_drm.c
@@ -13984,7 +14222,7 @@ index 000000000..d27fa6244
 +static void ps4_opts_apply()
 +{
 +	g_ps4_rsx_off = s_ps4_opt_master ? s_ps4_opt_user_off.load() : 0xffffffffu;
-+	ac_ps4_set_options((g_ps4_rsx_off & 256) ? 0u : 1u);
++	ac_ps4_set_options(((g_ps4_rsx_off & 256) ? 0u : 1u) | ((g_ps4_rsx_off & 131072) ? 0u : 2u));
 +}
 +
 +bool ps4_opt_on(u32 bit)
@@ -15543,6 +15781,7 @@ index 000000000..d27fa6244
 +		std::thread([]()
 +		{
 +			// above the emulation (700): busy emulation threads must not lock remote control out
++			ps4_watch_thread("Remote Control");
 +			scePthreadSetprio(scePthreadSelf(), 600);
 +			const std::string path = ps4::c_data_root + "/remote.txt";
 +
@@ -17401,10 +17640,10 @@ index 000000000..06e1f2888
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..8e5364a97
+index 000000000..998cebdb1
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
-@@ -0,0 +1,1859 @@
+@@ -0,0 +1,1861 @@
 +// rpcs3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
@@ -18065,6 +18304,7 @@ index 000000000..8e5364a97
 +	[[noreturn]] void flip_thread_loop()
 +	{
 +		// mostly asleep; above the emulation's threads so a finished frame goes on screen at once
++		ps4_watch_thread("RSX Flip");
 +		using set_prio_fn = s32 (*)(OrbisPthread, int);
 +		reinterpret_cast<set_prio_fn>(&scePthreadSetprio)(scePthreadSelf(), 450);
 +
@@ -18668,7 +18908,8 @@ index 000000000..8e5364a97
 +		u32 commands = 0;
 +	};
 +
-+	constexpr u32 c_segment_commands = 128;
++	// v02.42: 512 (was 128): a quarter of the worker wake-ups and lock rounds (the RSX thread spent 3.2% in _umtx_op with 128)
++	constexpr u32 c_segment_commands = 512;
 +
 +	std::mutex s_mutex;                  // the queue below, the segment pool, the per-buffer sequence numbers
 +	std::condition_variable s_work_cv;

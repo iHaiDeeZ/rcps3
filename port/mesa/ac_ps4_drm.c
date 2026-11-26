@@ -680,9 +680,12 @@ ps4_coredump_handler(void *arg)
    return 0;
 }
 
+void ps4_watch_thread(const char *name); /* port/ps4_sampler.cpp: the name in the busy report and hang dumps */
+
 static void *
 ps4_gpu_exception_thread(void *eq)
 {
+   ps4_watch_thread("GPU Exceptions");
    for (;;) {
       uint64_t ev[4][4];
       int n = 0;
@@ -2093,38 +2096,45 @@ ps4_account_gpu_time(ac_drm_device *dev)
  * sceGnmSubmitDone, the deferred unmaps/frees. Tekken 6's fight submits took ~700 us each (v02.32),
  * the menu's ~100 us. */
 uint64_t sceKernelGetTscFrequency(void);
+/* v02.43: sceGnmSubmitCommandBuffers ("gnm") and sceGnmSubmitDone ("done", "dones" calls) apart */
 static struct {
-   uint64_t n, total, check, slot, gnm, deferred, longest;
+   uint64_t n, total, check, slot, gnm, deferred, longest, done, dones;
 } s_submit_stats;
 
 int ac_ps4_get_submit_stats(char *out, size_t size);
 int
 ac_ps4_get_submit_stats(char *out, size_t size)
 {
-   static uint64_t prev[6];
-   const uint64_t now[6] = {__atomic_load_n(&s_submit_stats.n, __ATOMIC_RELAXED),
+   static uint64_t prev[8];
+   const uint64_t now[8] = {__atomic_load_n(&s_submit_stats.n, __ATOMIC_RELAXED),
                             __atomic_load_n(&s_submit_stats.total, __ATOMIC_RELAXED),
                             __atomic_load_n(&s_submit_stats.check, __ATOMIC_RELAXED),
                             __atomic_load_n(&s_submit_stats.slot, __ATOMIC_RELAXED),
                             __atomic_load_n(&s_submit_stats.gnm, __ATOMIC_RELAXED),
-                            __atomic_load_n(&s_submit_stats.deferred, __ATOMIC_RELAXED)};
+                            __atomic_load_n(&s_submit_stats.deferred, __ATOMIC_RELAXED),
+                            __atomic_load_n(&s_submit_stats.done, __ATOMIC_RELAXED),
+                            __atomic_load_n(&s_submit_stats.dones, __ATOMIC_RELAXED)};
    const uint64_t longest = __atomic_exchange_n(&s_submit_stats.longest, 0, __ATOMIC_RELAXED);
    const double us = 1e6 / (double)sceKernelGetTscFrequency();
    const uint64_t n = now[0] - prev[0];
    const double each = n ? 1.0 / n : 0.0;
+   const uint64_t dones = now[7] - prev[7];
    snprintf(out, size,
             "queue submits since the last ask: %llu, %.0f us each (command buffer check %.0f, fence slot wait %.0f, "
-            "sceGnmSubmit %.0f, deferred frees %.0f), longest %.0f us",
+            "sceGnmSubmitCommandBuffers %.0f, sceGnmSubmitDone %.0f, deferred frees %.0f), longest %.0f us; "
+            "sceGnmSubmitDone called %llu times, %.0f us each",
             (unsigned long long)n, (now[1] - prev[1]) * us * each, (now[2] - prev[2]) * us * each,
-            (now[3] - prev[3]) * us * each, (now[4] - prev[4]) * us * each, (now[5] - prev[5]) * us * each,
-            longest * us);
+            (now[3] - prev[3]) * us * each, (now[4] - prev[4]) * us * each, (now[6] - prev[6]) * us * each,
+            (now[5] - prev[5]) * us * each, longest * us, (unsigned long long)dones,
+            dones ? (now[6] - prev[6]) * us / dones : 0.0);
    memcpy(prev, now, sizeof(prev));
    return 0;
 }
 
 /* rpcs3 (v02.33): the app's PS4 optimizations that live here (ps4_main.cpp ps4_opts_apply): bit 0 =
  * "submit-check-cache" (ps4_check_ib_chain asks the kernel about each chained command buffer only
- * once per mapping) */
+ * once per mapping); bit 1 (v02.43) = "submit-done-throttle" (sceGnmSubmitDone at most every 12 ms,
+ * not after every queue submit) */
 static unsigned ps4_app_opts = 1;
 void ac_ps4_set_options(unsigned opts);
 void
@@ -2365,8 +2375,20 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
       submit_ibs++;
    }
    int r = dev->submit(submit_ibs, dcb, dcb_sizes, ccb, ccb_sizes);
-   dev->submit_done();
+   const uint64_t tsc_gnm = __builtin_ia32_rdtsc();
+   /* sceGnmSubmitDone tells the system the frame's submissions are done (it needs it regularly, e.g.
+    * to suspend the app's GPU work). v02.43 "submit-done-throttle": at most once every 12 ms - Tekken 6
+    * submits twice a frame and the pair took 0.5-1.3 ms a submit on the offloader thread (v02.42) */
+   static uint64_t s_last_done, s_done_interval;
+   if (!s_done_interval)
+      s_done_interval = sceKernelGetTscFrequency() * 12 / 1000;
+   if (!(__atomic_load_n(&ps4_app_opts, __ATOMIC_RELAXED) & 2) || tsc_gnm - s_last_done >= s_done_interval) {
+      dev->submit_done();
+      s_last_done = __builtin_ia32_rdtsc();
+      __atomic_add_fetch(&s_submit_stats.dones, 1, __ATOMIC_RELAXED);
+   }
    tsc_submitted = __builtin_ia32_rdtsc();
+   __atomic_add_fetch(&s_submit_stats.done, tsc_submitted - tsc_gnm, __ATOMIC_RELAXED);
    if (seq <= 40 || seq % 1000 == 0)
       ps4_log("radv/ps4: submit %llu: %u IBs (first %p, %u bytes) = %#x, GPU completed %llu, "
               "%llu memory writes checked, %u disabled\n",
@@ -2400,7 +2422,7 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
       __atomic_add_fetch(&s_submit_stats.total, tsc_end - tsc_start, __ATOMIC_RELAXED);
       __atomic_add_fetch(&s_submit_stats.check, tsc_checked - tsc_start, __ATOMIC_RELAXED);
       __atomic_add_fetch(&s_submit_stats.slot, tsc_slot - tsc_checked, __ATOMIC_RELAXED);
-      __atomic_add_fetch(&s_submit_stats.gnm, tsc_submitted - tsc_slot, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&s_submit_stats.gnm, tsc_gnm - tsc_slot, __ATOMIC_RELAXED);
       __atomic_add_fetch(&s_submit_stats.deferred, tsc_end - tsc_submitted, __ATOMIC_RELAXED);
       uint64_t longest = __atomic_load_n(&s_submit_stats.longest, __ATOMIC_RELAXED);
       while (tsc_end - tsc_start > longest &&
