@@ -39,6 +39,12 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `cfg <path> [= <value>]`, `cfg-save` | any setting by its config.yml path (Audio settings take effect at once); write config.yml |
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
 | `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
+| `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest; emulation 650, audio/input 600 (v02.37+) |
+
+PS4 optimization switches added in v02.37 (`opt <name> on|off`, `ab <name>`): `fifo-fast-read` (a
+packet's first argument read with its header when it is in the same IO page and before a PUT value
+already read) and `fifo-lean-loop` (a packet's registers without the per-register frame-capture and
+flattener checks). Tekken 6 sends ~95 packets a draw, most of them one register each.
 
 ## Which PS4 (v02.35+)
 
