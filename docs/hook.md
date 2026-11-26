@@ -54,6 +54,18 @@ game is slow, not broken up. The `audio:` line's "blocks" is the periods mixed w
 10 s is real time). Home menu > Settings > Video: Frame Skip, frames drawn / skipped (fewer frames
 drawn = less RSX work; the game still runs every frame).
 
+v02.40: `audio-smooth-stretch` (time stretching's speed from a 250 ms average, 5% steps) and an adaptive
+"Only When RSX Is Behind" frame skip (one frame skipped after every N drawn, N = 8 down to 1, chosen
+from the RSX thread's load every 16 frames).
+
+v02.41: `vk-threaded-record` - Vulkan commands are recorded on a worker thread, `RSX Recorder`, instead of
+the RSX thread (Mesa's vk_cmd_queue copies each vkCmd* call; the worker replays them into RADV). Read once
+when the device is created: switch it with `/data/rpcs3/no-vk-threaded-record.txt` and a restart, not
+live. The `vk record:` line (in `status`): calls queued, segments, submits that waited for the worker
+and how long, calls made directly (commands the queue can't copy), errors. Measured on a base PS4,
+Tekken 6 menu scene (~580 draws): 46.5 -> 51.0 fps, RSX thread draw time 2.0 -> 0.5 ms a frame, the
+recorder ~17% of a core; Practice fight (~763 draws) 44 fps.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
