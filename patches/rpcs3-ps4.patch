@@ -1480,7 +1480,7 @@ index 608e213ab..f3365ef26 100644
  	return true;
  }
 diff --git a/rpcs3/Emu/Cell/PPUThread.cpp b/rpcs3/Emu/Cell/PPUThread.cpp
-index 6794294f5..1ff4aa481 100644
+index 6794294f5..815fe51ff 100644
 --- a/rpcs3/Emu/Cell/PPUThread.cpp
 +++ b/rpcs3/Emu/Cell/PPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -1522,7 +1522,7 @@ index 6794294f5..1ff4aa481 100644
  }
  
  struct jit_core_allocator
-@@ -4887,9 +4908,29 @@ extern void ppu_initialize()
+@@ -4887,9 +4908,31 @@ extern void ppu_initialize()
  	}
  }
  
@@ -1533,9 +1533,11 @@ index 6794294f5..1ff4aa481 100644
 +// (SROA, InstCombine, GVN, LICM, DSE, SimplifyCFG...) instead of EarlyCSE alone, under its own
 +// cache names ("v8-kuso"). Off by default: DMC4 gained ~3% for a 2.5x longer first compile (25
 +// min) and more memory per compile thread (v01.76; MGS4's compile ran 2 hours).
++// v02.44: one game only with ppu-o2-<title ID>.txt (Tekken 6 ~9.5 min, main thread 87% -> 83.5%)
 +static bool ps4_ppu_o2()
 +{
-+	static const bool s_on = fs::is_file(fs::get_config_dir() + "ppu-o2.txt");
++	static const bool s_on = fs::is_file(fs::get_config_dir() + "ppu-o2.txt") ||
++		(!Emu.GetTitleID().empty() && fs::is_file(fs::get_config_dir() + "ppu-o2-" + Emu.GetTitleID() + ".txt"));
 +	return s_on;
 +}
 +#endif
@@ -1552,7 +1554,7 @@ index 6794294f5..1ff4aa481 100644
  
  	struct log_guard
  	{
-@@ -5587,7 +5628,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5587,7 +5630,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  				settings += ppu_settings::daz_and_ftz;
  
  			// Write version, hash, CPU, settings
@@ -1564,7 +1566,7 @@ index 6794294f5..1ff4aa481 100644
  		}
  
  		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
-@@ -5816,6 +5861,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5816,6 +5863,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  		usz mod_index = umax;
  
  		ppu_log.notice("Loading %u modules", link_workload.size());
@@ -1574,7 +1576,7 @@ index 6794294f5..1ff4aa481 100644
  
  		for (const auto& [obj_name, is_compiled] : link_workload)
  		{
-@@ -5826,6 +5874,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5826,6 +5876,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  				break;
  			}
  
@@ -1584,7 +1586,7 @@ index 6794294f5..1ff4aa481 100644
  			if (!failed_to_load && !jits[mod_index / c_modules_per_jit]->add(cache_path + obj_name))
  			{
  				ppu_log.error("LLVM: Failed to load module %s", obj_name);
-@@ -6050,9 +6101,19 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
+@@ -6050,9 +6103,19 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
  		pb.registerLoopAnalyses(lam);
  		pb.crossRegisterProxies(lam, fam, cgam, mam);
  
@@ -13931,10 +13933,10 @@ index 000000000..edd0e66c8
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..9864e501b
+index 000000000..2af720a24
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2692 @@
+@@ -0,0 +1,2715 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -15770,6 +15772,19 @@ index 000000000..9864e501b
 +			const int changed = ps4_watched_set_prio(prefix.c_str(), priority);
 +			ps4_trace("prio: %d threads named %s* at %d", changed, prefix.c_str(), priority);
 +		}
++		else if (cmd == "precise-sleep")
++		{
++			// v02.44: the running game's short usleeps on the high-resolution timer (on) or the kernel's 1 ms
++			// tick (off), live - what /data/rpcs3/precise-sleep-<title ID> decides at game start
++			if (t.size() >= 2 && (t[1] == "on" || t[1] == "off"))
++			{
++				g_hr_sleep_wanted = t[1] == "on";
++				update_hr_sleep_state();
++			}
++
++			ps4_trace("precise-sleep: %s (wanted %s, timer %s)", g_hr_sleep_state == 1 ? "on" : "off", g_hr_sleep_wanted ? "yes" : "no",
++				g_hr_sleep_precise ? "precise" : "not precise");
++		}
 +		else
 +		{
 +			ps4_trace("remote: unknown command '%s'", cmd.c_str());
@@ -15859,20 +15874,30 @@ index 000000000..9864e501b
 +			// the high-resolution timer: measured (and logged) only. It worked (200 us -> ~230 us), but
 +			// DMC4 then just polled more often (2,100 -> up to 7,600 sleeps/s), its main thread took twice
 +			// the CPU and the frame rate didn't change (v01.52): not used.
-+			u64 hr_total = 0;
++			// It decides whether games with a precise-sleep-<title ID> file get precise sleeps. v02.44: measured
++			// at the top priority and judged by the median - with a game started together with the app
++			// (boot-direct, launch.txt) the game is loading at this point, and 200 us sleeps averaged ~5,700 us,
++			// so precise sleeps were never used for Tekken 6 (each of its main thread's usleep(100) polls,
++			// ~190 a second in the menu, took ~1 ms) - the time measured was the wait for a core, not the timer
++			const int old_priority = ps4_thread_sched().second;
++			scePthreadSetprio(scePthreadSelf(), 256);
++			std::array<u64, 21> hr{};
 +			bool hr_ok = true;
-+			for (int i = 0; i < 20 && hr_ok; i++)
++			for (usz i = 0; i < hr.size() && hr_ok; i++)
 +			{
 +				const auto t0 = std::chrono::steady_clock::now();
 +				hr_ok = hr_sleep(200);
-+				hr_total += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
++				hr[i] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 +			}
++			scePthreadSetprio(scePthreadSelf(), old_priority);
 +
-+			const bool use = hr_ok && hr_total / 20 < 600;
++			std::sort(hr.begin(), hr.end());
++			const u64 hr_median = hr[hr.size() / 2];
++			const bool use = hr_ok && hr_median < 600;
 +			g_hr_sleep_precise = use;
 +			update_hr_sleep_state();
-+			ps4_trace("sleep accuracy: high-resolution timer %s, asked 200 us -> %llu us on average: %s", hr_ok ? "works" : "FAILED",
-+				hr_total / 20, use ? "precise (used for games with a precise-sleep-<title ID> file)" : "not used");
++			ps4_trace("sleep accuracy: high-resolution timer %s, asked 200 us -> %llu us (median, at priority 256; slowest %llu): %s", hr_ok ? "works" : "FAILED",
++				hr_median, hr.back(), use ? "precise (used for games with a precise-sleep-<title ID> file)" : "not used");
 +		});
 +	}
 +
