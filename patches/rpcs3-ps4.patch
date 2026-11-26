@@ -6479,7 +6479,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..2f3b3fd4f 100644
+index bc04cb611..6a5c0d6ea 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -18,6 +18,26 @@ using spu_rdata_t = std::byte[128];
@@ -6870,7 +6870,7 @@ index bc04cb611..2f3b3fd4f 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1107,945 @@ namespace rsx
+@@ -930,6 +1107,949 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -7300,9 +7300,12 @@ index bc04cb611..2f3b3fd4f 100644
 +
 +			const u32 end = g.pos + 4 + count * 4;
 +
-+			if (static_cast<s32>(put - end) < 0)
++			if (put > g.pos && put < end)
 +			{
-+				// The PPU is still writing it
++				// The PPU is still writing it (PUT inside the packet). PUT below this position is a ring that
++				// wrapped: everything up to the jump back to its start is written (v02.45 waited there forever -
++				// Tekken 6 stopped at its first wrap, the title screen after the intro; the normal path, like
++				// read_unsafe, waits only for an argument at PUT itself)
 +				return step_idle;
 +			}
 +
@@ -7458,14 +7461,15 @@ index bc04cb611..2f3b3fd4f 100644
 +					g.idle_polls.fetch_add(1, std::memory_order_relaxed);
 +				}
 +
-+				// Nothing to do: a moment's spinning (the PPU moves PUT often), then short sleeps
++				// Nothing to do: a moment's spinning (the PPU moves PUT often), then short sleeps, longer ones once
++				// idle for a while (v02.45 took ~15% of a core polling an idle FIFO)
 +				if (++idle < 32)
 +				{
 +					utils::pause();
 +				}
 +				else
 +				{
-+					ps4_spin_sleep(idle < 512 ? 20 : 100);
++					ps4_spin_sleep(idle < 512 ? 20 : 200);
 +				}
 +			}
 +		}
