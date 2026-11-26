@@ -2,5 +2,9 @@ Core:
   Max SPURS Threads: 4
   Accurate SPU Reservations: false
   RSX FIFO Fetch Accuracy: Fast
+  Set DAZ and FTZ: true
+  PPU Vector NaN Handling: false
+  SPU Block Size: Mega
+  SPU XFloat Accuracy: Relaxed
 Video:
   Multithreaded RSX: true
