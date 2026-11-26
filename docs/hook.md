@@ -40,6 +40,8 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
 | `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
 | `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest; emulation 650, audio/input 600 (v02.37+) |
+| `precise-sleep on\|off` | the running game's short usleeps on the high-resolution timer or the kernel's 1 ms tick, live (v02.44+; at start: `/data/rpcs3/precise-sleep-<title ID>`) |
+| `rsx-skip <first> <last>`, `rsx-skip off` | leave those draws (numbered from 0 in each frame) out of every frame: `rsx-skip 0 99999` = the frame rate with no RSX draw work at all, i.e. the most any RSX speed-up can give |
 | `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
 
 PS4 optimization switches added in v02.37 (`opt <name> on|off`, `ab <name>`): `fifo-fast-read` (a
@@ -84,6 +86,24 @@ skip took the RSX thread 91% -> 87% and the frame rate stayed 51); a heavy Pract
 37.7 fps) by the chain of PPU main thread (69%, waiting on event queues and conditions), SPU jobs (6
 kernels ~55% each) and the RSX thread (92%): frame skip, Max SPURS Threads 4/5/6 and a higher priority for
 the RSX and main threads changed nothing measurable. All threads together use ~583% of the 7 cores.
+
+v02.44: precise sleeps (`precise-sleep-<title ID>`) are decided by a timer check at priority 256 (median
+of 21): with a game started together with the app the check ran while the game loaded (200 us -> ~5.7 ms)
+and precise sleeps were never used. Per-game PPU -O2: `ppu-o2-<title ID>.txt`.
+
+Tekken 6 on a base PS4 (v02.44, all measured live on .90):
+
+| Scene | Normal | No RSX draw work (`rsx-skip 0 99999`) | Then limited by |
+| --- | --- | --- | --- |
+| Main menu, OFFLINE MODE (~600 draws) | 51-52 fps (RSX 91%, PPU main 85%) | 55.8 fps | PPU main thread 88% |
+| Practice fight, neon rooftop (~770 draws) | 42.5 fps (RSX 94%, PPU main 69%) | 50.6 fps (half the draws skipped: 49.3) | PPU main 77% + SPU 350% |
+
+No change from: precise sleeps (menu +1%, fight 0; the main thread polls with usleep(100) ~190/s and the
+NU::Draw thread ~670/s, but the frame doesn't wait on those polls), PPU -O2 (main thread 87% -> 83.5%,
+same fps), spu-opt (same SPU load), frame skip, Max SPURS Threads 4/5/6, priority 620 for the RSX and main
+threads, Disable Vertex Cache, submit-no-dma-sync, submit-done-throttle. sceGnmSubmitCommandBuffers takes
+~444 us per call (same at the 4-draw title screen) on the offloader. The most an RSX speed-up can give
+Tekken 6 on a base PS4 is +8% in the menu and +19% in fights; past that the PPU/SPU side limits.
 
 ## Which PS4 (v02.35+)
 
