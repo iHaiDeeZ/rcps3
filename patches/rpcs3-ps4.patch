@@ -5733,10 +5733,22 @@ index 705c22b95..06cbcb0e2 100644
  			u64 last_check_val = start;
  
 diff --git a/rpcs3/Emu/RSX/NV47/HW/nv4097.cpp b/rpcs3/Emu/RSX/NV47/HW/nv4097.cpp
-index 9ef0dfd3a..9afa79d3d 100644
+index 9ef0dfd3a..0d2a2405a 100644
 --- a/rpcs3/Emu/RSX/NV47/HW/nv4097.cpp
 +++ b/rpcs3/Emu/RSX/NV47/HW/nv4097.cpp
-@@ -108,7 +108,12 @@ namespace rsx
+@@ -10,6 +10,11 @@
+ #define REGS(ctx) (&rsx::method_registers)
+ #define RSX_CAPTURE_EVENT(name) if (RSX(ctx)->capture_current_frame) { RSX(ctx)->capture_frame(name); }
+ 
++#ifdef __ORBIS__
++#include <bit>
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: the PS4 optimizations switched off
++#endif
++
+ namespace rsx
+ {
+ 	namespace nv4097
+@@ -108,7 +113,12 @@ namespace rsx
  			const u32 method_range = non_increment ? fifo_args_cnt : 32 - index;
  
  			// Get limit imposed by FIFO PUT (if put is behind get it will result in a number ignored by min)
@@ -5749,7 +5761,7 @@ index 9ef0dfd3a..9afa79d3d 100644
  
  			// Number of args owned by this method. Every one of these must be consumed, even if the write is trimmed or dropped entirely.
  			const u32 count = std::min<u32>({ fifo_args_cnt, fifo_read_limit, method_range });
-@@ -179,7 +184,12 @@ namespace rsx
+@@ -179,7 +189,12 @@ namespace rsx
  			const u32 method_range = 32 - index;
  
  			// Get limit imposed by FIFO PUT (if put is behind get it will result in a number ignored by min)
@@ -5762,7 +5774,29 @@ index 9ef0dfd3a..9afa79d3d 100644
  
  			// Number of args owned by this method. Every one of these must be consumed, even if the write is trimmed or dropped entirely.
  			const u32 count = std::min<u32>({ fifo_args_cnt, fifo_read_limit, method_range });
-@@ -237,6 +247,16 @@ namespace rsx
+@@ -218,8 +233,21 @@ namespace rsx
+ 				const usz first_index_off = 0;
+ 				const usz second_index_off = (((rcount / 4) - 1) / 2) * 4;
+ 
++#ifdef __ORBIS__
++				// PS4 (rpcs3, v02.54, "vp-upload-compare" bit 536870912): two FIFO words read as one big-endian u64 are
++				// (word0 << 32 | word1), the same two words stored swapped read as a native u64 are (word1 << 32 | word0): they
++				// matched only when both words were equal, so this fast check found nearly every upload "different" and the
++				// full compare below never ran. Tekken 6 loads the vertex program in use again before nearly every draw:
++				// ~437 of its ~514 vertex program "changes" a frame (menu, v02.53 "rsx memo:" line). Halves swapped to compare
++				const bool ps4_swap_halves = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 536870912);
++				const u64 ps4_raw1 = read_from_ptr<be_t<u64>>(fifo_span, first_index_off);
++				const u64 ps4_raw2 = read_from_ptr<be_t<u64>>(fifo_span, second_index_off);
++				const u64 src_op1_2 = ps4_swap_halves ? std::rotl(ps4_raw1, 32) : ps4_raw1;
++				const u64 src_op2_2 = ps4_swap_halves ? std::rotl(ps4_raw2, 32) : ps4_raw2;
++#else
+ 				const u64 src_op1_2 = read_from_ptr<be_t<u64>>(fifo_span, first_index_off);
+ 				const u64 src_op2_2 = read_from_ptr<be_t<u64>>(fifo_span, second_index_off);
++#endif
+ 
+ 				// Fast comparison
+ 				if (src_op1_2 != read_from_ptr_unsafe<u64>(out_ptr, first_index_off) || src_op2_2 != read_from_ptr_unsafe<u64>(out_ptr, second_index_off))
+@@ -237,6 +265,16 @@ namespace rsx
  				to_set_dirty = rsx::pipeline_state::vertex_program_ucode_dirty;
  			}
  
@@ -15802,10 +15836,10 @@ index 000000000..0b1573556
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..e0be89b8b
+index 000000000..dba8417ae
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2820 @@
+@@ -0,0 +1,2821 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -16141,6 +16175,7 @@ index 000000000..e0be89b8b
 +	{"texture-memo-keep", 33554432, "texture memo: kept while the texture cache is unchanged when samplers are marked dirty (the frame's end) (VKDraw.cpp)"},
 +	{"offload-ring", 67108864, "RSX offloader jobs through a ring of preallocated slots instead of a queue that allocated a node per job (RSXOffload.cpp)"},
 +	{"vp-write-range", 134217728, "a transform program write away from the current vertex program's instructions doesn't mark it changed (nv4097.cpp, RSXThread.cpp)"},
++	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +};
 +

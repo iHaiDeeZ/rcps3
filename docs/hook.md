@@ -168,7 +168,16 @@ marks it changed (Tekken 6 writes into transform program memory before nearly ev
 program "changes" a frame in the menu were the current program, each a whole-program compare, a memo lookup and a
 reload of all transform constants); `program-memo-states` - up to 4 compiled programs remembered per ucode, one per
 state it was used with: a draw whose state differs from the last one finds its program without searching the
-program cache. "rsx memo:" counts those finds.
+program cache. "rsx memo:" counts those finds. Measured (.90): `program-memo-states` works - program-cache
+searches 90 -> 6 a frame (menu), 189 -> 15 (fight); menu RSX time per draw -1.3% (program -0.13 ms a frame), fight
+program -0.18 ms a frame but fps within noise (median 37.0 vs 37.2, 4 rounds). `vp-write-range` changed nothing:
+the vertex program "changes" were not writes beside the program but the same program loaded again, which an
+upstream bug marked as changed (next).
+
+v02.54: `vp-upload-compare` - transform program uploads (nv4097.cpp set_transform_program): the fast check read
+two FIFO words as one big-endian u64 (word0 << 32 | word1) and compared it with the same two words stored swapped,
+read as a native u64 (word1 << 32 | word0) - equal only when both words were, so nearly every upload of an unchanged
+program marked the vertex program changed and the full compare never ran. The halves are swapped before comparing.
 
 ## Which PS4 (v02.35+)
 
