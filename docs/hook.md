@@ -178,6 +178,15 @@ v02.54: `vp-upload-compare` - transform program uploads (nv4097.cpp set_transfor
 two FIFO words as one big-endian u64 (word0 << 32 | word1) and compared it with the same two words stored swapped,
 read as a native u64 (word1 << 32 | word0) - equal only when both words were, so nearly every upload of an unchanged
 program marked the vertex program changed and the full compare never ran. The halves are swapped before comparing.
+Measured (.90): vertex program changes 514 -> 77 a frame (menu), ~782 -> 132 (fight); menu RSX time per draw -1.6%
+(analysis -0.20, vertex constants -0.18 ms a frame; fps flat, PPU-limited); fight on Lightning Storm +0.9% fps
+(median 38.4 vs 38.0, 4 rounds), -2.5% per draw (analysis -0.29, vertex constants -0.30 ms a frame).
+
+Where the draw-path round (v02.47-54) left Tekken 6 on a base PS4: menu draw path 10.9 -> 9.4 ms a frame, RSX time
+per draw 29.8 -> 28.3 us, fps ~51 (unchanged: the PPU main thread, ~86%, limits it; no RSX draw work at all gave
+55.8); Lightning Storm fight draw path 15.2 -> 13.4 ms a frame, RSX time per draw 28.3 -> 26.8 us, fps 37.8 -> 38.5,
+with ~6 of the 7 cores busy (six SPURS kernels ~60% each, PPU main ~66%, RSX ~88%). Each further draw-path change
+now buys ~0.5-1.5% of RSX time and fractions of a percent of fps.
 
 ## Which PS4 (v02.35+)
 
