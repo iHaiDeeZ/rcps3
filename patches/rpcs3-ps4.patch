@@ -8624,10 +8624,10 @@ index 007b71d99..db425bdf5 100644
  	}
  }
 diff --git a/rpcs3/Emu/RSX/RSXOffload.cpp b/rpcs3/Emu/RSX/RSXOffload.cpp
-index 9c711e552..1ab18cc97 100644
+index 9c711e552..7620ca364 100644
 --- a/rpcs3/Emu/RSX/RSXOffload.cpp
 +++ b/rpcs3/Emu/RSX/RSXOffload.cpp
-@@ -9,8 +9,16 @@
+@@ -9,8 +9,17 @@
  #include "Utilities/lockless.h"
  
  #include <thread>
@@ -8637,6 +8637,7 @@ index 9c711e552..1ab18cc97 100644
  
 +#ifdef __ORBIS__
 +#include "ps4/ps4_rsx_wait.h"
++extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp: bit 2 = vertex-offload-small off (v02.61)
 +u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 8 = offload-poll off (v02.28 behaviour)
 +#endif
@@ -8644,7 +8645,7 @@ index 9c711e552..1ab18cc97 100644
  namespace rsx
  {
  	struct dma_manager::offload_thread
-@@ -20,8 +28,160 @@ namespace rsx
+@@ -20,8 +29,160 @@ namespace rsx
  		atomic_t<u64> m_processed_count = 0;
  		transport_packet* m_current_job = nullptr;
  
@@ -8805,7 +8806,7 @@ index 9c711e552..1ab18cc97 100644
  		void operator ()()
  		{
  			if (!g_cfg.video.multithreaded_rsx)
-@@ -33,6 +193,14 @@ namespace rsx
+@@ -33,6 +194,14 @@ namespace rsx
  			current_thread_ = thread_ctrl::get_current();
  			ensure(current_thread_);
  
@@ -8820,7 +8821,7 @@ index 9c711e552..1ab18cc97 100644
  			if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  			{
  				thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -43,43 +211,99 @@ namespace rsx
+@@ -43,43 +212,99 @@ namespace rsx
  				for (auto&& job : m_work_queue.pop_all())
  				{
  					m_current_job = &job;
@@ -8946,7 +8947,7 @@ index 9c711e552..1ab18cc97 100644
  				}
  			}
  
-@@ -106,7 +330,7 @@ namespace rsx
+@@ -106,13 +331,20 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8955,7 +8956,20 @@ index 9c711e552..1ab18cc97 100644
  		}
  	}
  
-@@ -121,7 +345,7 @@ namespace rsx
+ 	void dma_manager::copy(void *dst, void *src, u32 length) const
+ 	{
++#ifdef __ORBIS__
++		// v02.61 ("vertex-offload-small"): vertex copies from 256 bytes on go to the offloader too (upstream: over 3584).
++		// Tekken 6's draws copy a few hundred bytes to a few KiB each; on the RSX thread they were most of its memcpy (5.8%)
++		const u32 immediate_max = (g_ps4_rsx_off2.load(std::memory_order_relaxed) & 2u) ? max_immediate_transfer_size : 256;
++		if (length <= immediate_max || !g_cfg.video.multithreaded_rsx)
++#else
+ 		if (length <= max_immediate_transfer_size || !g_cfg.video.multithreaded_rsx)
++#endif
+ 		{
+ 			const u32 vm_addr = vm::try_get_addr(src).first;
+ 			rsx::reservation_lock<true, 1> rsx_lock(vm_addr, length, g_cfg.video.strict_rendering_mode && vm_addr);
+@@ -121,7 +353,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8964,7 +8978,7 @@ index 9c711e552..1ab18cc97 100644
  		}
  	}
  
-@@ -136,7 +360,7 @@ namespace rsx
+@@ -136,7 +368,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8973,7 +8987,7 @@ index 9c711e552..1ab18cc97 100644
  		}
  	}
  
-@@ -146,7 +370,7 @@ namespace rsx
+@@ -146,7 +378,7 @@ namespace rsx
  		ensure(g_cfg.video.multithreaded_rsx);
  
  		m_thread->m_enqueued_count++;
@@ -8982,7 +8996,7 @@ index 9c711e552..1ab18cc97 100644
  	}
  
  	// Synchronization
-@@ -178,6 +402,9 @@ namespace rsx
+@@ -178,6 +410,9 @@ namespace rsx
  				return false;
  			}
  
@@ -16978,10 +16992,10 @@ index 000000000..9c64bc773
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..f00ee7d2e
+index 000000000..8ad409577
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2879 @@
+@@ -0,0 +1,2880 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -17333,6 +17347,7 @@ index 000000000..f00ee7d2e
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
++	{"vertex-offload-small", 8589934592ull, "vertex data copies from 256 bytes on done by the RSX offloader instead of only those over 3584 bytes, off the RSX thread (RSXOffload.cpp)"},
 +	{"texture-memo-full", 4294967296ull, "texture memo: a texture's whole setup remembered with its lookup - format, view and sampler - so a draw that binds it again skips the sampler's parameters and the sampler cache (VKDraw.cpp)"},
 +};
 +
