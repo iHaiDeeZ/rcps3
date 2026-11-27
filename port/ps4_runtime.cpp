@@ -561,6 +561,70 @@ void sampleChunk(const void* p, size_t size, int64_t sign) {
     t_inSampler = false;
 }
 
+// rpcs3 (v02.51): how often watched threads allocate, and from where (hook "allocs"). The RSX thread spent ~2% of
+// its time in malloc in Tekken 6 fights (v02.48 profile) with its callers hidden from the profiler (operator new keeps
+// no frame pointer). While on, every allocation of a watched thread (ps4_alloc_watch_thread: the RSX thread) is
+// counted, and every 8th counts for the first code addresses on its stack (a scan, like the heap profiler's samples).
+std::atomic<bool> g_allocWatch{false};
+__attribute__((tls_model("initial-exec"))) thread_local bool t_allocWatched = false;
+__attribute__((tls_model("initial-exec"))) thread_local uint32_t t_allocTick = 0;
+std::atomic<uint64_t> g_allocCalls{0};
+std::atomic<uint64_t> g_allocBytes{0};
+std::atomic<uint64_t> g_allocSinceUs{0};
+constexpr int kAllocBuckets = 1024;
+constexpr int kAllocPcs = 6;
+constexpr int kAllocKeyPcs = 5;
+struct AllocBucket {
+    std::atomic<uint64_t> key;  // 0 = empty
+    uint64_t pcs[kAllocPcs];
+    std::atomic<uint32_t> count;
+};
+AllocBucket g_allocBuckets[kAllocBuckets];
+
+uint64_t monotonicUs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000 + static_cast<uint64_t>(ts.tv_nsec) / 1000;
+}
+
+__attribute__((noinline)) void allocWatchSample(size_t size) {
+    g_allocCalls.fetch_add(1, std::memory_order_relaxed);
+    g_allocBytes.fetch_add(size, std::memory_order_relaxed);
+    if ((++t_allocTick & 7) != 0 || t_inSampler)
+        return;
+    uint64_t pcs[kAllocPcs] = {};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(__text_start);
+    const auto* stack = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+    const int words = stackWords(stack, 512);
+    int found = 0;
+    for (int i = 0; i < words && found < kAllocPcs; i++)
+        if (stack[i] >= base && stack[i] < base + 0x8000000)
+            pcs[found++] = stack[i] - base;
+    uint64_t key = 0xcbf29ce484222325ull;
+    for (int k = 0; k < kAllocKeyPcs; k++)
+        key = (key ^ pcs[k]) * 0x100000001b3ull;
+    key |= 1;
+    for (uint32_t probe = 0, h = static_cast<uint32_t>(key >> 40) & (kAllocBuckets - 1); probe < 64;
+         probe++, h = (h + 1) & (kAllocBuckets - 1)) {
+        AllocBucket& b = g_allocBuckets[h];
+        uint64_t cur = b.key.load(std::memory_order_acquire);
+        if (cur == 0 && b.key.compare_exchange_strong(cur, key, std::memory_order_acq_rel)) {
+            memcpy(b.pcs, pcs, sizeof(pcs));
+            b.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (cur == key) {
+            b.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+inline void allocWatch(size_t size) {
+    if (t_allocWatched && g_allocWatch.load(std::memory_order_relaxed)) [[unlikely]]
+        allocWatchSample(size);
+}
+
 // Every minute: the sites holding the most sampled live memory
 void reportHeapProfile() {
     int order[8];
@@ -815,6 +879,7 @@ void ps4_heap_error(void* msp, void* chunk, int corruption) {
 }
 
 void* __wrap_malloc(size_t size) {
+    allocWatch(size);
     t_op = "malloc";
     t_caller = __builtin_return_address(0);
     checkHeap(t_op, t_caller);
@@ -848,6 +913,7 @@ void __wrap_free(void* ptr) {
 }
 
 void* __wrap_calloc(size_t nelem, size_t size) {
+    allocWatch(nelem * size);
     t_op = "calloc";
     t_caller = __builtin_return_address(0);
     checkHeap(t_op, t_caller);
@@ -864,6 +930,7 @@ void* __wrap_calloc(size_t nelem, size_t size) {
 }
 
 void* __wrap_realloc(void* ptr, size_t size) {
+    allocWatch(size);
     t_op = "realloc";
     t_caller = __builtin_return_address(0);
     checkHeap(t_op, t_caller);
@@ -911,6 +978,7 @@ void* __wrap_realloc(void* ptr, size_t size) {
 }
 
 void* __wrap_memalign(size_t alignment, size_t size) {
+    allocWatch(size);
     t_op = "memalign";
     t_caller = __builtin_return_address(0);
     checkHeap(t_op, t_caller);
@@ -1043,6 +1111,61 @@ size_t ps4_heap_in_use_mib(int* overflowHeaps) {
         *overflowHeaps = mapped;
     const int64_t bytes = g_heapInUse.load(std::memory_order_relaxed);
     return bytes > 0 ? static_cast<size_t>(bytes) / MB : 0;
+}
+
+// rpcs3 (v02.51): the allocation watch (hook "allocs") - the calling thread's allocations are watched from now on
+void ps4_alloc_watch_thread(void) { t_allocWatched = true; }
+
+// On (counts and sites cleared) or off
+void ps4_alloc_watch(int on) {
+    if (on) {
+        g_allocWatch.store(false, std::memory_order_relaxed);
+        for (auto& b : g_allocBuckets) {
+            b.count.store(0, std::memory_order_relaxed);
+            memset(b.pcs, 0, sizeof(b.pcs));
+            b.key.store(0, std::memory_order_release);
+        }
+        g_allocCalls.store(0, std::memory_order_relaxed);
+        g_allocBytes.store(0, std::memory_order_relaxed);
+        g_allocSinceUs.store(monotonicUs(), std::memory_order_relaxed);
+    }
+    g_allocWatch.store(on != 0, std::memory_order_release);
+}
+
+// What was counted since "on": calls and bytes per second, then the `top` sites with the most sampled calls
+// ("<calls/s> <code addresses relative to .text, nearest first>", the first one usually in the allocator itself)
+int ps4_alloc_report(char* out, size_t size, int top) {
+    const double secs = (monotonicUs() - g_allocSinceUs.load(std::memory_order_relaxed)) / 1e6;
+    const uint64_t calls = g_allocCalls.load(std::memory_order_relaxed);
+    int len = snprintf(out, size, "allocs %s: %llu allocations (%.0f/s), %.1f KiB/s on watched threads in %.1f s; sites (1 in 8 sampled, scaled):\n",
+                       g_allocWatch.load() ? "on" : "off", static_cast<unsigned long long>(calls),
+                       secs > 0 ? calls / secs : 0.0, secs > 0 ? g_allocBytes.load() / 1024.0 / secs : 0.0, secs);
+    if (top > 64)
+        top = 64;
+    int order[64];
+    int n = 0;
+    for (int i = 0; i < kAllocBuckets; i++) {
+        const uint32_t c = g_allocBuckets[i].count.load(std::memory_order_relaxed);
+        if (!c)
+            continue;
+        int pos = n < top ? n++ : top;
+        while (pos > 0 && g_allocBuckets[order[pos - 1]].count.load(std::memory_order_relaxed) < c) {
+            if (pos < top)
+                order[pos] = order[pos - 1];
+            pos--;
+        }
+        if (pos < top)
+            order[pos] = i;
+    }
+    for (int k = 0; k < n && len > 0 && static_cast<size_t>(len) < size; k++) {
+        const AllocBucket& b = g_allocBuckets[order[k]];
+        len += snprintf(out + len, size - len, "%.0f 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
+                        secs > 0 ? b.count.load() * 8 / secs : 0.0, static_cast<unsigned long long>(b.pcs[0]),
+                        static_cast<unsigned long long>(b.pcs[1]), static_cast<unsigned long long>(b.pcs[2]),
+                        static_cast<unsigned long long>(b.pcs[3]), static_cast<unsigned long long>(b.pcs[4]),
+                        static_cast<unsigned long long>(b.pcs[5]));
+    }
+    return len;
 }
 
 int ps4_replace_malloc_init(void) {

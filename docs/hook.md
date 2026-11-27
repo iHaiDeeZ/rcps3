@@ -131,7 +131,19 @@ v02.49: `vp-memo-fast` - the vertex program the memo finds is not copied again w
 `fp-memo-big` - the fragment program memo has 1024 entries instead of 256; a new fragment memo entry is made in
 one pass. New lines in `status` (every 5 s): "rsx memo:" (program changes known / the current one, fragment
 misses by kind, texture memo outcomes and invalidations) and "rsx fifo:" (fast path calls and packets, what
-stopped each call, packets left to the normal path).
+stopped each call, packets left to the normal path). Measured live on .90: menu `fp-memo-big` RSX time per draw
+-1.5% (fps flat: PPU-limited), `vp-memo-fast` -0.5% (+0.3% fps); Practice fight on Lightning Storm (stage select:
+one step right of random; ~855 draws, 37.8 fps) `fp-memo-big` +0.8% fps (-1.9% per draw), `vp-memo-fast` +0.6%
+(-0.6%). The new lines showed: fragment memo misses 51 -> 0 a frame in the menu (7 in the fight); 85% of vertex
+program changes are the current program again; the 128-slot texture memo missed 162 (menu) / 238 (fight) lookups a
+frame on slots another texture had taken; the FIFO fast path runs ~38K (menu) / 56K (fight) packets a frame of ~1.4
+registers each, and the normal path still ~2500 / 4500, mostly after fast-path stops at its 64-packet limit (each
+followed by one normal packet) and at PUT (16 normal packets when nothing was done).
+
+v02.50/51: `fifo-fast-resume` - after the fast path the normal path takes nothing when it stopped at its packet
+limit, the arguments left of a packet as before, otherwise only the command it stopped at; `texture-memo-big` - 1024
+texture memo slots instead of 128. `allocs on|off`, `allocs [n]` (v02.51): the RSX thread's heap allocations per
+second and the call sites with the most (addresses relative to .text; scratchpad `allocsyms.py` names them).
 
 ## Which PS4 (v02.35+)
 

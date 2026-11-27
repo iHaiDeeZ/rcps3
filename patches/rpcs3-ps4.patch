@@ -6548,7 +6548,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..7af77dfda 100644
+index bc04cb611..067e758e7 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -6948,7 +6948,7 @@ index bc04cb611..7af77dfda 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1109,1039 @@ namespace rsx
+@@ -930,6 +1109,1055 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -6980,6 +6980,7 @@ index bc04cb611..7af77dfda 100644
 +		u8 s_ps4_reg_info[0x10000 / 4];
 +		u32 s_ps4_signal_masks[128];
 +		int s_ps4_reg_compact = -1; // -1 not built yet, 1 in use, 0 more distinct masks than fit (the big tables)
++		u32 s_ps4_fast_why = 0;     // v02.50: why the last call of the fast path stopped (ps4_fifo_stop_reason, for run_FIFO)
 +
 +		void ps4_build_reg_info()
 +		{
@@ -7161,6 +7162,7 @@ index bc04cb611..7af77dfda 100644
 +		m_frame_stats.ps4_fifo_fast_calls++;
 +		m_frame_stats.ps4_fifo_fast_packets += done;
 +		m_frame_stats.ps4_fifo_stop[why]++;
++		s_ps4_fast_why = why;
 +		return done;
  	}
 +
@@ -7935,6 +7937,7 @@ index bc04cb611..7af77dfda 100644
 +		}
 +
 +		u32 fast = 0;
++		bool fast_tried = false;
 +
 +		// "fifo-fast-path" (v02.42): as many of them as possible straight from FIFO memory, the rest (and the
 +		// packet the fast path stopped at) the normal way
@@ -7942,13 +7945,26 @@ index bc04cb611..7af77dfda 100644
 +			performance_counters.state == FIFO::state::running)
 +		{
 +			fast = ps4_fifo_fast(64);
++			fast_tried = true;
 +		}
 +
 +		if (!(state & cpu_flag::again))
 +		{
++			u32 n = batch ? (fast ? 1u : 16u) : 1u;
++
++			// v02.50 ("fifo-fast-resume", bit 4194304): what the normal path takes after the fast path - nothing when the
++			// fast path only reached its packet limit (the next call goes on with it), the arguments left of a packet as
++			// before, otherwise the one command it stopped at (a jump, a PUT to read again, ...) and back to the fast path.
++			// The fast path stopped at its limit ~580 times a frame in the Tekken 6 menu, and a stop at a PUT with nothing
++			// done gave 16 packets to the normal path: ~2500 packets a frame there, several times the cost of fast ones
++			if (fast_tried && !(off & 4194304))
++			{
++				n = s_ps4_fast_why == ps4_fifo_stop_max ? 0u : s_ps4_fast_why == ps4_fifo_stop_pending ? 16u : 1u;
++			}
++
 +			u32 i = 0;
 +
-+			for (const u32 n = batch ? (fast ? 1u : 16u) : 1u; i < n && run_FIFO_packet(); i++)
++			for (; i < n && run_FIFO_packet(); i++)
 +			{
 +			}
 +
@@ -8223,15 +8239,16 @@ index 6e1e5d747..8c928d141 100644
  		// Fault recovery
  		utils::address_range32 get_fault_range(bool writing) const;
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..74a17ed6a 100644
+index cae668571..a127072c0 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
-@@ -52,6 +52,111 @@ extern atomic_t<u32> g_lv2_preempts_taken;
+@@ -52,6 +52,112 @@ extern atomic_t<u32> g_lv2_preempts_taken;
  
  LOG_CHANNEL(perf_log, "PERF");
  
 +#ifdef __ORBIS__
 +void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats, bool timed); // ps4/ps4_main.cpp
++extern "C" void ps4_alloc_watch_thread(void); // port/ps4_runtime.cpp (v02.51): hook "allocs"
 +extern std::atomic<u32> g_ps4_frames_skipped; // ps4/ps4_main.cpp: frames frame skip left undrawn ("rsx:" line)
 +u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 4 = program-memo off
@@ -8338,7 +8355,7 @@ index cae668571..74a17ed6a 100644
  template <>
  bool serialize<rsx::rsx_state>(utils::serial& ar, rsx::rsx_state& o)
  {
-@@ -812,7 +917,12 @@ namespace rsx
+@@ -812,7 +918,12 @@ namespace rsx
  				ar(u32{0});
  			}
  
@@ -8351,7 +8368,7 @@ index cae668571..74a17ed6a 100644
  		}
  		else
  		{
-@@ -1074,6 +1184,14 @@ namespace rsx
+@@ -1074,6 +1185,17 @@ namespace rsx
  
  	void thread::on_task()
  	{
@@ -8361,12 +8378,15 @@ index cae668571..74a17ed6a 100644
 +		for (auto& e : s_fp_memo) e = {};
 +		s_vp_current = nullptr;
 +		s_fp_current = nullptr;
++
++		// v02.51: this thread's heap allocations are what the hook's "allocs" counts
++		ps4_alloc_watch_thread();
 +#endif
 +
  		g_tls_log_prefix = []
  		{
  			const auto rsx = get_current_renderer();
-@@ -1254,8 +1372,23 @@ namespace rsx
+@@ -1254,8 +1376,23 @@ namespace rsx
  		} join_vblank_obj{};
  
  		// Raise priority above other threads
@@ -8390,7 +8410,7 @@ index cae668571..74a17ed6a 100644
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  		{
  			thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -1311,6 +1444,11 @@ namespace rsx
+@@ -1311,6 +1448,11 @@ namespace rsx
  
  	void thread::on_exit()
  	{
@@ -8402,7 +8422,7 @@ index cae668571..74a17ed6a 100644
  		if (zcull_ctrl)
  		{
  			zcull_ctrl->sync(this);
-@@ -1394,6 +1532,10 @@ namespace rsx
+@@ -1394,6 +1536,10 @@ namespace rsx
  				if (const u64 get_put = new_get_put.exchange(u64{umax});
  					get_put != umax)
  				{
@@ -8413,7 +8433,7 @@ index cae668571..74a17ed6a 100644
  					vm::_ptr<atomic_be_t<u64>>(dma_address + ::offset32(&RsxDmaControl::put))->release(get_put);
  					fifo_ctrl->set_get(static_cast<u32>(get_put));
  					fifo_ctrl->abort();
-@@ -2181,8 +2323,151 @@ namespace rsx
+@@ -2181,8 +2327,151 @@ namespace rsx
  		const auto [program_offset, program_location] = method_registers.shader_program_address();
  		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
  
@@ -8565,7 +8585,7 @@ index cae668571..74a17ed6a 100644
  
  		current_fragment_program.data = (static_cast<u8*>(data_ptr) + current_fp_metadata.program_start_offset);
  		current_fragment_program.offset = program_offset + current_fp_metadata.program_start_offset;
-@@ -2191,6 +2476,21 @@ namespace rsx
+@@ -2191,6 +2480,21 @@ namespace rsx
  		current_fragment_program.texture_state.import(current_fp_texture_state, current_fp_metadata.referenced_textures_mask);
  		current_fragment_program.valid = true;
  
@@ -8587,7 +8607,7 @@ index cae668571..74a17ed6a 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2229,17 +2529,122 @@ namespace rsx
+@@ -2229,17 +2533,122 @@ namespace rsx
  
  		const u32 transform_program_start = rsx::method_registers.transform_program_start();
  		current_vertex_program.data.reserve(512 * 4);
@@ -8710,7 +8730,7 @@ index cae668571..74a17ed6a 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2258,6 +2663,31 @@ namespace rsx
+@@ -2258,6 +2667,31 @@ namespace rsx
  
  	void thread::analyse_current_rsx_pipeline()
  	{
@@ -8742,7 +8762,7 @@ index cae668571..74a17ed6a 100644
  		m_program_cache_hint.invalidate(m_graphics_state.load());
  
  		if (u32 export_ctrl = get_fragment_program_export_config();
-@@ -2975,6 +3405,12 @@ namespace rsx
+@@ -2975,6 +3409,12 @@ namespace rsx
  
  	void thread::recover_fifo(std::source_location src_loc)
  	{
@@ -8755,7 +8775,7 @@ index cae668571..74a17ed6a 100644
  		bool kill_itself = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::as_ps3;
  
  		const u64 current_time = get_system_time();
-@@ -3395,6 +3831,20 @@ namespace rsx
+@@ -3395,6 +3835,20 @@ namespace rsx
  		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
  		rsx::mm_flush_lazy();
  
@@ -8776,7 +8796,7 @@ index cae668571..74a17ed6a 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
-@@ -3470,13 +3920,76 @@ namespace rsx
+@@ -3470,13 +3924,76 @@ namespace rsx
  
  			if (g_cfg.video.frame_skip_enabled)
  			{
@@ -8857,7 +8877,7 @@ index cae668571..74a17ed6a 100644
  		}
  		else
  		{
-@@ -3498,9 +4011,22 @@ namespace rsx
+@@ -3498,9 +4015,22 @@ namespace rsx
  			thread_ctrl::wait_for(30'000);
  		}
  
@@ -8978,10 +8998,10 @@ index 72c0fee56..fe513d735 100644
  
  	struct submit_packet
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-index 0f387462b..a5bbe4e75 100644
+index 0f387462b..24f7ba7d1 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-@@ -9,6 +9,77 @@
+@@ -9,6 +9,79 @@
  #include "vkutils/chip_class.h"
  #include <vulkan/vulkan_core.h>
  
@@ -9019,12 +9039,14 @@ index 0f387462b..a5bbe4e75 100644
 +			vk::texture_cache::sampled_image_descriptor desc{};
 +		};
 +
-+		std::array<entry_t, 128> entries{};
++		// v02.50 ("texture-memo-big", bit 8388608): 1024 slots (128 with it off) - the Tekken 6 menu missed 162 lookups a
++		// frame on slots another texture had taken (v02.49 "rsx memo:" line)
++		std::array<entry_t, 1024> entries{};
 +		u32 epoch = 1;
 +		u32 pressure_seen = 0;
 +		u64 tag_at_invalidation = 0; // v02.49: the texture cache's update tag at the last invalidation (statistics)
 +
-+		static u32 slot_of(const std::array<u32, 9>& key)
++		static u32 slot_of(const std::array<u32, 9>& key, u32 slots)
 +		{
 +			u32 h = 2166136261u;
 +			for (const u32 v : key)
@@ -9032,7 +9054,7 @@ index 0f387462b..a5bbe4e75 100644
 +				h = (h ^ v) * 16777619u;
 +			}
 +
-+			return (h ^ (h >> 16)) % 128;
++			return (h ^ (h >> 16)) % slots;
 +		}
 +	};
 +
@@ -9059,7 +9081,7 @@ index 0f387462b..a5bbe4e75 100644
  namespace vk
  {
  	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
-@@ -203,7 +274,7 @@ void VKGSRender::update_draw_state()
+@@ -203,7 +276,7 @@ void VKGSRender::update_draw_state()
  	if (!(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state))
  	{
  		// Dynamic state already set
@@ -9068,7 +9090,7 @@ index 0f387462b..a5bbe4e75 100644
  		return;
  	}
  
-@@ -263,7 +334,7 @@ void VKGSRender::update_draw_state()
+@@ -263,7 +336,7 @@ void VKGSRender::update_draw_state()
  
  	m_current_command_buffer->flags &= ~vk::command_buffer::cb_reload_dynamic_state;
  	m_graphics_state.clear(rsx::pipeline_state::polygon_offset_state_dirty | rsx::pipeline_state::depth_bounds_state_dirty);
@@ -9077,14 +9099,16 @@ index 0f387462b..a5bbe4e75 100644
  }
  
  void VKGSRender::load_texture_env()
-@@ -290,6 +361,28 @@ void VKGSRender::load_texture_env()
+@@ -290,6 +363,30 @@ void VKGSRender::load_texture_env()
  
  	std::lock_guard lock(m_sampler_mutex);
  
 +#ifdef __ORBIS__
 +	// Something invalidated since the last draw, or memory evicted: forget the remembered lookups.
 +	// "texture-memo" off (no-texture-memo.txt, remote rsx-opt): always look up
-+	const bool memo_on = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 2);
++	const u32 opts_off = g_ps4_rsx_off.load(std::memory_order_relaxed);
++	const bool memo_on = !(opts_off & 2);
++	const u32 memo_slots = (opts_off & 8388608) ? 128u : 1024u;
 +	auto& memo = s_ps4_texture_memo;
 +
 +	if (m_samplers_dirty || g_ps4_vram_pressure_events != memo.pressure_seen || !memo_on)
@@ -9106,13 +9130,13 @@ index 0f387462b..a5bbe4e75 100644
  	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
  	{
  		if (!(textures_ref & 1))
-@@ -322,7 +415,46 @@ void VKGSRender::load_texture_env()
+@@ -322,7 +419,46 @@ void VKGSRender::load_texture_env()
  			continue;
  		}
  
 +#ifdef __ORBIS__
 +		const auto key = ps4_texture_key(i);
-+		auto& entry = memo.entries[ps4_texture_memo_t::slot_of(key)];
++		auto& entry = memo.entries[ps4_texture_memo_t::slot_of(key, memo_slots)];
 +
 +		if (entry.epoch == memo.epoch && entry.key == key && entry.tag == m_texture_cache.get_cache_update_tag() &&
 +			g_ps4_vram_pressure_events == memo.pressure_seen)
@@ -9153,7 +9177,7 @@ index 0f387462b..a5bbe4e75 100644
  		if (!sampler_state->validate())
  		{
  			continue;
-@@ -1023,7 +1155,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1023,7 +1159,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
  		return;
  	}
  
@@ -9162,7 +9186,7 @@ index 0f387462b..a5bbe4e75 100644
  
  	// Faults are allowed during vertex upload. Ensure consistent CB state after uploads.
  	// Queries are spawned and closed outside render pass scope for consistency reasons.
-@@ -1152,7 +1284,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1152,7 +1288,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
  	}
  
  	// Bind the new set of descriptors for use with this draw call
@@ -9171,7 +9195,7 @@ index 0f387462b..a5bbe4e75 100644
  
  	if (!upload_info.index_info)
  	{
-@@ -1233,11 +1365,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1233,11 +1369,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
  		}
  	}
  
@@ -9188,7 +9212,7 @@ index 0f387462b..a5bbe4e75 100644
  	// Save shader state now before prefetch and loading happens
  	m_interpreter_state = (m_graphics_state.load() & rsx::pipeline_state::invalidate_pipeline_bits);
  
-@@ -1247,6 +1383,7 @@ void VKGSRender::begin()
+@@ -1247,6 +1387,7 @@ void VKGSRender::begin()
  		swapchain_unavailable ||
  		cond_render_ctrl.disable_rendering())
  	{
@@ -9196,7 +9220,7 @@ index 0f387462b..a5bbe4e75 100644
  		return;
  	}
  
-@@ -1258,10 +1395,24 @@ void VKGSRender::begin()
+@@ -1258,10 +1399,24 @@ void VKGSRender::begin()
  		m_prev_program = m_program;
  		m_program = nullptr;
  	}
@@ -9221,7 +9245,7 @@ index 0f387462b..a5bbe4e75 100644
  	if (skip_current_frame || !m_graphics_state.test(rsx::rtt_config_valid) || swapchain_unavailable || cond_render_ctrl.disable_rendering())
  	{
  		execute_nop_draw();
-@@ -1290,10 +1441,10 @@ void VKGSRender::end()
+@@ -1290,10 +1445,10 @@ void VKGSRender::end()
  
  	analyse_current_rsx_pipeline();
  
@@ -9234,7 +9258,7 @@ index 0f387462b..a5bbe4e75 100644
  
  	if (!load_program())
  	{
-@@ -1305,9 +1456,81 @@ void VKGSRender::end()
+@@ -1305,9 +1460,81 @@ void VKGSRender::end()
  		return;
  	}
  
@@ -9317,7 +9341,7 @@ index 0f387462b..a5bbe4e75 100644
  
  	// Apply write memory barriers
  	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
-@@ -1337,7 +1560,7 @@ void VKGSRender::end()
+@@ -1337,7 +1564,7 @@ void VKGSRender::end()
  
  	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
  
@@ -9326,7 +9350,7 @@ index 0f387462b..a5bbe4e75 100644
  
  	// Now bind the shader resources. It is important that this takes place after the barriers so that we don't end up with stale descriptors
  	for (int retry = 0; retry < 3; ++retry)
-@@ -1373,7 +1596,7 @@ void VKGSRender::end()
+@@ -1373,7 +1600,7 @@ void VKGSRender::end()
  	}
  
  	m_texture_cache.release_uncached_temporary_subresources();
@@ -9335,7 +9359,7 @@ index 0f387462b..a5bbe4e75 100644
  
  	u32 sub_index = 0;               // RSX subdraw ID
  	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value
-@@ -1406,4 +1629,5 @@ void VKGSRender::end()
+@@ -1406,4 +1633,5 @@ void VKGSRender::end()
  	m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
  
  	rsx::thread::end();
@@ -14677,10 +14701,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..89095323a
+index 000000000..0b1573556
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,693 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -14730,6 +14754,8 @@ index 000000000..89095323a
 +extern "C" int ps4_thread_busy_snapshot(char* out, size_t size, double* age_seconds);
 +extern "C" uptr ps4_text_start();
 +extern "C" void ps4_dump_thread_stacks_matching(const char* path, const char* reason, const char* prefix);
++extern "C" void ps4_alloc_watch(int on);                               // port/ps4_runtime.cpp (v02.51)
++extern "C" int ps4_alloc_report(char* out, size_t size, int top);
 +// port/mesa/ac_ps4_drm.c: GPU busy and spanned time so far (GPU clock ticks), queue submission costs
 +// since the last call
 +extern "C" void ac_ps4_get_gpu_busy(uint64_t* busy_ticks, uint64_t* span_ticks);
@@ -15045,6 +15071,8 @@ index 000000000..89095323a
 +		"  ppu | spu                  the emulated PPU / SPU threads: state, address\n"
 +		"  stacks [name|all] [n]      host stacks of the threads whose name starts with <name> (_ = space),\n"
 +		"                             n rounds 100 ms apart: e.g. stacks (unnamed) 10 (symbolize with the oelf)\n"
++		"  allocs on|off | allocs [n] the RSX thread's heap allocations: per second, and the n call sites with the most\n"
++		"                             (code addresses relative to .text, nearest first; counted from \"on\")\n"
 +		"  gpu                        GPU busy share and queue submission costs (since the last ask)\n"
 +		"  audio                      cellAudio and PS4 audio output counters\n"
 +		"Control:\n"
@@ -15124,6 +15152,18 @@ index 000000000..89095323a
 +			return ppu_reply();
 +		if (verb == "spu")
 +			return spu_reply();
++		if (verb == "allocs")
++		{
++			// v02.51: the allocation watch (port/ps4_runtime.cpp) - the RSX thread's mallocs and where they come from
++			if (arg(1) == "on" || arg(1) == "off")
++			{
++				ps4_alloc_watch(arg(1) == "on");
++				return "allocs " + arg(1) + "\n";
++			}
++			std::vector<char> buffer(16384);
++			ps4_alloc_report(buffer.data(), buffer.size(), std::clamp(words.size() > 1 ? std::atoi(arg(1).c_str()) : 25, 1, 64));
++			return buffer.data();
++		}
 +		if (verb == "stacks")
 +		{
 +			// any thread's host stack, also one the profiler doesn't sample (an unnamed one): the
@@ -15360,10 +15400,10 @@ index 000000000..89095323a
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..c00903a49
+index 000000000..66d38f676
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2811 @@
+@@ -0,0 +1,2813 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -15691,6 +15731,8 @@ index 000000000..c00903a49
 +	{"fp-memo-fast", 524288, "fragment program memo: the entry used last first, only its instruction slots compared; a new entry made in one pass (RSXThread.cpp)"},
 +	{"vp-memo-fast", 1048576, "vertex program memo: the program already current is not copied again (RSXThread.cpp)"},
 +	{"fp-memo-big", 2097152, "fragment program memo: 1024 entries (256 sets of 4) instead of 256 (RSXThread.cpp)"},
++	{"fifo-fast-resume", 4194304, "RSX FIFO: after the fast path, the normal path takes only the command it stopped at (nothing when it stopped at its packet limit) instead of up to 16 packets (RSXFIFO.cpp)"},
++	{"texture-memo-big", 8388608, "texture memo: 1024 slots instead of 128 (VKDraw.cpp)"},
 +};
 +
 +extern "C" void ac_ps4_set_options(unsigned opts); // port/mesa/ac_ps4_drm.c
