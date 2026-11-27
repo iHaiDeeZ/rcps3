@@ -39,10 +39,12 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `cfg <path> [= <value>]`, `cfg-save` | any setting by its config.yml path (Audio settings take effect at once); write config.yml |
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
 | `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
-| `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest; emulation 650, audio/input 600 (v02.37+) |
+| `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest (v02.37+). Measured on v02.60 (hang.log): the PPU, SPU, RSX and offloader threads run at 700 (the system's application priority, not 650), RSX Recorder 650, audio/input 600, RSX Flip 450. Never put the SPU threads above the PPU threads: Tekken 6's SPURS kernels then starve the main thread (fight 38 -> 29 fps at 650, 6 fps at 640) |
 | `precise-sleep on\|off` | the running game's short usleeps on the high-resolution timer or the kernel's 1 ms tick, live (v02.44+; at start: `/data/rpcs3/precise-sleep-<title ID>`) |
 | `rsx-skip <first> <last>`, `rsx-skip off` | leave those draws (numbered from 0 in each frame) out of every frame: `rsx-skip 0 99999` = the frame rate with no RSX draw work at all, i.e. the most any RSX speed-up can give |
 | `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
+| `probe [s] [us] [all]` | what the RSX thread, the PPU threads and the SPU threads do at the same moments, sampled on the console at a high priority every ~us (default 10 s, 1000 us, jittered; `all` = every PPU thread, else the ones a frame may wait on) -> `/data/rpcs3/probe.txt`; read it with `tools/probe.py` (v02.59+). From v02.60 it also logs every PPU thread lv2 wakes: who woke it and from which object |
+| `peek <addr> [bytes]` | guest memory as big-endian words (default 256 bytes), e.g. the code a thread waits in (v02.60+) |
 
 PS4 optimization switches added in v02.37 (`opt <name> on|off`, `ab <name>`): `fifo-fast-read` (a
 packet's first argument read with its header when it is in the same IO page and before a PUT value
@@ -231,6 +233,33 @@ menu, 600 of 626 in the fight); the texture part of the draw path 1.62 -> 1.20 m
 there (38.58 vs 38.37, median 38.6 vs 38.4, 5 rounds). With v02.57 the fight's texture part went 2.71 -> 1.69 ms a
 frame (-1 ms), but its fps only ~+1%: the RSX thread is ~86% busy there and the frame waits on the PPU/SPU side for
 much of the rest, so RSX-thread savings now turn into fps at a fraction of their size.
+
+v02.59: `probe` - the RSX, PPU and SPU threads sampled together on the console (`tools/probe.py` prints each thread's
+states, what the main thread does while the RSX thread waits and the other way round, the SPU threads running, and
+the average frame from the RSX thread's flip). The RSX thread's waits are marked where they happen
+(`ps4/ps4_rsx_wait.h`: semaphores, GPU fences, the RSX Recorder, the offloader). v02.60: the probe also logs every
+PPU thread lv2 wakes (who woke it, from which object), the FIFO's PUT and read position, and `peek` reads guest memory.
+
+What the Tekken 6 fight waits on (base PS4, Lightning Storm, ~38.5 fps = 26 ms a frame, all measured live):
+
+- No RSX draw work at all (`rsx-skip 0 99999`) only reaches 42.2 fps; skipping 10/25/50% of the draws gives
+  +1.0/+2.8/+5.4%. RSX-thread savings turn into fps at ~20%.
+- The paused fight (same ~880 draws, no game logic) runs 43 fps with the RSX thread 95% busy; the live fight does the
+  same ~22 ms of RSX work a frame in 26 ms.
+- The frame, from the RSX thread's flip: the draw-request thread (NU::Draw::RequestManager) turns the frame into
+  RSX commands in the first ~8 ms; the RSX thread draws until ~22 ms and then waits for the next frame; the main
+  thread polls a SPURS event flag (a 16-bit mask, `usleep(100)` between tries, code at 0x2167b8) at 6-12 ms, runs,
+  and from ~19 ms waits on an event queue. A SPURS kernel (SPU) sends that event ~25 ms after the flip; 0.13 ms later
+  the main thread signals the draw-request thread (the condition both share), and the next flip follows ~1 ms after
+  the SPU event. The frame is paced by the SPU jobs, not by the RSX or the PPU.
+- The SPU threads ran at Tekken's custom config's limit (Max SPURS Threads 4) most of the time: exactly 4 running in
+  72% of the samples. Live A/B (cfg, 4 rounds): 6 threads vs 4 +3.4% fps (38.77 vs 37.48, medians 38.8 vs 37.8);
+  5 vs 6 +0.6% (noise). The game settings' "3 and 6 measured slower" was measured at v02.38, when the RSX thread
+  was 97% busy - the limit has moved since.
+- Precise sleeps (`precise-sleep on`) change nothing in the fight (39.35 vs 39.41 fps): the polls aren't what's late.
+- SPU threads above the PPU threads are a trap: `prio SPU 650` (meant as "unchanged") put the SPURS kernels above the
+  main and RSX threads (700) and the fight fell to ~29 fps; 640 nearly stopped it (6 fps, the perf monitor at 700 starved
+  for minutes). Back at 700 it recovered at once.
 
 ## Which PS4 (v02.35+)
 
