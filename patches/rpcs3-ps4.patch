@@ -958,6 +958,51 @@ index 266c527f3..d6aad4292 100644
  public:
  	EDATADecrypter(fs::file&& input, u128 dec_key = {}, std::string file_name = {}, bool is_key_final = true) noexcept
  		: m_edata_file(std::move(input))
+diff --git a/rpcs3/Emu/Audio/audio_resampler.cpp b/rpcs3/Emu/Audio/audio_resampler.cpp
+index 108c63e66..e6dce5ed1 100644
+--- a/rpcs3/Emu/Audio/audio_resampler.cpp
++++ b/rpcs3/Emu/Audio/audio_resampler.cpp
+@@ -2,6 +2,11 @@
+ #include "Emu/Audio/audio_resampler.h"
+ #include <algorithm>
+ 
++#ifdef __ORBIS__
++#include <atomic>
++extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp: bit 4 = audio-no-aa-filter off (v02.63)
++#endif
++
+ audio_resampler::audio_resampler()
+ {
+ 	// Improved quality settings for better audio output
+@@ -32,6 +37,16 @@ f64 audio_resampler::set_tempo(f64 new_tempo)
+ 
+ void audio_resampler::put_samples(const f32* buf, u32 sample_cnt)
+ {
++#ifdef __ORBIS__
++	// v02.63 ("audio-no-aa-filter"): RPCS3 only changes the tempo, the rate stays 1 - SoundTouch's anti-alias filter
++	// then passes everything up to Nyquist, a 64-tap FIR over every sample for nothing (most of the cellAudio
++	// thread's work on a PS4: FIRFilter::evaluateFilterMulti, v02.62 profile). Off with the switch on.
++	if (const int want = (g_ps4_rsx_off2.load(std::memory_order_relaxed) & 4u) ? 1 : 0; want != m_ps4_aa_filter)
++	{
++		m_ps4_aa_filter = want;
++		resampler.setSetting(SETTING_USE_AA_FILTER, want);
++	}
++#endif
+ 	resampler.putSamples(buf, sample_cnt);
+ }
+ 
+diff --git a/rpcs3/Emu/Audio/audio_resampler.h b/rpcs3/Emu/Audio/audio_resampler.h
+index 56630df74..84ed9bbcb 100644
+--- a/rpcs3/Emu/Audio/audio_resampler.h
++++ b/rpcs3/Emu/Audio/audio_resampler.h
+@@ -35,4 +35,7 @@ public:
+ 
+ private:
+ 	soundtouch::SoundTouch resampler{};
++#ifdef __ORBIS__
++	int m_ps4_aa_filter = 1; // v02.63 ("audio-no-aa-filter"): SoundTouch's anti-alias filter as set now
++#endif
+ };
 diff --git a/rpcs3/Emu/CMakeLists.txt b/rpcs3/Emu/CMakeLists.txt
 index 018e9d11b..8a105ad17 100644
 --- a/rpcs3/Emu/CMakeLists.txt
@@ -17089,10 +17134,10 @@ index 000000000..edf35ec35
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..03a54ea94
+index 000000000..481e4c6cb
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2995 @@
+@@ -0,0 +1,3002 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -17559,6 +17604,7 @@ index 000000000..03a54ea94
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
++	{"audio-no-aa-filter", 17179869184ull, "time stretching without SoundTouch's anti-alias filter: the rate never changes (only the tempo), so the filter passed everything and only cost CPU on the cellAudio thread (audio_resampler.cpp)"},
 +	{"vertex-offload-small", 8589934592ull, "vertex data copies from 256 bytes on done by the RSX offloader instead of only those over 3584 bytes, off the RSX thread (RSXOffload.cpp)"},
 +	{"texture-memo-full", 4294967296ull, "texture memo: a texture's whole setup remembered with its lookup - format, view and sampler - so a draw that binds it again skips the sampler's parameters and the sampler cache (VKDraw.cpp)"},
 +};
@@ -17589,7 +17635,9 @@ index 000000000..03a54ea94
 +{
 +	cfg::_base* cur = &g_cfg;
 +
-+	for (const std::string& part : fmt::split(path, {"/"}))
++	// v02.63: a name may hold a "/" itself ("Input/Output"): at each level the child whose whole name starts the
++	// rest of the path, followed by "/" or the end
++	while (!path.empty())
 +	{
 +		if (cur->get_type() != cfg::type::node)
 +		{
@@ -17597,13 +17645,16 @@ index 000000000..03a54ea94
 +		}
 +
 +		cfg::_base* next = nullptr;
++		usz used = 0;
 +
 +		for (cfg::_base* child : static_cast<cfg::node*>(cur)->get_nodes())
 +		{
-+			if (child->get_name() == part)
++			const std::string& name = child->get_name();
++
++			if (name.size() > used && path.starts_with(name) && (path.size() == name.size() || path[name.size()] == '/'))
 +			{
 +				next = child;
-+				break;
++				used = name.size();
 +			}
 +		}
 +
@@ -17613,6 +17664,7 @@ index 000000000..03a54ea94
 +		}
 +
 +		cur = next;
++		path.remove_prefix(std::min(path.size(), used + 1));
 +	}
 +
 +	return cur;

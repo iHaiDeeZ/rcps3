@@ -45,6 +45,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
 | `probe [s] [us] [all]` | what the RSX thread, the PPU threads and the SPU threads do at the same moments, sampled on the console at a high priority every ~us (default 10 s, 1000 us, jittered; `all` = every PPU thread, else the ones a frame may wait on) -> `/data/rpcs3/probe.txt`; read it with `tools/probe.py` (v02.59+). From v02.60 it also logs every PPU thread lv2 wakes: who woke it and from which object |
 | `peek <addr> [bytes]` | guest memory as big-endian words (default 256 bytes), e.g. the code a thread waits in (v02.60+) |
+| `repeat on\|off` | draw-stream repeat statistics, an "rsx repeat:" line every 5 s while on (v02.62+): per draw, whether its register writes, its vertex and index data and its fragment program's code are the same as the same draw of the frame before. Costs fps while on (it hashes all vertex data on the RSX thread) |
 
 PS4 optimization switches added in v02.37 (`opt <name> on|off`, `ab <name>`): `fifo-fast-read` (a
 packet's first argument read with its header when it is in the same IO page and before a PUT value
@@ -285,6 +286,27 @@ them.
 Tekken Tag Tournament 2 (BLUS31002, practice fight, .90, v02.61): Max SPURS Threads 5 vs 4 -3.3% fps (37.06 vs 38.34,
 medians 37.0 vs 38.4, 5 rounds) - its fight is paced by the PPU main thread (81% busy, RSX thread 55%), so an extra SPU
 thread only takes CPU from it. TTT2 keeps 4; the cap has to be tuned per game.
+
+v02.62: `repeat` - how much of the draw stream repeats from frame to frame (Tekken 6, .90). Menu (580 draws): the same
+as the same draw of the frame before - commands 28%, vertex+index data 43%, fragment code 71%, all three 23%. Lightning
+Storm fight (850 draws): commands 17%, data 24%, fragment code 59%, all three 7% (8% anywhere in the frame before; 0.3 of
+5.8 MiB of vertex data a frame). The game changes nearly every draw every frame: a cache that replays translated draws
+has nothing to work with.
+
+The same session's survey of the fight (v02.62, Max SPURS Threads 5, 39.4 fps):
+
+- GPU 19% busy at the PS3's 1280x720. Resolution Scale 150 (1920x1080 inside, 1:1 on a 1080p TV; custom config, needs
+  a game restart): 38.95 vs 39.37 fps (within session drift), GPU 27%, video memory 181 -> 219 MiB, picture clearly
+  sharper, no glitches seen. sceGnmSubmitCommandBuffers (offloader thread, 2 a frame) 1.08 -> 2.56 ms a call.
+- Threads (busy %): rsx 86, main 68, six SPURS kernels ~61 each, NU::Draw 28, RSX Offloader 22 (memcpy 8.5%, submits
+  ~7%), RSX Recorder 13 (radv 11%), Pad Thread 7, cellAudio 5, bnus 4: ~590% of 700%.
+- cellAudio: most of its work was SoundTouch's anti-alias FIR (FIRFilter::evaluateFilterMulti - RPCS3 builds SoundTouch
+  with USE_MULTICH_ALWAYS, so stereo takes the generic loop). RPCS3 only changes the tempo, never the rate: the filter
+  passes everything. v02.63: `audio-no-aa-filter` (on) turns it off.
+- Pad Thread: 7% of a core at priority 600 (above the emulation), polling every 1 ms ("Input/Output/Pad handler sleep
+  (microseconds)"; v02.63's `cfg` can address that section).
+- The build is -O3 -march=btver2 without LTO; the heap and guest memory use 2 MiB pages where aligned, JIT code lives
+  in system flexible memory in small pages.
 
 ## Which PS4 (v02.35+)
 
