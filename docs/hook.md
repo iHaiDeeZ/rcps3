@@ -260,6 +260,15 @@ What the Tekken 6 fight waits on (base PS4, Lightning Storm, ~38.5 fps = 26 ms a
 - SPU threads above the PPU threads are a trap: `prio SPU 650` (meant as "unchanged") put the SPURS kernels above the
   main and RSX threads (700) and the fight fell to ~29 fps; 640 nearly stopped it (6 fps, the perf monitor at 700 starved
   for minutes). Back at 700 it recovered at once.
+- With Max SPURS Threads 5 (Tekken's config since then): the SPU event comes ~22.9 ms after the flip (was ~25.2), 5
+  kernels run half the time, and the RSX thread is the limit again (busy 94.6%, 25.4 ms a frame - it now shares the
+  7 cores with one more SPU thread). `rsx-skip` with 5 threads: 10/25/50% of the draws skipped +2.6/+5.3/+14%, all
+  +20% (45.5 fps) - RSX savings pay about twice what they did with 4 threads.
+- Where SPU job time goes (profiler, 6 kernels averaged; ~33% of their samples idle or held back by the thread limit):
+  88% of the busy time is the game's recompiled SPU code (the hottest function, LS 0x04ff0, alone ~14%; the top
+  three ~29%), ~9% RPCS3's DMA (do_dma_transfer 3.4% of all samples, list transfers 1.0, memcpy 0.9, MFC commands
+  0.7), ~1.4% recompiled helpers. The SPURS kernels' idle back-off (SPUThread.cpp, `wait_for(200)`) never runs here:
+  it counts SPU code being compiled (`g_spu_work_count`), not busy SPUs.
 
 ## Which PS4 (v02.35+)
 
