@@ -282,6 +282,10 @@ the Lightning Storm fight, RSX time per draw -0.5% / -0.6%, fps flat (menu 50.9,
 copies weren't most of the vertex upload part: what remains (~3.1 ms a frame in the fight) is the per-draw work around
 them.
 
+Tekken Tag Tournament 2 (BLUS31002, practice fight, .90, v02.61): Max SPURS Threads 5 vs 4 -3.3% fps (37.06 vs 38.34,
+medians 37.0 vs 38.4, 5 rounds) - its fight is paced by the PPU main thread (81% busy, RSX thread 55%), so an extra SPU
+thread only takes CPU from it. TTT2 keeps 4; the cap has to be tuned per game.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
