@@ -276,6 +276,12 @@ What the Tekken 6 fight waits on (base PS4, Lightning Storm, ~38.5 fps = 26 ms a
   started doesn't matter (a home-screen start measured the same way: 39.2, remote `boot-direct` restarts 39.1-39.45).
   Compare settings within one session (live A/B), or over several boots each.
 
+v02.61: `vertex-offload-small` (on) - vertex data copies from 256 bytes on go to the RSX offloader thread (upstream only
+over 3584 bytes). Measured (.90, Max SPURS Threads 5): vertex upload part -0.17 ms a frame in the menu and -0.20 ms in
+the Lightning Storm fight, RSX time per draw -0.5% / -0.6%, fps flat (menu 50.9, fight 39.51 vs 39.48, 5 rounds). The
+copies weren't most of the vertex upload part: what remains (~3.1 ms a frame in the fight) is the per-draw work around
+them.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
