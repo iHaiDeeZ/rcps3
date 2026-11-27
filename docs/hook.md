@@ -144,6 +144,18 @@ v02.50/51: `fifo-fast-resume` - after the fast path the normal path takes nothin
 limit, the arguments left of a packet as before, otherwise only the command it stopped at; `texture-memo-big` - 1024
 texture memo slots instead of 128. `allocs on|off`, `allocs [n]` (v02.51): the RSX thread's heap allocations per
 second and the call sites with the most (addresses relative to .text; scratchpad `allocsyms.py` names them).
+Measured (v02.51, .90): menu `fifo-fast-resume` RSX time per draw -1.1% (normal-path packets 2493 -> 1380 a frame),
+`texture-memo-big` no change (its misses became "stale": textures used once between two invalidations); fight on
+Lightning Storm (38.2 fps, RSX thread ~89%) `fifo-fast-resume` +0.2% fps (-0.4% per draw), `texture-memo-big` +0.1%
+(-0.4%). `allocs` in the menu: 10,800 RSX-thread allocations a second, ~7,000 of them offloader jobs (each vertex copy
+handed to the RSX Offloader allocated a queue node, freed by the offloader into the RSX thread's heap arena).
+
+v02.52: `offload-ring` - offloader jobs through a ring of 1024 preallocated slots instead of the allocating queue;
+`fifo-fast-put` - the FIFO fast path reads PUT again itself at the last PUT it read (it stopped there ~1400 times a
+frame in the menu, each time handing a command to the normal path); `texture-memo-keep` - the texture memo is no
+longer forgotten when samplers are marked dirty with the texture cache unchanged (the frame's end): a remembered
+texture is used only while the cache's update tag is unchanged, and everything that could make it wrong (new
+sections, invalidations including memory drawn to as a render target, flushes, blits) moves that tag.
 
 ## Which PS4 (v02.35+)
 

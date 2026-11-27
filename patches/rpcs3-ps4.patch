@@ -5589,10 +5589,10 @@ index 942bb7ebf..c7394085d 100644
  		{
  			return m_texture_upload_calls_this_frame;
 diff --git a/rpcs3/Emu/RSX/Core/RSXDisplay.h b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-index 6a04374e1..d03bb74a1 100644
+index 6a04374e1..5f8f98130 100644
 --- a/rpcs3/Emu/RSX/Core/RSXDisplay.h
 +++ b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-@@ -64,9 +64,87 @@ namespace rsx
+@@ -64,9 +64,88 @@ namespace rsx
  		u32 program_cache_lookups_total;
  		u32 program_cache_lookups_ellided;
  
@@ -5621,6 +5621,7 @@ index 6a04374e1..d03bb74a1 100644
 +		u32 ps4_fifo_fast_packets;
 +		u32 ps4_fifo_slow_packets;
 +		u32 ps4_fifo_stop[10];
++		u32 ps4_fifo_put_reads; // v02.52: PUT read again by the fast path, with more to run
 +
 +		// PS4 (rpcs3, v02.47): the draw path's parts (us, timed frames only), for the "rsx draw:" line - indices
 +		// in ps4_draw_part (VKDraw.cpp, ps4/ps4_main.cpp)
@@ -6548,7 +6549,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..067e758e7 100644
+index bc04cb611..5fdf20310 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -6948,7 +6949,7 @@ index bc04cb611..067e758e7 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1109,1055 @@ namespace rsx
+@@ -930,6 +1109,1073 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -7036,6 +7037,11 @@ index bc04cb611..067e758e7 100644
 +		// v02.49: why this call stopped (statistics, "rsx fifo:" line)
 +		u32 why = ps4_fifo_stop_max;
 +
++		// v02.52 ("fifo-fast-put", bit 16777216): at the last PUT read, read it again here (as the normal path does) and go
++		// on if the game has written more - the fast path stopped at PUT ~1400 times a frame in the Tekken 6 menu (v02.51),
++		// each time handing one command to the normal path
++		const bool fast_put = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 16777216);
++
 +		for (; done < max_packets; done++)
 +		{
 +			if (f.m_remaining_commands || f.m_memwatch_addr)
@@ -7048,8 +7054,21 @@ index bc04cb611..067e758e7 100644
 +
 +			if (!ps4_put_known(f.m_put_seen, pos))
 +			{
-+				why = ps4_fifo_stop_put;
-+				break;
++				if (!fast_put)
++				{
++					why = ps4_fifo_stop_put;
++					break;
++				}
++
++				f.m_put_seen = f.read_put();
++
++				if (!ps4_put_known(f.m_put_seen, pos))
++				{
++					why = ps4_fifo_stop_put;
++					break;
++				}
++
++				m_frame_stats.ps4_fifo_put_reads++;
 +			}
 +
 +			const u32 ea = f.m_iotable->get_addr(pos);
@@ -8057,11 +8076,15 @@ index 007b71d99..db425bdf5 100644
  	}
  }
 diff --git a/rpcs3/Emu/RSX/RSXOffload.cpp b/rpcs3/Emu/RSX/RSXOffload.cpp
-index 9c711e552..333cc74bc 100644
+index 9c711e552..7005e62ba 100644
 --- a/rpcs3/Emu/RSX/RSXOffload.cpp
 +++ b/rpcs3/Emu/RSX/RSXOffload.cpp
-@@ -11,6 +11,11 @@
+@@ -9,8 +9,15 @@
+ #include "Utilities/lockless.h"
+ 
  #include <thread>
++#include <memory>
++#include <new>
  #include "util/asm.hpp"
  
 +#ifdef __ORBIS__
@@ -8072,7 +8095,7 @@ index 9c711e552..333cc74bc 100644
  namespace rsx
  {
  	struct dma_manager::offload_thread
-@@ -20,6 +25,31 @@ namespace rsx
+@@ -20,8 +27,160 @@ namespace rsx
  		atomic_t<u64> m_processed_count = 0;
  		transport_packet* m_current_job = nullptr;
  
@@ -8083,14 +8106,111 @@ index 9c711e552..333cc74bc 100644
 +		bool m_had_work = false; // jobs since the offloader last went idle
 +		u64 m_idle_since = 0;
 +
++		// PS4 (rpcs3, v02.52, "offload-ring" bit 67108864): the jobs in a ring of preallocated slots - written under a
++		// small lock (nearly always by the RSX thread; a queue submit or memory flush may come from another thread),
++		// read by the offloader - instead of lf_queue, whose push allocated a node for every job: the RSX thread's
++		// most frequent allocation (~7000 a second in the Tekken 6 menu, vertex copies: hook "allocs", v02.51), and the
++		// offloader then freed each node into the RSX thread's heap arena (both threads taking its lock). Jobs stay in
++		// order across a switch of the two ways: the first push the other way waits until the old way's jobs are done
++		static constexpr u32 c_ring_slots = 1024;
++
++		struct ring_slot
++		{
++			alignas(transport_packet) unsigned char bytes[sizeof(transport_packet)];
++		};
++
++		std::unique_ptr<ring_slot[]> m_ring{new ring_slot[c_ring_slots]};
++		atomic_t<u32> m_ring_head{0}; // jobs written
++		u8 m_ring_pad[60]{};          // (head and tail on their own cache lines: the two threads write them)
++		atomic_t<u32> m_ring_tail{0}; // jobs done (offloader)
++		std::atomic_flag m_push_lock = ATOMIC_FLAG_INIT;
++		bool m_ring_used = false;                  // where the last job went (under the push lock)
++		u64 m_queue_pushed = 0;                    // jobs pushed to lf_queue (under the push lock)
++		atomic_t<u64> m_queue_done{0};             // ... of them done (offloader)
++
++		transport_packet* ring_job(u32 index)
++		{
++			return std::launder(reinterpret_cast<transport_packet*>(m_ring[index % c_ring_slots].bytes));
++		}
++
++		bool ring_empty() const
++		{
++			return m_ring_head.load() == m_ring_tail.load();
++		}
++
++		~offload_thread()
++		{
++			// jobs left when the emulation stopped
++			for (u32 tail = m_ring_tail.raw(); tail != m_ring_head.raw(); tail++)
++			{
++				ring_job(tail)->~transport_packet();
++			}
++		}
++
 +		template <typename... Args>
 +		void ps4_push(Args&&... args)
 +		{
-+			m_work_queue.push<false>(std::forward<Args>(args)...);
++			const u32 off = g_ps4_rsx_off.load(std::memory_order_relaxed);
++			const bool ring = !(off & 67108864);
 +
-+			if (m_asleep.load() || (g_ps4_rsx_off.load(std::memory_order_relaxed) & 8))
++			while (m_push_lock.test_and_set(std::memory_order_acquire))
 +			{
-+				m_work_queue.notify(true);
++				utils::pause();
++			}
++
++			if (ring != m_ring_used) [[unlikely]]
++			{
++				// The old way's jobs first (waits on them only: other threads' counted jobs may wait for this lock)
++				while ((ring ? m_queue_done.load() != m_queue_pushed : !ring_empty()) && m_processed_count.load() != umax &&
++					thread_ctrl::state() != thread_state::aborting)
++				{
++					m_work_queue.notify(true);
++					m_ring_head.notify_one();
++					std::this_thread::yield();
++				}
++
++				m_ring_used = ring;
++			}
++
++			if (!ring)
++			{
++				m_queue_pushed++;
++				m_work_queue.push<false>(std::forward<Args>(args)...);
++				m_push_lock.clear(std::memory_order_release);
++
++				if (m_asleep.load() || (off & 8))
++				{
++					m_work_queue.notify(true);
++				}
++
++				return;
++			}
++
++			const u32 head = m_ring_head.raw();
++
++			while (head - m_ring_tail.load() >= c_ring_slots) [[unlikely]]
++			{
++				if (m_processed_count.load() == umax)
++				{
++					// The offloader has ended (the emulation stops): nothing runs jobs any more
++					m_push_lock.clear(std::memory_order_release);
++					return;
++				}
++
++				// Full: the offloader is that many jobs behind
++				m_ring_head.notify_one();
++				std::this_thread::yield();
++			}
++
++			new (m_ring[head % c_ring_slots].bytes) transport_packet(std::forward<Args>(args)...);
++
++			// (a full barrier: the offloader sets m_asleep, then looks at the head)
++			m_ring_head.store(head + 1);
++			m_push_lock.clear(std::memory_order_release);
++
++			if (m_asleep.load() || (off & 8))
++			{
++				m_ring_head.notify_one();
 +			}
 +		}
 +#else
@@ -8103,8 +8223,40 @@ index 9c711e552..333cc74bc 100644
 +
  		thread_base* current_thread_ = nullptr;
  
++		void run_job(transport_packet& job)
++		{
++			switch (job.type)
++			{
++			case raw_copy:
++			{
++				const u32 vm_addr = vm::try_get_addr(job.src).first;
++				rsx::reservation_lock<true, 1> rsx_lock(vm_addr, job.length, g_cfg.video.strict_rendering_mode && vm_addr);
++				std::memcpy(job.dst, job.src, job.length);
++				break;
++			}
++			case vector_copy:
++			{
++				std::memcpy(job.dst, job.opt_storage.data(), job.length);
++				break;
++			}
++			case index_emulate:
++			{
++				write_index_array_for_non_indexed_non_native_primitive_to_buffer(static_cast<char*>(job.dst), static_cast<rsx::primitive_type>(job.aux_param0), job.length);
++				break;
++			}
++			case callback:
++			{
++				rsx::get_current_renderer()->renderctl(job.aux_param0, job.src);
++				break;
++			}
++			default: fmt::throw_exception("Unreachable");
++			}
++		}
++
  		void operator ()()
-@@ -33,6 +63,14 @@ namespace rsx
+ 		{
+ 			if (!g_cfg.video.multithreaded_rsx)
+@@ -33,6 +192,14 @@ namespace rsx
  			current_thread_ = thread_ctrl::get_current();
  			ensure(current_thread_);
  
@@ -8119,7 +8271,7 @@ index 9c711e552..333cc74bc 100644
  			if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  			{
  				thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -43,6 +81,9 @@ namespace rsx
+@@ -43,43 +210,99 @@ namespace rsx
  				for (auto&& job : m_work_queue.pop_all())
  				{
  					m_current_job = &job;
@@ -8127,9 +8279,58 @@ index 9c711e552..333cc74bc 100644
 +					m_had_work = true;
 +#endif
  
- 					switch (job.type)
- 					{
-@@ -79,7 +120,57 @@ namespace rsx
+-					switch (job.type)
+-					{
+-					case raw_copy:
+-					{
+-						const u32 vm_addr = vm::try_get_addr(job.src).first;
+-						rsx::reservation_lock<true, 1> rsx_lock(vm_addr, job.length, g_cfg.video.strict_rendering_mode && vm_addr);
+-						std::memcpy(job.dst, job.src, job.length);
+-						break;
+-					}
+-					case vector_copy:
+-					{
+-						std::memcpy(job.dst, job.opt_storage.data(), job.length);
+-						break;
+-					}
+-					case index_emulate:
+-					{
+-						write_index_array_for_non_indexed_non_native_primitive_to_buffer(static_cast<char*>(job.dst), static_cast<rsx::primitive_type>(job.aux_param0), job.length);
+-						break;
+-					}
+-					case callback:
+-					{
+-						rsx::get_current_renderer()->renderctl(job.aux_param0, job.src);
+-						break;
+-					}
+-					default: fmt::throw_exception("Unreachable");
+-					}
++					run_job(job);
++
++#ifdef __ORBIS__
++					m_queue_done.release(m_queue_done + 1);
++#endif
++					m_processed_count.release(m_processed_count + 1);
++				}
+ 
++#ifdef __ORBIS__
++				// v02.52: the ring's jobs (the head read again after each: more may have come in)
++				for (u32 tail = m_ring_tail.raw(); tail != m_ring_head.load();)
++				{
++					transport_packet* job = ring_job(tail);
++					m_current_job = job;
++					m_had_work = true;
++
++					run_job(*job);
++
++					job->~transport_packet();
++					m_ring_tail.release(++tail);
+ 					m_processed_count.release(m_processed_count + 1);
+ 				}
++#endif
+ 
+ 				m_current_job = nullptr;
+ 
  				if (m_enqueued_count.load() == m_processed_count.load())
  				{
  					m_processed_count.notify_all();
@@ -8153,7 +8354,7 @@ index 9c711e552..333cc74bc 100644
 +						m_idle_since = get_system_time();
 +					}
 +
-+					for (u32 i = 0; !(more = m_work_queue.get_wait_atomic().load() != 0); i++)
++					for (u32 i = 0; !(more = m_work_queue.get_wait_atomic().load() != 0 || !ring_empty()); i++)
 +					{
 +						if (!poll ? i >= 256 : (i % 64 == 0 && get_system_time() - m_idle_since >= 2000))
 +						{
@@ -8174,9 +8375,18 @@ index 9c711e552..333cc74bc 100644
 +					{
 +						m_asleep = true;
 +
-+						if (!m_work_queue)
++						// (asleep set before looking: a push after this look sees it and wakes this thread)
++						if (!m_work_queue && ring_empty())
 +						{
-+							thread_ctrl::wait_on(m_work_queue.get_wait_atomic(), 0, 1000);
++							// on the way the jobs come now (a switch while asleep: the 1 ms timeout)
++							if (!(g_ps4_rsx_off.load(std::memory_order_relaxed) & 67108864))
++							{
++								thread_ctrl::wait_on(m_ring_head, m_ring_tail.raw(), 1000);
++							}
++							else
++							{
++								thread_ctrl::wait_on(m_work_queue.get_wait_atomic(), 0, 1000);
++							}
 +						}
 +
 +						m_asleep = false;
@@ -8187,7 +8397,7 @@ index 9c711e552..333cc74bc 100644
  				}
  			}
  
-@@ -106,7 +197,7 @@ namespace rsx
+@@ -106,7 +329,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8196,7 +8406,7 @@ index 9c711e552..333cc74bc 100644
  		}
  	}
  
-@@ -121,7 +212,7 @@ namespace rsx
+@@ -121,7 +344,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8205,7 +8415,7 @@ index 9c711e552..333cc74bc 100644
  		}
  	}
  
-@@ -136,7 +227,7 @@ namespace rsx
+@@ -136,7 +359,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8214,7 +8424,7 @@ index 9c711e552..333cc74bc 100644
  		}
  	}
  
-@@ -146,7 +237,7 @@ namespace rsx
+@@ -146,7 +369,7 @@ namespace rsx
  		ensure(g_cfg.video.multithreaded_rsx);
  
  		m_thread->m_enqueued_count++;
@@ -8998,10 +9208,10 @@ index 72c0fee56..fe513d735 100644
  
  	struct submit_packet
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-index 0f387462b..24f7ba7d1 100644
+index 0f387462b..969f5e502 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-@@ -9,6 +9,79 @@
+@@ -9,6 +9,80 @@
  #include "vkutils/chip_class.h"
  #include <vulkan/vulkan_core.h>
  
@@ -9045,6 +9255,7 @@ index 0f387462b..24f7ba7d1 100644
 +		u32 epoch = 1;
 +		u32 pressure_seen = 0;
 +		u64 tag_at_invalidation = 0; // v02.49: the texture cache's update tag at the last invalidation (statistics)
++		const void* owner = nullptr; // v02.52: the texture cache the entries came from
 +
 +		static u32 slot_of(const std::array<u32, 9>& key, u32 slots)
 +		{
@@ -9081,7 +9292,7 @@ index 0f387462b..24f7ba7d1 100644
  namespace vk
  {
  	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
-@@ -203,7 +276,7 @@ void VKGSRender::update_draw_state()
+@@ -203,7 +277,7 @@ void VKGSRender::update_draw_state()
  	if (!(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state))
  	{
  		// Dynamic state already set
@@ -9090,7 +9301,7 @@ index 0f387462b..24f7ba7d1 100644
  		return;
  	}
  
-@@ -263,7 +336,7 @@ void VKGSRender::update_draw_state()
+@@ -263,7 +337,7 @@ void VKGSRender::update_draw_state()
  
  	m_current_command_buffer->flags &= ~vk::command_buffer::cb_reload_dynamic_state;
  	m_graphics_state.clear(rsx::pipeline_state::polygon_offset_state_dirty | rsx::pipeline_state::depth_bounds_state_dirty);
@@ -9099,7 +9310,7 @@ index 0f387462b..24f7ba7d1 100644
  }
  
  void VKGSRender::load_texture_env()
-@@ -290,6 +363,30 @@ void VKGSRender::load_texture_env()
+@@ -290,6 +364,43 @@ void VKGSRender::load_texture_env()
  
  	std::lock_guard lock(m_sampler_mutex);
  
@@ -9111,26 +9322,39 @@ index 0f387462b..24f7ba7d1 100644
 +	const u32 memo_slots = (opts_off & 8388608) ? 128u : 1024u;
 +	auto& memo = s_ps4_texture_memo;
 +
-+	if (m_samplers_dirty || g_ps4_vram_pressure_events != memo.pressure_seen || !memo_on)
++	// v02.52 ("texture-memo-keep", bit 33554432): samplers marked dirty no longer forget the remembered textures by
++	// themselves. A remembered texture is used only while the texture cache's update tag is still the one it was found
++	// with, and what could make it wrong moves that tag: a new section, an invalidation (also of memory then drawn to as
++	// a render target: committed to the texture cache), a flush, a blit. The rest of what marks samplers dirty - the
++	// frame's end (it frees only sections already invalidated), the surface cache - changes no plain texture; the
++	// Tekken 6 menu forgot everything twice a frame, once with the texture cache unchanged (v02.51: 143 lookups a frame
++	// found their texture remembered from before). Memory evicted for video memory, or another texture cache, still
++	// forgets everything
++	const bool keep = !(opts_off & 33554432);
++	const bool forget = !memo_on || g_ps4_vram_pressure_events != memo.pressure_seen || memo.owner != &m_texture_cache ||
++		(m_samplers_dirty && !keep);
++
++	if (forget)
 +	{
 +		memo.epoch++;
 +		memo.pressure_seen = g_ps4_vram_pressure_events;
++		memo.owner = &m_texture_cache;
++	}
 +
-+		if (memo_on)
-+		{
-+			// v02.49: how often, and how often with nothing changed in the texture cache since the last time
-+			const u64 tag = m_texture_cache.get_cache_update_tag();
-+			m_frame_stats.ps4_tex_memo[rsx::ps4_tex_memo_invalidations]++;
-+			m_frame_stats.ps4_tex_memo[rsx::ps4_tex_memo_inval_same] += tag == memo.tag_at_invalidation;
-+			memo.tag_at_invalidation = tag;
-+		}
++	if (memo_on && (forget || m_samplers_dirty))
++	{
++		// v02.49: how often, and how often with nothing changed in the texture cache since the last time
++		const u64 tag = m_texture_cache.get_cache_update_tag();
++		m_frame_stats.ps4_tex_memo[rsx::ps4_tex_memo_invalidations]++;
++		m_frame_stats.ps4_tex_memo[rsx::ps4_tex_memo_inval_same] += tag == memo.tag_at_invalidation;
++		memo.tag_at_invalidation = tag;
 +	}
 +#endif
 +
  	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
  	{
  		if (!(textures_ref & 1))
-@@ -322,7 +419,46 @@ void VKGSRender::load_texture_env()
+@@ -322,7 +433,46 @@ void VKGSRender::load_texture_env()
  			continue;
  		}
  
@@ -9177,7 +9401,7 @@ index 0f387462b..24f7ba7d1 100644
  		if (!sampler_state->validate())
  		{
  			continue;
-@@ -1023,7 +1159,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1023,7 +1173,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
  		return;
  	}
  
@@ -9186,7 +9410,7 @@ index 0f387462b..24f7ba7d1 100644
  
  	// Faults are allowed during vertex upload. Ensure consistent CB state after uploads.
  	// Queries are spawned and closed outside render pass scope for consistency reasons.
-@@ -1152,7 +1288,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1152,7 +1302,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
  	}
  
  	// Bind the new set of descriptors for use with this draw call
@@ -9195,7 +9419,7 @@ index 0f387462b..24f7ba7d1 100644
  
  	if (!upload_info.index_info)
  	{
-@@ -1233,11 +1369,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1233,11 +1383,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
  		}
  	}
  
@@ -9212,7 +9436,7 @@ index 0f387462b..24f7ba7d1 100644
  	// Save shader state now before prefetch and loading happens
  	m_interpreter_state = (m_graphics_state.load() & rsx::pipeline_state::invalidate_pipeline_bits);
  
-@@ -1247,6 +1387,7 @@ void VKGSRender::begin()
+@@ -1247,6 +1401,7 @@ void VKGSRender::begin()
  		swapchain_unavailable ||
  		cond_render_ctrl.disable_rendering())
  	{
@@ -9220,7 +9444,7 @@ index 0f387462b..24f7ba7d1 100644
  		return;
  	}
  
-@@ -1258,10 +1399,24 @@ void VKGSRender::begin()
+@@ -1258,10 +1413,24 @@ void VKGSRender::begin()
  		m_prev_program = m_program;
  		m_program = nullptr;
  	}
@@ -9245,7 +9469,7 @@ index 0f387462b..24f7ba7d1 100644
  	if (skip_current_frame || !m_graphics_state.test(rsx::rtt_config_valid) || swapchain_unavailable || cond_render_ctrl.disable_rendering())
  	{
  		execute_nop_draw();
-@@ -1290,10 +1445,10 @@ void VKGSRender::end()
+@@ -1290,10 +1459,10 @@ void VKGSRender::end()
  
  	analyse_current_rsx_pipeline();
  
@@ -9258,7 +9482,7 @@ index 0f387462b..24f7ba7d1 100644
  
  	if (!load_program())
  	{
-@@ -1305,9 +1460,81 @@ void VKGSRender::end()
+@@ -1305,9 +1474,81 @@ void VKGSRender::end()
  		return;
  	}
  
@@ -9341,7 +9565,7 @@ index 0f387462b..24f7ba7d1 100644
  
  	// Apply write memory barriers
  	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
-@@ -1337,7 +1564,7 @@ void VKGSRender::end()
+@@ -1337,7 +1578,7 @@ void VKGSRender::end()
  
  	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
  
@@ -9350,7 +9574,7 @@ index 0f387462b..24f7ba7d1 100644
  
  	// Now bind the shader resources. It is important that this takes place after the barriers so that we don't end up with stale descriptors
  	for (int retry = 0; retry < 3; ++retry)
-@@ -1373,7 +1600,7 @@ void VKGSRender::end()
+@@ -1373,7 +1614,7 @@ void VKGSRender::end()
  	}
  
  	m_texture_cache.release_uncached_temporary_subresources();
@@ -9359,7 +9583,7 @@ index 0f387462b..24f7ba7d1 100644
  
  	u32 sub_index = 0;               // RSX subdraw ID
  	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value
-@@ -1406,4 +1633,5 @@ void VKGSRender::end()
+@@ -1406,4 +1647,5 @@ void VKGSRender::end()
  	m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
  
  	rsx::thread::end();
@@ -15400,10 +15624,10 @@ index 000000000..0b1573556
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..66d38f676
+index 000000000..a8c1b13c1
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2813 @@
+@@ -0,0 +1,2817 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -15508,7 +15732,7 @@ index 000000000..66d38f676
 +		u64 draw_us[rsx::ps4_draw_parts]; // v02.47: the draw path's parts (timed frames)
 +		u64 vp_memo_same, fp_memo_same, fp_memo_new, fp_memo_changed; // v02.49
 +		u64 tex_memo[rsx::ps4_tex_memo_stats];
-+		u64 fifo_fast_calls, fifo_fast_packets, fifo_slow_packets;
++		u64 fifo_fast_calls, fifo_fast_packets, fifo_slow_packets, fifo_put_reads;
 +		u64 fifo_stop[rsx::ps4_fifo_stop_reasons];
 +	};
 +
@@ -15577,6 +15801,7 @@ index 000000000..66d38f676
 +	s_frames.fifo_fast_calls += stats.ps4_fifo_fast_calls;
 +	s_frames.fifo_fast_packets += stats.ps4_fifo_fast_packets;
 +	s_frames.fifo_slow_packets += stats.ps4_fifo_slow_packets;
++	s_frames.fifo_put_reads += stats.ps4_fifo_put_reads;
 +
 +	for (u32 i = 0; i < rsx::ps4_fifo_stop_reasons; i++)
 +	{
@@ -15733,6 +15958,9 @@ index 000000000..66d38f676
 +	{"fp-memo-big", 2097152, "fragment program memo: 1024 entries (256 sets of 4) instead of 256 (RSXThread.cpp)"},
 +	{"fifo-fast-resume", 4194304, "RSX FIFO: after the fast path, the normal path takes only the command it stopped at (nothing when it stopped at its packet limit) instead of up to 16 packets (RSXFIFO.cpp)"},
 +	{"texture-memo-big", 8388608, "texture memo: 1024 slots instead of 128 (VKDraw.cpp)"},
++	{"fifo-fast-put", 16777216, "RSX FIFO fast path: at the last PUT read it reads PUT again and goes on, instead of handing a command to the normal path (RSXFIFO.cpp)"},
++	{"texture-memo-keep", 33554432, "texture memo: kept while the texture cache is unchanged when samplers are marked dirty (the frame's end) (VKDraw.cpp)"},
++	{"offload-ring", 67108864, "RSX offloader jobs through a ring of preallocated slots instead of a queue that allocated a node per job (RSXOffload.cpp)"},
 +};
 +
 +extern "C" void ac_ps4_set_options(unsigned opts); // port/mesa/ac_ps4_drm.c
@@ -17593,8 +17821,8 @@ index 000000000..66d38f676
 +						// v02.49: the FIFO fast path, per frame - its calls and packets, what stopped each call, and the
 +						// packets the normal path took (RSXFIFO.cpp; RSXDisplay.h ps4_fifo_stop_reason)
 +						const auto& fs = w.fifo_stop;
-+						ps4_trace("rsx fifo: per frame fast path %.0f calls, %.0f packets; normal path %.0f packets | fast path stopped at: %.0f the most a call takes, %.0f jumps, %.0f calls, %.0f returns, %.0f NOPs, %.0f PUT, %.0f page or PUT edges, %.0f handlers, %.0f arguments left, %.0f other",
-+							w.fifo_fast_calls / f, w.fifo_fast_packets / f, w.fifo_slow_packets / f,
++						ps4_trace("rsx fifo: per frame fast path %.0f calls, %.0f packets, PUT read again %.0f times with more to run; normal path %.0f packets | fast path stopped at: %.0f the most a call takes, %.0f jumps, %.0f calls, %.0f returns, %.0f NOPs, %.0f PUT, %.0f page or PUT edges, %.0f handlers, %.0f arguments left, %.0f other",
++							w.fifo_fast_calls / f, w.fifo_fast_packets / f, w.fifo_put_reads / f, w.fifo_slow_packets / f,
 +							fs[rsx::ps4_fifo_stop_max] / f, fs[rsx::ps4_fifo_stop_jump] / f, fs[rsx::ps4_fifo_stop_call] / f,
 +							fs[rsx::ps4_fifo_stop_return] / f, fs[rsx::ps4_fifo_stop_nop] / f, fs[rsx::ps4_fifo_stop_put] / f,
 +							fs[rsx::ps4_fifo_stop_edge] / f, fs[rsx::ps4_fifo_stop_handler] / f, fs[rsx::ps4_fifo_stop_pending] / f,
