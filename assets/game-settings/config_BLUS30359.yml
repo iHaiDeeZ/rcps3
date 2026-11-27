@@ -7,4 +7,5 @@ Core:
   SPU Block Size: Mega
   SPU XFloat Accuracy: Relaxed
 Video:
+  Resolution Scale: 150
   Multithreaded RSX: true
