@@ -220,6 +220,18 @@ part 1.94 -> 1.61 ms a frame (menu), 2.71 -> 2.24 ms (fight); RSX time per draw 
 PPU main thread paces it) and -1.7% in the Lightning Storm fight, +0.4% fps there (median 38.2 vs 38.0, 5 rounds).
 The switch takes the last free bit of the 32-bit switch mask.
 
+v02.58: a second word of optimization switches (`opt` lists and switches them like the others). `texture-memo-full` -
+with a texture's lookup remembered, its whole setup is remembered too: the descriptor with its format and view (also
+the format-cast view made when the fragment program reads the unit without bx2) and its sampler, which the memo holds
+with a reference of its own. A draw binding the texture again takes all of it from memory instead of working out the
+sampler's parameters and looking the sampler up in the sampler cache. "rsx memo:" counts those ("with their whole
+setup"). Measured (.90): nearly every remembered texture now comes with its whole setup (365 of 365 a frame in the
+menu, 600 of 626 in the fight); the texture part of the draw path 1.62 -> 1.20 ms a frame (menu), 2.30 -> 1.69 ms
+(fight); RSX time per draw -2.0% in the menu (fps flat, PPU-paced) and -2.5% in the Lightning Storm fight, +0.5% fps
+there (38.58 vs 38.37, median 38.6 vs 38.4, 5 rounds). With v02.57 the fight's texture part went 2.71 -> 1.69 ms a
+frame (-1 ms), but its fps only ~+1%: the RSX thread is ~86% busy there and the frame waits on the PPU/SPU side for
+much of the rest, so RSX-thread savings now turn into fps at a fraction of their size.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
