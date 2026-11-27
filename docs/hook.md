@@ -105,6 +105,15 @@ threads, Disable Vertex Cache, submit-no-dma-sync, submit-done-throttle. sceGnmS
 ~444 us per call (same at the 4-draw title screen) on the offloader. The most an RSX speed-up can give
 Tekken 6 on a base PS4 is +8% in the menu and +19% in fights; past that the PPU/SPU side limits.
 
+v02.45/46: `fifo-thread on|off` (hook/remote; `/data/rpcs3/fifo-thread.txt` at game start; off by default) - the
+RSX thread split in two: an "RSX FIFO" thread reads the command stream (packets, jumps/calls/returns, PUT, IO
+addresses, semaphore acquires) into a 4 MiB ring and the RSX thread runs the methods from it, publishing GET
+itself; a "fifo thread:" line every 5 s. It renders correctly (v02.46; v02.45 stopped at the first wrap of the
+game's command ring), but on a base PS4 it is slower: Tekken 6 menu 47.1 vs 47.9 fps, Practice fight (~850
+draws) 33.8 vs 34.8 fps. The RSX thread does less (93% -> 87%), but its draw work gets ~5% slower per frame and
+the new thread takes ~33% of a core: with ~6 of the 7 cores busy, the extra thread and the ring passing between
+cores cost more than the FIFO decoding it removes. Kept as an experiment, off.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
