@@ -4305,7 +4305,7 @@ index c444e5e98..8cff1fbed 100644
  		addr.value = m_interp_magn ? m_ir->CreateZExt(m_interp_pc, get_type<u64>()) : get_pc_as_u64(m_pos);
  		addr = eval(((get_imm<u64>(op.i16, false) << 2) + addr) & (m_interp_magn ? 0x3fff0 : ~0xf));
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..02dae7ab6 100644
+index 9c8064979..d4fa58de8 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -4487,7 +4487,7 @@ index 9c8064979..02dae7ab6 100644
  				return true;
  			}
  		}
-@@ -3480,9 +3575,36 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3480,9 +3575,37 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  				vm::range_lock<128>(range_lock, addr, 128);
  				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
  				range_lock->release(0);
@@ -4498,11 +4498,12 @@ index 9c8064979..02dae7ab6 100644
 +			}
 +
 +#ifdef __ORBIS__
-+			// PS4 (rpcs3, v02.55, "spu-putllc-light", bit 1073741824, off by default while tried): several 16-byte parts changed and
++			// PS4 (rpcs3, v02.55, "spu-putllc-light", bit 1073741824; on by default from v02.56): several 16-byte parts changed and
 +			// reservations not accurate - the line written under this thread's range lock while the reservation's unique lock
 +			// (taken above) keeps other SPU and PPU reservation operations off it, instead of under vm::writer_lock, which stops
 +			// every running PPU thread until all have (a PPU plain store to the line in that moment is not excluded, as with one
-+			// changed part above)
++			// changed part above). Tekken 6 (base PS4, v02.55): ~5600 writer locks a second in a fight, ~5 us each to get;
++			// with this path the fight ran +1.1% fps, its menu +2.0% (the PPU main thread, which sets the menu's pace, no longer stopped)
 +			if (!g_cfg.core.spu_accurate_reservations && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 1073741824))
 +			{
 +				vm::range_lock<128>(range_lock, addr, 128);
@@ -4524,7 +4525,7 @@ index 9c8064979..02dae7ab6 100644
  			// Full lock (heavyweight)
  			// TODO: vm::check_addr
  			vm::writer_lock lock(addr, range_lock);
-@@ -4326,7 +4448,16 @@ bool spu_thread::process_mfc_cmd()
+@@ -4326,7 +4449,16 @@ bool spu_thread::process_mfc_cmd()
  						if ([&]() -> bool
  						{
  							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
@@ -4542,7 +4543,7 @@ index 9c8064979..02dae7ab6 100644
  							{
  								// Seemingly not
  								getllar_busy_waiting_switch = umax;
-@@ -4743,6 +4874,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +4875,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -4555,7 +4556,7 @@ index 9c8064979..02dae7ab6 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5970,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5971,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -16012,10 +16013,10 @@ index 000000000..76b1900a7
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..2ff01a451
+index 000000000..5eb402013
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2855 @@
+@@ -0,0 +1,2854 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -16299,9 +16300,8 @@ index 000000000..2ff01a451
 +extern std::atomic<u64> g_ps4_putllc[7];
 +extern std::atomic<u64> g_ps4_writer_locks[4][2];
 +
-+// (v02.55: "spu-putllc-light", 1073741824, starts off while it is tried - "opt spu-putllc-light on" through the hook)
-+std::atomic<u32> g_ps4_rsx_off{1073741824};
-+static std::atomic<u32> s_ps4_opt_user_off{1073741824}; // switched off one by one
++std::atomic<u32> g_ps4_rsx_off{0};
++static std::atomic<u32> s_ps4_opt_user_off{0}; // switched off one by one
 +
 +// "fifo-thread" (v02.45, Emu/RSX/RSXFIFO.cpp): the RSX thread split in two - the RSX FIFO thread reads the command
 +// stream, the RSX thread runs the methods. Off by default while it is tried: /data/rpcs3/fifo-thread.txt at game
@@ -16356,7 +16356,7 @@ index 000000000..2ff01a451
 +	{"texture-memo-keep", 33554432, "texture memo: kept while the texture cache is unchanged when samplers are marked dirty (the frame's end) (VKDraw.cpp)"},
 +	{"offload-ring", 67108864, "RSX offloader jobs through a ring of preallocated slots instead of a queue that allocated a node per job (RSXOffload.cpp)"},
 +	{"vp-write-range", 134217728, "a transform program write away from the current vertex program's instructions doesn't mark it changed (nv4097.cpp, RSXThread.cpp)"},
-+	{"spu-putllc-light", 1073741824, "SPU atomic stores changing several 16-byte parts: under the reservation and range locks instead of the writer lock that stops every running PPU thread (off by default while tried) (SPUThread.cpp)"},
++	{"spu-putllc-light", 1073741824, "SPU atomic stores changing several 16-byte parts: under the reservation and range locks instead of the writer lock that stops every running PPU thread (on by default from v02.56) (SPUThread.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +};

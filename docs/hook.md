@@ -200,6 +200,13 @@ several parts under the writer lock or the light path, failed) and vm::writer_lo
 with the time to get it. `spu-putllc-light` (off by default: `opt spu-putllc-light on`) - with reservations not
 accurate, several changed parts are written under the reservation's lock and the SPU's range lock instead of the
 writer lock (a PPU plain store to the line in that moment is not excluded, as already with one changed part).
+Measured (.90): Tekken 6 does ~22,000 PUTLLC a second; 2,900 (menu) / 5,600 (fight) a second took the writer lock,
+~5 us each to get - every one a stop of all running PPU threads. With `spu-putllc-light` those are 0 and the failure
+rate is unchanged (~300 a second); fight on Lightning Storm +1.1% fps (39.32 vs 38.90, median 39.4 vs 38.8, 4
+rounds), menu +2.0% (52.26 vs 51.22, median 52.0 vs 51.4) - the first change to move the menu, which the PPU main
+thread paces. Stable through ~9 minutes of live switching in both scenes.
+
+v02.56: `spu-putllc-light` on by default (`opt spu-putllc-light off` for the upstream writer lock).
 
 ## Which PS4 (v02.35+)
 
