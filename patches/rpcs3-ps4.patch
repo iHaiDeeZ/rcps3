@@ -6160,10 +6160,21 @@ index ab811eb2b..387ad7f5d 100644
  			u32 count = std::min<u32>({ fifo_args_cnt, fifo_read_limit, method_range });
  
 diff --git a/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp b/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
-index 705c22b95..06cbcb0e2 100644
+index 705c22b95..8c1a5aabe 100644
 --- a/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
 +++ b/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
-@@ -38,6 +38,15 @@ namespace rsx
+@@ -5,6 +5,10 @@
+ #include "Emu/RSX/RSXThread.h"
+ #include "Emu/system_config.h"
+ 
++#ifdef __ORBIS__
++#include "ps4/ps4_rsx_wait.h"
++#endif
++
+ #include "context_accessors.define.h"
+ 
+ namespace rsx
+@@ -38,6 +42,15 @@ namespace rsx
  			RSX(ctx)->last_sema_cmd = RSX(ctx)->fifo_ctrl->get_pos() - 4;
  			RSX(ctx)->last_sema_addr = addr;
  
@@ -6179,7 +6190,7 @@ index 705c22b95..06cbcb0e2 100644
  			if (sema == arg)
  			{
  				// Flip semaphore doesnt need wake-up delay
-@@ -54,6 +63,12 @@ namespace rsx
+@@ -54,6 +67,16 @@ namespace rsx
  				//RSX(ctx)->flush_fifo();
  			}
  
@@ -6187,6 +6198,10 @@ index 705c22b95..06cbcb0e2 100644
 +			// PS4 (rpcs3): run_FIFO publishes FIFO GET once per batch of packets: publish it before waiting,
 +			// the PPU may be waiting for FIFO space while we wait for it
 +			RSX(ctx)->fifo_ctrl->sync_get();
++
++			// v02.59: the hook's "probe" sees which label the RSX thread waits for
++			const u32 ps4_label = addr - RSX(ctx)->label_addr;
++			ps4_rsx_wait_scope ps4_wait(ps4_rsx_wait_semaphore, ps4_label < 0x1000 ? ps4_label / 16 : 0xffffff);
 +#endif
 +
  			u64 start = get_system_time();
@@ -8588,10 +8603,10 @@ index 007b71d99..db425bdf5 100644
  	}
  }
 diff --git a/rpcs3/Emu/RSX/RSXOffload.cpp b/rpcs3/Emu/RSX/RSXOffload.cpp
-index 9c711e552..7005e62ba 100644
+index 9c711e552..1ab18cc97 100644
 --- a/rpcs3/Emu/RSX/RSXOffload.cpp
 +++ b/rpcs3/Emu/RSX/RSXOffload.cpp
-@@ -9,8 +9,15 @@
+@@ -9,8 +9,16 @@
  #include "Utilities/lockless.h"
  
  #include <thread>
@@ -8600,6 +8615,7 @@ index 9c711e552..7005e62ba 100644
  #include "util/asm.hpp"
  
 +#ifdef __ORBIS__
++#include "ps4/ps4_rsx_wait.h"
 +u64 ps4_class_affinity(u32 thread_class_id); // ps4/ps4_main.cpp: affinity-<title ID>.txt
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 8 = offload-poll off (v02.28 behaviour)
 +#endif
@@ -8607,7 +8623,7 @@ index 9c711e552..7005e62ba 100644
  namespace rsx
  {
  	struct dma_manager::offload_thread
-@@ -20,8 +27,160 @@ namespace rsx
+@@ -20,8 +28,160 @@ namespace rsx
  		atomic_t<u64> m_processed_count = 0;
  		transport_packet* m_current_job = nullptr;
  
@@ -8768,7 +8784,7 @@ index 9c711e552..7005e62ba 100644
  		void operator ()()
  		{
  			if (!g_cfg.video.multithreaded_rsx)
-@@ -33,6 +192,14 @@ namespace rsx
+@@ -33,6 +193,14 @@ namespace rsx
  			current_thread_ = thread_ctrl::get_current();
  			ensure(current_thread_);
  
@@ -8783,7 +8799,7 @@ index 9c711e552..7005e62ba 100644
  			if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  			{
  				thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -43,43 +210,99 @@ namespace rsx
+@@ -43,43 +211,99 @@ namespace rsx
  				for (auto&& job : m_work_queue.pop_all())
  				{
  					m_current_job = &job;
@@ -8909,7 +8925,7 @@ index 9c711e552..7005e62ba 100644
  				}
  			}
  
-@@ -106,7 +329,7 @@ namespace rsx
+@@ -106,7 +330,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8918,7 +8934,7 @@ index 9c711e552..7005e62ba 100644
  		}
  	}
  
-@@ -121,7 +344,7 @@ namespace rsx
+@@ -121,7 +345,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8927,7 +8943,7 @@ index 9c711e552..7005e62ba 100644
  		}
  	}
  
-@@ -136,7 +359,7 @@ namespace rsx
+@@ -136,7 +360,7 @@ namespace rsx
  		else
  		{
  			m_thread->m_enqueued_count++;
@@ -8936,7 +8952,7 @@ index 9c711e552..7005e62ba 100644
  		}
  	}
  
-@@ -146,7 +369,7 @@ namespace rsx
+@@ -146,7 +370,7 @@ namespace rsx
  		ensure(g_cfg.video.multithreaded_rsx);
  
  		m_thread->m_enqueued_count++;
@@ -8945,6 +8961,16 @@ index 9c711e552..7005e62ba 100644
  	}
  
  	// Synchronization
+@@ -178,6 +402,9 @@ namespace rsx
+ 				return false;
+ 			}
+ 
++#ifdef __ORBIS__
++			ps4_rsx_wait_scope ps4_wait(ps4_rsx_wait_offloader, 0); // v02.59: the hook's "probe"
++#endif
+ 			while (_thr.m_enqueued_count.load() > _thr.m_processed_count.load())
+ 			{
+ 				rsxthr->on_semaphore_acquire_wait();
 diff --git a/rpcs3/Emu/RSX/RSXOffload.h b/rpcs3/Emu/RSX/RSXOffload.h
 index 6e1e5d747..8c928d141 100644
 --- a/rpcs3/Emu/RSX/RSXOffload.h
@@ -8961,14 +8987,15 @@ index 6e1e5d747..8c928d141 100644
  		// Fault recovery
  		utils::address_range32 get_fault_range(bool writing) const;
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..e4a920ff7 100644
+index cae668571..ef7f046ba 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
-@@ -52,6 +52,191 @@ extern atomic_t<u32> g_lv2_preempts_taken;
+@@ -52,6 +52,192 @@ extern atomic_t<u32> g_lv2_preempts_taken;
  
  LOG_CHANNEL(perf_log, "PERF");
  
 +#ifdef __ORBIS__
++#include "ps4/ps4_rsx_wait.h" // v02.59: g_ps4_rsx_pthread
 +void ps4_rsx_frame_stats(const rsx::frame_statistics_t& stats, bool timed); // ps4/ps4_main.cpp
 +extern "C" void ps4_alloc_watch_thread(void); // port/ps4_runtime.cpp (v02.51): hook "allocs"
 +extern std::atomic<u32> g_ps4_frames_skipped; // ps4/ps4_main.cpp: frames frame skip left undrawn ("rsx:" line)
@@ -9156,7 +9183,7 @@ index cae668571..e4a920ff7 100644
  template <>
  bool serialize<rsx::rsx_state>(utils::serial& ar, rsx::rsx_state& o)
  {
-@@ -812,7 +997,12 @@ namespace rsx
+@@ -812,7 +998,12 @@ namespace rsx
  				ar(u32{0});
  			}
  
@@ -9169,7 +9196,7 @@ index cae668571..e4a920ff7 100644
  		}
  		else
  		{
-@@ -1074,6 +1264,17 @@ namespace rsx
+@@ -1074,6 +1265,20 @@ namespace rsx
  
  	void thread::on_task()
  	{
@@ -9182,12 +9209,15 @@ index cae668571..e4a920ff7 100644
 +
 +		// v02.51: this thread's heap allocations are what the hook's "allocs" counts
 +		ps4_alloc_watch_thread();
++
++		// v02.59: waits marked for the hook's "probe" are this thread's
++		g_ps4_rsx_pthread.store(pthread_self(), std::memory_order_relaxed);
 +#endif
 +
  		g_tls_log_prefix = []
  		{
  			const auto rsx = get_current_renderer();
-@@ -1254,8 +1455,23 @@ namespace rsx
+@@ -1254,8 +1459,23 @@ namespace rsx
  		} join_vblank_obj{};
  
  		// Raise priority above other threads
@@ -9211,7 +9241,7 @@ index cae668571..e4a920ff7 100644
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  		{
  			thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -1311,6 +1527,11 @@ namespace rsx
+@@ -1311,6 +1531,11 @@ namespace rsx
  
  	void thread::on_exit()
  	{
@@ -9223,7 +9253,7 @@ index cae668571..e4a920ff7 100644
  		if (zcull_ctrl)
  		{
  			zcull_ctrl->sync(this);
-@@ -1394,6 +1615,10 @@ namespace rsx
+@@ -1394,6 +1619,10 @@ namespace rsx
  				if (const u64 get_put = new_get_put.exchange(u64{umax});
  					get_put != umax)
  				{
@@ -9234,7 +9264,7 @@ index cae668571..e4a920ff7 100644
  					vm::_ptr<atomic_be_t<u64>>(dma_address + ::offset32(&RsxDmaControl::put))->release(get_put);
  					fifo_ctrl->set_get(static_cast<u32>(get_put));
  					fifo_ctrl->abort();
-@@ -2181,8 +2406,151 @@ namespace rsx
+@@ -2181,8 +2410,151 @@ namespace rsx
  		const auto [program_offset, program_location] = method_registers.shader_program_address();
  		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
  
@@ -9386,7 +9416,7 @@ index cae668571..e4a920ff7 100644
  
  		current_fragment_program.data = (static_cast<u8*>(data_ptr) + current_fp_metadata.program_start_offset);
  		current_fragment_program.offset = program_offset + current_fp_metadata.program_start_offset;
-@@ -2191,6 +2559,15 @@ namespace rsx
+@@ -2191,6 +2563,15 @@ namespace rsx
  		current_fragment_program.texture_state.import(current_fp_texture_state, current_fp_metadata.referenced_textures_mask);
  		current_fragment_program.valid = true;
  
@@ -9402,7 +9432,7 @@ index cae668571..e4a920ff7 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2229,17 +2606,119 @@ namespace rsx
+@@ -2229,17 +2610,119 @@ namespace rsx
  
  		const u32 transform_program_start = rsx::method_registers.transform_program_start();
  		current_vertex_program.data.reserve(512 * 4);
@@ -9522,7 +9552,7 @@ index cae668571..e4a920ff7 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2256,8 +2735,46 @@ namespace rsx
+@@ -2256,8 +2739,46 @@ namespace rsx
  		}
  	}
  
@@ -9569,7 +9599,7 @@ index cae668571..e4a920ff7 100644
  		m_program_cache_hint.invalidate(m_graphics_state.load());
  
  		if (u32 export_ctrl = get_fragment_program_export_config();
-@@ -2277,6 +2794,22 @@ namespace rsx
+@@ -2277,6 +2798,22 @@ namespace rsx
  
  	void thread::get_current_vertex_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::vertex_textures_count>& sampler_descriptors)
  	{
@@ -9592,7 +9622,7 @@ index cae668571..e4a920ff7 100644
  		if (m_graphics_state.test(rsx::pipeline_state::xform_instancing_state_dirty))
  		{
  			current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
-@@ -2293,6 +2826,9 @@ namespace rsx
+@@ -2293,6 +2830,9 @@ namespace rsx
  
  		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_dirty))
  		{
@@ -9602,7 +9632,7 @@ index cae668571..e4a920ff7 100644
  			return;
  		}
  
-@@ -2327,6 +2863,9 @@ namespace rsx
+@@ -2327,6 +2867,9 @@ namespace rsx
  		current_vertex_program.texture_state.import(current_vp_texture_state, current_vp_metadata.referenced_textures_mask);
  
  		m_program_cache_hint.invalidate_vertex_program(current_vertex_program);
@@ -9612,7 +9642,7 @@ index cae668571..e4a920ff7 100644
  	}
  
  	void thread::get_current_fragment_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::fragment_textures_count>& sampler_descriptors)
-@@ -2619,6 +3158,19 @@ namespace rsx
+@@ -2619,6 +3162,19 @@ namespace rsx
  
  		m_program_cache_hint.invalidate_fragment_program(current_fragment_program);
  
@@ -9632,7 +9662,7 @@ index cae668571..e4a920ff7 100644
  		if (zeta_was_cyclic && zeta_was_cyclic != m_graphics_state.test(rsx::zeta_address_is_cyclic))
  		{
  			// Forced "fall-out" barrier. This is a special case for Z buffers because they can be cyclic without writes.
-@@ -2975,6 +3527,12 @@ namespace rsx
+@@ -2975,6 +3531,12 @@ namespace rsx
  
  	void thread::recover_fifo(std::source_location src_loc)
  	{
@@ -9645,7 +9675,7 @@ index cae668571..e4a920ff7 100644
  		bool kill_itself = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::as_ps3;
  
  		const u64 current_time = get_system_time();
-@@ -3395,6 +3953,20 @@ namespace rsx
+@@ -3395,6 +3957,20 @@ namespace rsx
  		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
  		rsx::mm_flush_lazy();
  
@@ -9666,7 +9696,7 @@ index cae668571..e4a920ff7 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
-@@ -3470,13 +4042,76 @@ namespace rsx
+@@ -3470,13 +4046,76 @@ namespace rsx
  
  			if (g_cfg.video.frame_skip_enabled)
  			{
@@ -9747,7 +9777,7 @@ index cae668571..e4a920ff7 100644
  		}
  		else
  		{
-@@ -3498,9 +4133,22 @@ namespace rsx
+@@ -3498,9 +4137,22 @@ namespace rsx
  			thread_ctrl::wait_for(30'000);
  		}
  
@@ -11163,10 +11193,21 @@ index 000000000..802f9da0d
 +#endif
 +}
 diff --git a/rpcs3/Emu/RSX/VK/vkutils/sync.cpp b/rpcs3/Emu/RSX/VK/vkutils/sync.cpp
-index 4041f4fa0..d6aed6b2c 100644
+index 4041f4fa0..1caacd0ee 100644
 --- a/rpcs3/Emu/RSX/VK/vkutils/sync.cpp
 +++ b/rpcs3/Emu/RSX/VK/vkutils/sync.cpp
-@@ -214,9 +214,16 @@ namespace vk
+@@ -12,6 +12,10 @@
+ #include "util/asm.hpp"
+ #include "util/logs.hpp"
+ 
++#ifdef __ORBIS__
++#include "ps4/ps4_rsx_wait.h"
++#endif
++
+ namespace vk
+ {
+ 	namespace globals
+@@ -214,9 +218,16 @@ namespace vk
  			? sync_backend::events_v2
  			: sync_backend::events_v1;
  
@@ -11183,6 +11224,16 @@ index 4041f4fa0..d6aed6b2c 100644
  		{
  			// Events don't work quite right on AMD drivers
  			m_backend = sync_backend::gpu_label;
+@@ -562,6 +573,9 @@ namespace vk
+ 
+ 	VkResult wait_for_fence(fence* pFence, u64 timeout)
+ 	{
++#ifdef __ORBIS__
++		ps4_rsx_wait_scope ps4_wait(ps4_rsx_wait_gpu, 0); // v02.59: the hook's "probe"
++#endif
+ 		pFence->wait_flush();
+ 
+ 		if (timeout)
 diff --git a/rpcs3/Emu/RSX/display.h b/rpcs3/Emu/RSX/display.h
 index 191a111e7..fdc5e7135 100644
 --- a/rpcs3/Emu/RSX/display.h
@@ -15844,10 +15895,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..76b1900a7
+index 000000000..b64da6129
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,693 @@
+@@ -0,0 +1,953 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -15865,6 +15916,17 @@ index 000000000..76b1900a7
 +#include "Emu/Cell/PPUThread.h"
 +#include "Emu/Cell/SPUThread.h"
 +#include "Utilities/Thread.h"
++#include "Emu/RSX/RSXThread.h"
++#include "Emu/Cell/timers.hpp"
++#include "Emu/Cell/lv2/sys_event.h"
++#include "Emu/Cell/lv2/sys_lwcond.h"
++#include "Emu/Cell/lv2/sys_lwmutex.h"
++#include "Emu/Cell/lv2/sys_cond.h"
++#include "Emu/Cell/lv2/sys_mutex.h"
++#include "Emu/Cell/lv2/sys_semaphore.h"
++#include "Emu/Cell/lv2/sys_event_flag.h"
++#include "Emu/Cell/lv2/sys_rwlock.h"
++#include "ps4_rsx_wait.h"
 +
 +#include <algorithm>
 +#include <atomic>
@@ -15910,6 +15972,7 @@ index 000000000..76b1900a7
 +std::string ps4_opt_command(const std::string& args);    // the PS4 optimizations
 +std::string ps4_console_info();                          // base PS4 / Pro, Neo mode, CPU clock
 +std::string ps4_audio_status();                          // cellAudio and PS4 AudioOut counters
++bool ps4_hook_sleep(u64 us);                             // the high-resolution timer (v02.59)
 +
 +namespace
 +{
@@ -16197,6 +16260,250 @@ index 000000000..76b1900a7
 +	}
 +
 +	// ---------------------------------------------------------------------------------------------
++	// v02.59: "probe" - what the RSX thread, the PPU threads and the SPU threads do at the same moments. A client
++	// polling "ppu" sees the moments when a core happened to be free; this samples here, at a high priority, every
++	// ~interval (jittered: no lock-step with a thread that sleeps on the same timer). One line per sample into
++	// /data/rpcs3/probe.txt (tools/probe.py reads it):
++	//   T <us since start> <us since the RSX thread's last flip> <flips> <draws so far in this frame>
++	//     R <FIFO state> <wait kind> <wait detail> <us since the FIFO went idle | -1>   (ps4_rsx_wait.h)
++	//     P<k> <R running | W in a call | S asleep> <call index> <arg 1> <arg 2> <us asleep | -1> <cia> <lr> <3 return
++	//       addresses up the guest stack>
++	//     S <R|W|X><pc> ...   (SPU threads: running, waiting on a channel, stopped)
++	// then the names: F <call index> <syscall or function>, N <P|S><k> <id> <thread>, O <id> <lv2 object>, L <labels>
++
++	bool lv2_object_id(u64 id)
++	{
++		if (id > 0xffffffffu)
++			return false;
++
++		switch (static_cast<u32>(id) >> 24)
++		{
++		case lv2_event_queue::id_base >> 24:
++		case lv2_lwcond::id_base >> 24:
++		case lv2_lwmutex::id_base >> 24:
++		case lv2_cond::id_base >> 24:
++		case lv2_mutex::id_base >> 24:
++		case lv2_sema::id_base >> 24:
++		case lv2_event_flag::id_base >> 24:
++		case lv2_rwlock::id_base >> 24:
++			return true;
++		default:
++			return false;
++		}
++	}
++
++	std::string lv2_object_name(u32 id)
++	{
++		u64 name = 0;
++		const char* kind = "?";
++
++		switch (id >> 24)
++		{
++		case lv2_event_queue::id_base >> 24: kind = "event-queue"; idm::check<lv2_obj, lv2_event_queue>(id, [&](lv2_event_queue& o) { name = o.name; }); break;
++		case lv2_lwcond::id_base >> 24: kind = "lwcond"; idm::check<lv2_obj, lv2_lwcond>(id, [&](lv2_lwcond& o) { name = o.name; }); break;
++		case lv2_lwmutex::id_base >> 24: kind = "lwmutex"; idm::check<lv2_obj, lv2_lwmutex>(id, [&](lv2_lwmutex& o) { name = o.name; }); break;
++		case lv2_cond::id_base >> 24: kind = "cond"; idm::check<lv2_obj, lv2_cond>(id, [&](lv2_cond& o) { name = o.name; }); break;
++		case lv2_mutex::id_base >> 24: kind = "mutex"; idm::check<lv2_obj, lv2_mutex>(id, [&](lv2_mutex& o) { name = o.name; }); break;
++		case lv2_sema::id_base >> 24: kind = "semaphore"; idm::check<lv2_obj, lv2_sema>(id, [&](lv2_sema& o) { name = o.name; }); break;
++		case lv2_event_flag::id_base >> 24: kind = "event-flag"; idm::check<lv2_obj, lv2_event_flag>(id, [&](lv2_event_flag& o) { name = o.name; }); break;
++		case lv2_rwlock::id_base >> 24: kind = "rwlock"; idm::check<lv2_obj, lv2_rwlock>(id, [&](lv2_rwlock& o) { name = o.name; }); break;
++		default: break;
++		}
++
++		char text[9]{};
++		for (int i = 0; i < 8; i++)
++		{
++			const char c = static_cast<char>(name >> (56 - 8 * i));
++			if (!c)
++				break;
++			text[i] = c >= 32 && c < 127 && c != ' ' ? c : '_';
++		}
++
++		return format("%s %s", kind, text[0] ? text : "-");
++	}
++
++	// the return addresses saved up a PPU stack: each frame's back chain at 0(r1), the LR its callee saved at 16
++	void ppu_stack_walk(u32 sp, u32* out, int count)
++	{
++		for (int k = 0; k < count; k++)
++		{
++			if (!sp || (sp & 7) || !vm::check_addr(sp, vm::page_readable, 8))
++				return;
++
++			const u32 back = static_cast<u32>(static_cast<u64>(vm::_ref<be_t<u64>>(sp)));
++			if (back <= sp || back - sp > 0x100000 || !vm::check_addr(back, vm::page_readable, 24))
++				return;
++
++			out[k] = static_cast<u32>(static_cast<u64>(vm::_ref<be_t<u64>>(back + 16)));
++			sp = back;
++		}
++	}
++
++	std::string probe_reply(const std::string& a_seconds, const std::string& a_interval, const std::string& a_all)
++	{
++		if (!Emu.IsRunning())
++			return "no game running\n";
++
++		rsx::thread* const rsx = rsx::get_current_renderer();
++		if (!rsx)
++			return "no RSX thread\n";
++
++		const double seconds = std::clamp(a_seconds.empty() ? 10.0 : std::atof(a_seconds.c_str()), 0.1, 120.0);
++		const u32 interval = static_cast<u32>(std::clamp(a_interval.empty() ? 1000 : std::atoi(a_interval.c_str()), 100, 100000));
++		const bool all = a_all == "all";
++
++		struct ppu_ref
++		{
++			u32 id;
++			std::string name;
++			stx::shared_ptr<named_thread<ppu_thread>> ptr;
++		};
++
++		struct spu_ref
++		{
++			u32 id;
++			std::string name;
++			stx::shared_ptr<named_thread<spu_thread>> ptr;
++		};
++
++		// by default the PPU threads a frame may wait on (the others sleep all the time)
++		std::vector<ppu_ref> ppus;
++		std::vector<spu_ref> spus;
++		idm::select<named_thread<ppu_thread>>([&](u32 id, named_thread<ppu_thread>& ppu)
++		{
++			const auto name = ppu.ppu_tname.load();
++			std::string n = name ? *name : std::string("?");
++			if (all || n == "main_thread" || n.starts_with("NU::") || n.starts_with("_gcm") || n.starts_with("Spurs") ||
++				n.starts_with("bnus") || n.starts_with("Cnu"))
++			{
++				ppus.push_back({id, std::move(n), {}});
++			}
++		});
++		idm::select<named_thread<spu_thread>>([&](u32 id, named_thread<spu_thread>& spu)
++		{
++			const auto name = spu.spu_tname.load();
++			spus.push_back({id, name ? *name : std::string("?"), {}});
++		});
++		for (auto& p : ppus)
++			p.ptr = idm::get_unlocked<named_thread<ppu_thread>>(p.id);
++		for (auto& s : spus)
++			s.ptr = idm::get_unlocked<named_thread<spu_thread>>(s.id);
++		std::erase_if(ppus, [](const ppu_ref& p) { return !p.ptr; });
++		std::erase_if(spus, [](const spu_ref& s) { return !s.ptr; });
++
++		std::string out;
++		out.reserve(static_cast<usz>(seconds * 1e6 / interval + 16) * (96 + 64 * ppus.size() + 8 * spus.size()));
++		std::unordered_map<const char*, u32> func_index;
++		std::vector<const char*> funcs;
++		std::vector<u32> objects;
++		char line[512];
++		const auto put = [&](int n)
++		{
++			if (n > 0)
++				out.append(line, std::min<usz>(static_cast<usz>(n), sizeof(line) - 1));
++		};
++
++		scePthreadSetprio(scePthreadSelf(), 300);
++		const u64 t0 = get_system_time();
++		const u64 t_end = t0 + static_cast<u64>(seconds * 1e6);
++		u64 next = t0;
++		u32 lcg = 12345;
++		u32 samples = 0;
++
++		while (Emu.IsRunning())
++		{
++			lcg = lcg * 1103515245u + 12345u;
++			next += interval / 2 + (lcg >> 8) % interval;
++			if (next >= t_end)
++				break;
++			if (const u64 before = get_system_time(); next > before && !ps4_hook_sleep(next - before))
++				std::this_thread::sleep_for(std::chrono::microseconds(next - before));
++
++			const u64 now = get_system_time();
++			const u64 guest_now = get_guest_system_time();
++			const u32 wait = g_ps4_rsx_wait.load(std::memory_order_relaxed);
++			const auto fifo = rsx->performance_counters.state;
++			const u64 idle_since = rsx->performance_counters.FIFO_idle_timestamp;
++			const u64 flip_at = rsx->last_host_flip_timestamp;
++			put(std::snprintf(line, sizeof(line), "T %llu %lld %llu %u R %u %u %u %lld",
++				static_cast<unsigned long long>(now - t0), static_cast<long long>(now - flip_at),
++				static_cast<unsigned long long>(rsx->int_flip_index), rsx->get_stats().draw_calls, static_cast<u32>(fifo), wait >> 24,
++				wait & 0xffffff, fifo != rsx::FIFO::state::running ? static_cast<long long>(now - idle_since) : -1LL));
++
++			for (usz k = 0; k < ppus.size(); k++)
++			{
++				const ppu_thread& ppu = *ppus[k].ptr;
++				const auto state = +ppu.state;
++				const char st = state & cpu_flag::suspend ? 'S' : state & cpu_flag::wait ? 'W' : 'R';
++				u32 fi = 0;
++				u64 a0 = 0, a1 = 0;
++				long long asleep = -1;
++				u32 bt[3]{};
++
++				if (st != 'R')
++				{
++					if (const char* fn = ppu.current_function)
++					{
++						const auto [it, added] = func_index.try_emplace(fn, static_cast<u32>(funcs.size() + 1));
++						if (added)
++							funcs.push_back(fn);
++						fi = it->second;
++					}
++
++					a0 = ppu.syscall_args[0];
++					a1 = ppu.syscall_args[1];
++					if (st == 'S' && ppu.start_time && guest_now >= ppu.start_time)
++						asleep = static_cast<long long>(guest_now - ppu.start_time);
++					ppu_stack_walk(static_cast<u32>(ppu.gpr[1]), bt, 3);
++
++					if (fi && lv2_object_id(a0) && std::find(objects.begin(), objects.end(), static_cast<u32>(a0)) == objects.end())
++						objects.push_back(static_cast<u32>(a0));
++				}
++
++				put(std::snprintf(line, sizeof(line), " P%u %c %u %llx %llx %lld %x %x %x %x %x", static_cast<u32>(k), st, fi,
++					static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1), asleep, ppu.cia, static_cast<u32>(ppu.lr),
++					bt[0], bt[1], bt[2]));
++			}
++
++			out += " S";
++			for (const auto& s : spus)
++			{
++				const spu_thread& spu = *s.ptr;
++				const auto state = +spu.state;
++				put(std::snprintf(line, sizeof(line), " %c%x", state & cpu_flag::wait ? 'W' : state & cpu_flag::stop ? 'X' : 'R', spu.pc));
++			}
++
++			out += '\n';
++			samples++;
++		}
++
++		scePthreadSetprio(scePthreadSelf(), 600);
++		const double took = (get_system_time() - t0) / 1e6;
++
++		out += format("# probe: %u samples in %.2f s, every ~%u us (jittered)\n", samples, took, interval);
++		for (usz i = 0; i < funcs.size(); i++)
++			out += format("F %u %s\n", static_cast<u32>(i + 1), funcs[i]);
++		for (usz k = 0; k < ppus.size(); k++)
++			out += format("N P%u 0x%x %s\n", static_cast<u32>(k), ppus[k].id, ppus[k].name.c_str());
++		for (usz k = 0; k < spus.size(); k++)
++			out += format("N S%u 0x%x %s\n", static_cast<u32>(k), spus[k].id, spus[k].name.c_str());
++		for (u32 id : objects)
++			out += format("O 0x%x %s\n", id, lv2_object_name(id).c_str());
++		out += format("L 0x%x\n", rsx->label_addr);
++
++		const std::string path = "/data/rpcs3/probe.txt";
++		if (FILE* f = std::fopen(path.c_str(), "wb"))
++		{
++			std::fwrite(out.data(), 1, out.size(), f);
++			std::fclose(f);
++			return format("probe: %u samples in %.2f s, %u PPU and %u SPU threads -> %s (%u KiB)\n", samples, took,
++				static_cast<u32>(ppus.size()), static_cast<u32>(spus.size()), path.c_str(), static_cast<u32>(out.size() >> 10));
++		}
++
++		return "probe: could not write " + path + "\n";
++	}
++
++	// ---------------------------------------------------------------------------------------------
 +
 +	const char* c_help =
 +		"Status (one command per line, every reply ends with a line \".\"):\n"
@@ -16212,6 +16519,8 @@ index 000000000..76b1900a7
 +		"                             e = RPCS3 code (address relative to .text), j = recompiled code, s = system\n"
 +		"  jit [thread|all] [n]       the recompiled PPU/SPU functions each thread ran most\n"
 +		"  ppu | spu                  the emulated PPU / SPU threads: state, address\n"
++		"  probe [s] [us] [all]       what the RSX, PPU and SPU threads do at the same moments, sampled here every ~us\n"
++		"                             (default 10 s, 1000 us; all = every PPU thread) -> /data/rpcs3/probe.txt (tools/probe.py)\n"
 +		"  stacks [name|all] [n]      host stacks of the threads whose name starts with <name> (_ = space),\n"
 +		"                             n rounds 100 ms apart: e.g. stacks (unnamed) 10 (symbolize with the oelf)\n"
 +		"  allocs on|off | allocs [n] the RSX thread's heap allocations: per second, and the n call sites with the most\n"
@@ -16295,6 +16604,8 @@ index 000000000..76b1900a7
 +			return ppu_reply();
 +		if (verb == "spu")
 +			return spu_reply();
++		if (verb == "probe")
++			return probe_reply(arg(1), arg(2), arg(3));
 +		if (verb == "allocs")
 +		{
 +			// v02.51: the allocation watch (port/ps4_runtime.cpp) - the RSX thread's mallocs and where they come from
@@ -16543,10 +16854,10 @@ index 000000000..76b1900a7
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..4d802493f
+index 000000000..f00ee7d2e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2868 @@
+@@ -0,0 +1,2879 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -16834,6 +17145,11 @@ index 000000000..4d802493f
 +// v02.58: switches 32-63 (bit 32 = 1 here): g_ps4_rsx_off's 32 bits are all taken. The table and the user's mask are
 +// 64-bit; each word is read on its own where the switch is used
 +std::atomic<u32> g_ps4_rsx_off2{0};
++
++// v02.59: what the RSX thread waits for right now (ps4_rsx_wait.h), for the hook's "probe"
++#include "ps4_rsx_wait.h"
++std::atomic<u32> g_ps4_rsx_wait{0};
++std::atomic<pthread_t> g_ps4_rsx_pthread{};
 +static std::atomic<u64> s_ps4_opt_user_off{0}; // switched off one by one
 +
 +// "fifo-thread" (v02.45, Emu/RSX/RSXFIFO.cpp): the RSX thread split in two - the RSX FIFO thread reads the command
@@ -17124,6 +17440,12 @@ index 000000000..4d802493f
 +{
 +	static const bool s_on = fs::is_file(ps4::c_data_root + "/rsx-idle-sleep.txt");
 +	return s_on && hr_sleep(us);
++}
++
++// v02.59: the hook's "probe" sleeps between its samples on the high-resolution timer (false: not available)
++bool ps4_hook_sleep(u64 us)
++{
++	return hr_sleep(us);
 +}
 +
 +// /data/rpcs3/low-prio-<title ID>.txt: parts of thread names that run below the emulation (Thread.cpp)
@@ -20084,6 +20406,59 @@ index 000000000..6312a569b
 +extern "C" size_t ps4_heap_in_use_mib(int* overflow_heaps); // port/ps4_runtime.cpp
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 +extern "C" int ps4_watched_set_prio(const char* prefix, int priority); // port/ps4_sampler.cpp
+diff --git a/rpcs3/ps4/ps4_rsx_wait.h b/rpcs3/ps4/ps4_rsx_wait.h
+new file mode 100644
+index 000000000..304c3d9d5
+--- /dev/null
++++ b/rpcs3/ps4/ps4_rsx_wait.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++// v02.59: what the RSX thread is waiting for right now, for the hook's "probe" (ps4/ps4_hook.cpp). Set around the RSX
++// thread's waits other than its FIFO running dry (rsx::thread::performance_counters.state shows those): semaphores,
++// the GPU, the RSX Recorder, the offloader. Other threads that come through the same code leave it alone.
++#include "util/types.hpp"
++
++#include <atomic>
++#include <pthread.h>
++
++enum ps4_rsx_wait_kind : u32
++{
++	ps4_rsx_wait_none = 0,
++	ps4_rsx_wait_semaphore = 1, // NV406E semaphore acquire; detail: the label's index (16 bytes each), 0xffffff elsewhere
++	ps4_rsx_wait_gpu = 2,       // a fence: the GPU finishing earlier work (vk::wait_for_fence)
++	ps4_rsx_wait_recorder = 3,  // the RSX Recorder thread recording queued Vulkan calls (ps4_vulkan.cpp wait_seq)
++	ps4_rsx_wait_offloader = 4, // the RSX offloader finishing its queued copies (rsx::dma_manager::sync)
++};
++
++extern std::atomic<u32> g_ps4_rsx_wait;          // kind << 24 | detail (ps4/ps4_main.cpp)
++extern std::atomic<pthread_t> g_ps4_rsx_pthread; // the RSX thread (rsx::thread::on_task)
++
++struct ps4_rsx_wait_scope
++{
++	u32 prev = 0;
++	bool on = false;
++
++	ps4_rsx_wait_scope(u32 kind, u32 detail) noexcept
++	{
++		if (pthread_self() == g_ps4_rsx_pthread.load(std::memory_order_relaxed))
++		{
++			on = true;
++			prev = g_ps4_rsx_wait.exchange(kind << 24 | (detail & 0xffffff), std::memory_order_relaxed);
++		}
++	}
++
++	~ps4_rsx_wait_scope()
++	{
++		if (on)
++		{
++			g_ps4_rsx_wait.store(prev, std::memory_order_relaxed);
++		}
++	}
++
++	ps4_rsx_wait_scope(const ps4_rsx_wait_scope&) = delete;
++	ps4_rsx_wait_scope& operator=(const ps4_rsx_wait_scope&) = delete;
++};
 diff --git a/rpcs3/ps4/ps4_save_dialog.cpp b/rpcs3/ps4/ps4_save_dialog.cpp
 new file mode 100644
 index 000000000..4b869c766
@@ -20428,10 +20803,10 @@ index 000000000..06e1f2888
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..67f38b26f
+index 000000000..a60bb1d7c
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
-@@ -0,0 +1,1877 @@
+@@ -0,0 +1,1880 @@
 +// rpcs3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
@@ -21590,6 +21965,8 @@ index 000000000..67f38b26f
 +extern "C" void vk_free_queue(ps4_vk_cmd_queue* queue);
 +extern "C" void vk_device_dispatch_table_load(void* table, PFN_vkGetDeviceProcAddr gpa, VkDevice device);
 +
++#include "ps4_rsx_wait.h" // v02.59: the hook's "probe" sees the RSX thread waiting for the recorder
++
 +namespace ps4_vkt
 +{
 +	// Bump allocation for one segment's copies (vk_free is a no-op: everything goes at once)
@@ -21973,6 +22350,7 @@ index 000000000..67f38b26f
 +			return;
 +		}
 +
++		ps4_rsx_wait_scope ps4_wait(ps4_rsx_wait_recorder, 0);
 +		const auto t0 = std::chrono::steady_clock::now();
 +		{
 +			std::unique_lock lock(s_mutex);
