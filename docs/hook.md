@@ -155,7 +155,20 @@ v02.52: `offload-ring` - offloader jobs through a ring of 1024 preallocated slot
 frame in the menu, each time handing a command to the normal path); `texture-memo-keep` - the texture memo is no
 longer forgotten when samplers are marked dirty with the texture cache unchanged (the frame's end): a remembered
 texture is used only while the cache's update tag is unchanged, and everything that could make it wrong (new
-sections, invalidations including memory drawn to as a render target, flushes, blits) moves that tag.
+sections, invalidations including memory drawn to as a render target, flushes, blits) moves that tag. Measured
+(.90): RSX-thread allocations 10,800 -> 3,900 a second (`allocs`); menu `offload-ring` RSX time per draw -1.1%
+(vertex upload -0.25 ms a frame), `fifo-fast-put` -0.3% (+0.4% fps; PUT re-reads found more only ~40 times a frame:
+the rest of the normal path's packets are the RSX thread catching up with the game), `texture-memo-keep` -0.2% (the
+texture cache's tag moves at least once a frame anyway); fight `offload-ring` +0.5% fps (median 37.6 vs 37.5, -0.6%
+per draw, vertex upload -0.22 ms; a first 3-round run read -1.1% from two outlier windows while the fight's draw
+count drifted from ~845 to ~895 - the A/B needs 4+ rounds there).
+
+v02.53: `vp-write-range` - a transform program write away from the current vertex program's instructions no longer
+marks it changed (Tekken 6 writes into transform program memory before nearly every draw; ~440 of ~520 vertex
+program "changes" a frame in the menu were the current program, each a whole-program compare, a memo lookup and a
+reload of all transform constants); `program-memo-states` - up to 4 compiled programs remembered per ucode, one per
+state it was used with: a draw whose state differs from the last one finds its program without searching the
+program cache. "rsx memo:" counts those finds.
 
 ## Which PS4 (v02.35+)
 
