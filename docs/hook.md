@@ -121,7 +121,17 @@ The profile (inclusive): draws ~60% of the RSX thread, the FIFO fast path's own 
 v02.48: `fifo-reg-table` - the FIFO fast path reads one byte per register (handler bit, state-signal class: 16
 KiB) instead of the 128 KiB handler and 64 KiB signal tables; `fp-memo-fast` - the fragment program memo tries
 the entry used last first and compares only its instruction slots (Tekken 6 patches constants before nearly
-every draw); the RSX Recorder's allocator takes a short path for the common case.
+every draw); the RSX Recorder's allocator takes a short path for the common case. Measured live on .90 (3 rounds
+of 25 s per switch): menu (~611 draws, PPU-limited) `fp-memo-fast` +1.4% fps (50.0 -> 50.7, RSX time per draw
+-1.2%), `fifo-reg-table` no change; Practice fight (city stage, ~884 draws, RSX thread 96%: RSX-bound) 38.8 fps,
+`fp-memo-fast` +0.2% (RSX per draw -0.3%), `fifo-reg-table` +0.2% (-0.7%). In that fight 163 of 818 fragment
+program changes a frame missed the memo and 270 program lookups a frame needed a search.
+
+v02.49: `vp-memo-fast` - the vertex program the memo finds is not copied again when it is the current one;
+`fp-memo-big` - the fragment program memo has 1024 entries instead of 256; a new fragment memo entry is made in
+one pass. New lines in `status` (every 5 s): "rsx memo:" (program changes known / the current one, fragment
+misses by kind, texture memo outcomes and invalidations) and "rsx fifo:" (fast path calls and packets, what
+stopped each call, packets left to the normal path).
 
 ## Which PS4 (v02.35+)
 
