@@ -208,6 +208,18 @@ thread paces. Stable through ~9 minutes of live switching in both scenes.
 
 v02.56: `spu-putllc-light` on by default (`opt spu-putllc-light off` for the upstream writer lock).
 
+v02.57: `texture-memo-range` - the texture memo keeps a remembered texture across texture cache changes elsewhere in
+memory. The texture cache now logs each change with the memory it touched (a section's protection or dirty flag
+changing, its image made, swapped in place or released, its range set, and every update of the cache's tag, now with
+the range it covers); a remembered lookup - which found its section at the texture's own address - is used again when
+no change since touched that address range, instead of only while nothing at all changed. "rsx memo:" adds the
+lookups kept that way ("across changes elsewhere") and the texture cache's changes per frame ("of all memory" = a
+change logged without a range, which forgets everything). Measured (.90): Tekken 6 changes the texture cache ~22
+times a frame, never for all memory; stale lookups 151 -> 9 a frame (menu), 184 -> 10 (fight); the texture lookups
+part 1.94 -> 1.61 ms a frame (menu), 2.71 -> 2.24 ms (fight); RSX time per draw -1.4% in the menu (fps flat: the
+PPU main thread paces it) and -1.7% in the Lightning Storm fight, +0.4% fps there (median 38.2 vs 38.0, 5 rounds).
+The switch takes the last free bit of the 32-bit switch mask.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
