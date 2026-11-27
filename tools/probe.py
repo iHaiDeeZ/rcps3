@@ -18,16 +18,21 @@ WAIT_KINDS = {1: "semaphore", 2: "GPU fence", 3: "RSX Recorder", 4: "offloader"}
 
 def parse(path):
     funcs, threads, objects, samples = {}, {}, {}, []
+    wakes, all_ppu = [], {}
     label = None
     header = ""
     for line in open(path, encoding="utf-8", errors="replace"):
         if line.startswith("T "):
             w = line.split()
             s = {"t": int(w[1]), "phase": int(w[2]), "flips": int(w[3]), "draws": int(w[4])}
-            assert w[5] == "R"
-            fifo, kind, detail, idle = int(w[6]), int(w[7]), int(w[8]), int(w[9])
+            r = 5
+            if w[5] != "R":  # v02.60: the guest's FIFO PUT and the RSX thread's read position
+                s["put"], s["get"] = int(w[5], 16), int(w[6], 16)
+                r = 7
+            assert w[r] == "R"
+            fifo, kind, detail, idle = int(w[r + 1]), int(w[r + 2]), int(w[r + 3]), int(w[r + 4])
             s["rsx"] = (fifo, kind, detail, idle)
-            i = 10
+            i = r + 5
             ppu = []
             while i < len(w) and w[i].startswith("P"):
                 st, fi = w[i + 1], int(w[i + 2])
@@ -43,6 +48,12 @@ def parse(path):
                     spu.append((x[0], int(x[1:], 16)))
             s["spu"] = spu
             samples.append(s)
+        elif line.startswith("K "):
+            w = line.split()
+            wakes.append((int(w[1]), int(w[2], 16), int(w[3], 16), int(w[4], 16), int(w[5])))
+        elif line.startswith("M "):
+            _, tid, name = line.rstrip("\n").split(" ", 2)
+            all_ppu[int(tid, 16)] = name
         elif line.startswith("F "):
             _, idx, name = line.rstrip("\n").split(" ", 2)
             funcs[int(idx)] = name
@@ -56,6 +67,10 @@ def parse(path):
             label = int(line.split()[1], 16)
         elif line.startswith("# probe:"):
             header = line.strip()
+    if wakes or all_ppu:
+        parse.extra = (wakes, all_ppu)
+    else:
+        parse.extra = ([], {})
     return header, funcs, threads, objects, label, samples
 
 
@@ -99,6 +114,7 @@ def main():
     a = ap.parse_args()
 
     header, funcs, threads, objects, label, samples = parse(a.path)
+    wakes, all_ppu = parse.extra
     n = len(samples)
     if not n:
         sys.exit("no samples")
@@ -218,6 +234,49 @@ def main():
             line += " |  %5.2f" % (sum(sum(1 for st, pc in s["spu"] if st == "R") for s in ss) / m)
             line += " | %5.0f" % (sum(s["draws"] for s in ss) / m)
             print(line)
+
+    wake_report(samples, wakes, all_ppu, funcs, threads, objects, frame_ms, a.top)
+
+
+def thread_name(tid, threads, all_ppu):
+    if tid == 0:
+        return "a host thread (timer, RSX vblank...)"
+    if tid == 0x55555555:
+        return "the RSX thread"
+    if tid in all_ppu:
+        return all_ppu[tid]
+    for k, (i, name) in threads.items():
+        if i == tid:
+            return name
+    return "0x%x" % tid
+
+
+def wake_report(samples, wakes, all_ppu, funcs, threads, objects, frame_ms, top):
+    if not wakes:
+        return
+    span_s = (samples[-1]["t"] - samples[0]["t"]) / 1e6
+    flips = sorted({s["flips"]: s["t"] - s["phase"] for s in samples}.items())
+    flip_times = [t for _, t in flips]
+    import bisect
+    print("\n== who wakes whom (v02.60 wake log: %d wakes, %.0f a second)" % (len(wakes), len(wakes) / span_s if span_s else 0))
+    by = collections.defaultdict(lambda: collections.defaultdict(list))
+    for t, waker, woken, obj, fi in wakes:
+        i = bisect.bisect_right(flip_times, t) - 1
+        phase = (t - flip_times[i]) / 1000.0 if i >= 0 else -1
+        by[(woken, obj)][(waker, fi)].append(phase)
+    followed = {i for i, _ in threads.values()}
+    rows = sorted(by.items(), key=lambda x: -sum(len(v) for v in x[1].values()))
+    for (woken, obj), wk in rows:
+        if woken not in followed and len(rows) > top:
+            continue
+        tot = sum(len(v) for v in wk.values())
+        what = objects.get(obj, "0x%x" % obj)
+        print("  %s woken from %s: %.1f a frame" % (thread_name(woken, threads, all_ppu), what, tot / max(span_s * 1000 / frame_ms, 1) if frame_ms else 0))
+        for (waker, fi), ph in sorted(wk.items(), key=lambda x: -len(x[1]))[:4]:
+            ph.sort()
+            print("      %5.1f%% by %s%s, at %.1f ms after the flip (p10 %.1f, p90 %.1f)" % (
+                100.0 * len(ph) / tot, thread_name(waker, threads, all_ppu), (" in " + funcs[fi]) if fi in funcs else "",
+                ph[len(ph) // 2], ph[len(ph) // 10], ph[9 * len(ph) // 10]))
 
 
 if __name__ == "__main__":

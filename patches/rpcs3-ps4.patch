@@ -4589,10 +4589,31 @@ index b1f701743..62e2931f5 100644
  	}
  
 diff --git a/rpcs3/Emu/Cell/lv2/lv2.cpp b/rpcs3/Emu/Cell/lv2/lv2.cpp
-index 0308fb5d1..05b1369e6 100644
+index 0308fb5d1..899a67858 100644
 --- a/rpcs3/Emu/Cell/lv2/lv2.cpp
 +++ b/rpcs3/Emu/Cell/lv2/lv2.cpp
-@@ -2234,6 +2234,12 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
+@@ -38,6 +38,10 @@
+ #include "sys_fs.h"
+ #include "sys_dbg.h"
+ #include "sys_gamepad.h"
++
++#ifdef __ORBIS__
++void ps4_probe_wake(cpu_thread* woken); // ps4/ps4_hook.cpp (v02.60): the hook's "probe" logs who wakes whom
++#endif
+ #include "sys_ss.h"
+ #include "sys_gpio.h"
+ #include "sys_config.h"
+@@ -1794,6 +1798,9 @@ bool lv2_obj::awake_unlocked(cpu_thread* cpu, s32 prio)
+ 			}
+ 		}
+ 
++#ifdef __ORBIS__
++		ps4_probe_wake(cpu);
++#endif
+ 		ppu_log.trace("awake(): %s", cpu->id);
+ 		return true;
+ 	};
+@@ -2234,6 +2241,12 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
  
  		if (g_cfg.core.sleep_timers_accuracy < (is_usleep ? sleep_timers_accuracy_level::_usleep : sleep_timers_accuracy_level::_all_timers))
  		{
@@ -15895,10 +15916,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..b64da6129
+index 000000000..9c64bc773
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,953 @@
+@@ -0,0 +1,1056 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -15926,6 +15947,7 @@ index 000000000..b64da6129
 +#include "Emu/Cell/lv2/sys_semaphore.h"
 +#include "Emu/Cell/lv2/sys_event_flag.h"
 +#include "Emu/Cell/lv2/sys_rwlock.h"
++#include "Emu/Cell/lv2/sys_rsx.h"
 +#include "ps4_rsx_wait.h"
 +
 +#include <algorithm>
@@ -15973,6 +15995,45 @@ index 000000000..b64da6129
 +std::string ps4_console_info();                          // base PS4 / Pro, Neo mode, CPU clock
 +std::string ps4_audio_status();                          // cellAudio and PS4 AudioOut counters
 +bool ps4_hook_sleep(u64 us);                             // the high-resolution timer (v02.59)
++
++// v02.60: who wakes whom while the hook's "probe" runs (Emu/Cell/lv2/lv2.cpp, lv2_obj::awake_unlocked): every PPU thread
++// lv2 makes runnable, the thread that did it (a PPU or SPU thread, the RSX thread; 0 = a host thread, e.g. a timer) and
++// the object the woken thread waited on
++struct ps4_wake_rec
++{
++	u64 t;
++	u32 waker;
++	u32 woken;
++	u32 obj;
++	const char* waker_fn;
++};
++
++static std::atomic<bool> s_probe_wakes{false};
++static ps4_wake_rec* s_wake_buf = nullptr;
++static u32 s_wake_cap = 0;
++static std::atomic<u32> s_wake_pos{0};
++
++void ps4_probe_wake(cpu_thread* woken)
++{
++	if (!s_probe_wakes.load(std::memory_order_acquire))
++	{
++		return;
++	}
++
++	const u32 i = s_wake_pos.fetch_add(1, std::memory_order_relaxed);
++	if (i >= s_wake_cap)
++	{
++		return;
++	}
++
++	ps4_wake_rec& r = s_wake_buf[i];
++	cpu_thread* const cur = cpu_thread::get_current();
++	r.t = get_system_time();
++	r.waker = cur ? cur->id : 0;
++	r.waker_fn = cur && cur->get_class() == thread_class::ppu ? static_cast<ppu_thread*>(cur)->current_function : nullptr;
++	r.woken = woken->id;
++	r.obj = woken->get_class() == thread_class::ppu ? static_cast<u32>(static_cast<ppu_thread*>(woken)->syscall_args[0]) : 0;
++}
 +
 +namespace
 +{
@@ -16264,12 +16325,15 @@ index 000000000..b64da6129
 +	// polling "ppu" sees the moments when a core happened to be free; this samples here, at a high priority, every
 +	// ~interval (jittered: no lock-step with a thread that sleeps on the same timer). One line per sample into
 +	// /data/rpcs3/probe.txt (tools/probe.py reads it):
-+	//   T <us since start> <us since the RSX thread's last flip> <flips> <draws so far in this frame>
++	//   T <us since start> <us since the RSX thread's last flip> <flips> <draws so far in this frame> <FIFO PUT> <the RSX
++	//     thread's FIFO read position> (v02.60)
 +	//     R <FIFO state> <wait kind> <wait detail> <us since the FIFO went idle | -1>   (ps4_rsx_wait.h)
 +	//     P<k> <R running | W in a call | S asleep> <call index> <arg 1> <arg 2> <us asleep | -1> <cia> <lr> <3 return
 +	//       addresses up the guest stack>
 +	//     S <R|W|X><pc> ...   (SPU threads: running, waiting on a channel, stopped)
 +	// then the names: F <call index> <syscall or function>, N <P|S><k> <id> <thread>, O <id> <lv2 object>, L <labels>
++	// v02.60: K <us since start> <waker id> <woken id> <object> <waker's call index> - every PPU thread made runnable
++	// (lv2_obj::awake_unlocked) while it ran; M <id> <name> - every PPU thread
 +
 +	bool lv2_object_id(u64 id)
 +	{
@@ -16403,8 +16467,15 @@ index 000000000..b64da6129
 +				out.append(line, std::min<usz>(static_cast<usz>(n), sizeof(line) - 1));
 +		};
 +
++		// v02.60: the wake log
++		std::vector<ps4_wake_rec> wakes(1u << 18);
++		s_wake_buf = wakes.data();
++		s_wake_cap = static_cast<u32>(wakes.size());
++		s_wake_pos.store(0, std::memory_order_relaxed);
++
 +		scePthreadSetprio(scePthreadSelf(), 300);
 +		const u64 t0 = get_system_time();
++		s_probe_wakes.store(true, std::memory_order_release);
 +		const u64 t_end = t0 + static_cast<u64>(seconds * 1e6);
 +		u64 next = t0;
 +		u32 lcg = 12345;
@@ -16425,10 +16496,13 @@ index 000000000..b64da6129
 +			const auto fifo = rsx->performance_counters.state;
 +			const u64 idle_since = rsx->performance_counters.FIFO_idle_timestamp;
 +			const u64 flip_at = rsx->last_host_flip_timestamp;
-+			put(std::snprintf(line, sizeof(line), "T %llu %lld %llu %u R %u %u %u %lld",
++			const u32 fifo_put = rsx->ctrl ? static_cast<u32>(rsx->ctrl->put.load()) : 0;
++			const u32 fifo_read = rsx->fifo_ctrl ? rsx->fifo_ctrl->get_pos() : 0;
++			put(std::snprintf(line, sizeof(line), "T %llu %lld %llu %u %x %x R %u %u %u %lld",
 +				static_cast<unsigned long long>(now - t0), static_cast<long long>(now - flip_at),
-+				static_cast<unsigned long long>(rsx->int_flip_index), rsx->get_stats().draw_calls, static_cast<u32>(fifo), wait >> 24,
-+				wait & 0xffffff, fifo != rsx::FIFO::state::running ? static_cast<long long>(now - idle_since) : -1LL));
++				static_cast<unsigned long long>(rsx->int_flip_index), rsx->get_stats().draw_calls, fifo_put, fifo_read,
++				static_cast<u32>(fifo), wait >> 24, wait & 0xffffff,
++				fifo != rsx::FIFO::state::running ? static_cast<long long>(now - idle_since) : -1LL));
 +
 +			for (usz k = 0; k < ppus.size(); k++)
 +			{
@@ -16477,8 +16551,34 @@ index 000000000..b64da6129
 +			samples++;
 +		}
 +
++		s_probe_wakes.store(false, std::memory_order_release);
 +		scePthreadSetprio(scePthreadSelf(), 600);
 +		const double took = (get_system_time() - t0) / 1e6;
++
++		// writers that saw the flag before it went off finish their record
++		std::this_thread::sleep_for(std::chrono::milliseconds(5));
++		const u32 wake_count = std::min(s_wake_pos.load(), s_wake_cap);
++		for (u32 i = 0; i < wake_count; i++)
++		{
++			const ps4_wake_rec& r = wakes[i];
++			u32 fi = 0;
++			if (r.waker_fn)
++			{
++				const auto [it, added] = func_index.try_emplace(r.waker_fn, static_cast<u32>(funcs.size() + 1));
++				if (added)
++					funcs.push_back(r.waker_fn);
++				fi = it->second;
++			}
++
++			if (lv2_object_id(r.obj) && std::find(objects.begin(), objects.end(), r.obj) == objects.end())
++				objects.push_back(r.obj);
++
++			put(std::snprintf(line, sizeof(line), "K %llu %x %x %x %u\n", static_cast<unsigned long long>(r.t >= t0 ? r.t - t0 : 0),
++				r.waker, r.woken, r.obj, fi));
++		}
++
++		s_wake_buf = nullptr;
++		s_wake_cap = 0;
 +
 +		out += format("# probe: %u samples in %.2f s, every ~%u us (jittered)\n", samples, took, interval);
 +		for (usz i = 0; i < funcs.size(); i++)
@@ -16490,6 +16590,12 @@ index 000000000..b64da6129
 +		for (u32 id : objects)
 +			out += format("O 0x%x %s\n", id, lv2_object_name(id).c_str());
 +		out += format("L 0x%x\n", rsx->label_addr);
++		out += format("# wakes: %u logged (%u happened)\n", wake_count, s_wake_pos.load());
++		idm::select<named_thread<ppu_thread>>([&](u32 id, named_thread<ppu_thread>& ppu)
++		{
++			const auto name = ppu.ppu_tname.load();
++			out += format("M 0x%x %s\n", id, name ? name->c_str() : "?");
++		});
 +
 +		const std::string path = "/data/rpcs3/probe.txt";
 +		if (FILE* f = std::fopen(path.c_str(), "wb"))
@@ -16521,6 +16627,7 @@ index 000000000..b64da6129
 +		"  ppu | spu                  the emulated PPU / SPU threads: state, address\n"
 +		"  probe [s] [us] [all]       what the RSX, PPU and SPU threads do at the same moments, sampled here every ~us\n"
 +		"                             (default 10 s, 1000 us; all = every PPU thread) -> /data/rpcs3/probe.txt (tools/probe.py)\n"
++		"  peek <addr> [bytes]        guest memory as big-endian words (default 256 bytes)\n"
 +		"  stacks [name|all] [n]      host stacks of the threads whose name starts with <name> (_ = space),\n"
 +		"                             n rounds 100 ms apart: e.g. stacks (unnamed) 10 (symbolize with the oelf)\n"
 +		"  allocs on|off | allocs [n] the RSX thread's heap allocations: per second, and the n call sites with the most\n"
@@ -16606,6 +16713,23 @@ index 000000000..b64da6129
 +			return spu_reply();
 +		if (verb == "probe")
 +			return probe_reply(arg(1), arg(2), arg(3));
++		if (verb == "peek")
++		{
++			// v02.60: guest memory as big-endian words - the code a thread waits in, the data it polls
++			const u32 addr = static_cast<u32>(std::strtoul(arg(1).c_str(), nullptr, 0)) & ~3u;
++			const u32 len = std::clamp<u32>(words.size() > 2 ? static_cast<u32>(std::strtoul(arg(2).c_str(), nullptr, 0)) : 256u, 4u, 65536u) & ~3u;
++			std::string out;
++			for (u32 a = addr; a - addr < len; a += 16)
++			{
++				out += format("%08x:", a);
++				for (u32 w = a; w < a + 16 && w - addr < len; w += 4)
++				{
++					out += vm::check_addr(w, vm::page_readable, 4) ? format(" %08x", static_cast<u32>(vm::_ref<be_t<u32>>(w))) : std::string(" --------");
++				}
++				out += "\n";
++			}
++			return out;
++		}
 +		if (verb == "allocs")
 +		{
 +			// v02.51: the allocation watch (port/ps4_runtime.cpp) - the RSX thread's mallocs and where they come from
