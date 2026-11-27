@@ -272,9 +272,9 @@ What the Tekken 6 fight waits on (base PS4, Lightning Storm, ~38.5 fps = 26 ms a
 - SPU Block Size Giga vs Mega (Tekken's config, each from a fresh `boot-direct`, same fight, 60 s): 39.35 vs 39.45 fps -
   no gain. Giga's SPU kernels used ~4% less CPU a frame, but with 5 SPURS threads the fight is RSX-limited, so it
   doesn't show; Mega kept (RPCS3 calls Giga the riskier setting). Profiler on then off: 39.16 vs 39.45 (no lasting cost).
-- Absolute fps differs between sessions by up to ~4%: an app start from the PS4 home screen ran this fight at 37.8-38.4
-  from its first minutes, fresh `boot-direct` restarts at 39.2-39.5. Compare settings within one session (live A/B), or
-  over several boots each.
+- Absolute fps differs between sessions by up to ~4% (37.8-38.7 in some sessions, 39.1-39.5 in others); how the app was
+  started doesn't matter (a home-screen start measured the same way: 39.2, remote `boot-direct` restarts 39.1-39.45).
+  Compare settings within one session (live A/B), or over several boots each.
 
 ## Which PS4 (v02.35+)
 
