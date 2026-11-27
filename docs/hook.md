@@ -114,6 +114,15 @@ draws) 33.8 vs 34.8 fps. The RSX thread does less (93% -> 87%), but its draw wor
 the new thread takes ~33% of a core: with ~6 of the 7 cores busy, the extra thread and the ring passing between
 cores cost more than the FIFO decoding it removes. Kept as an experiment, off.
 
+v02.47: an "rsx draw:" line every 5 s (also in `status`) - the Vulkan draw path's ms per frame in parts. Tekken 6
+menu (base PS4): vertex upload 2.38, texture lookups 1.78, pipeline analysis 1.41, program 1.35 ms a frame.
+The profile (inclusive): draws ~60% of the RSX thread, the FIFO fast path's own loop ~14%.
+
+v02.48: `fifo-reg-table` - the FIFO fast path reads one byte per register (handler bit, state-signal class: 16
+KiB) instead of the 128 KiB handler and 64 KiB signal tables; `fp-memo-fast` - the fragment program memo tries
+the entry used last first and compares only its instruction slots (Tekken 6 patches constants before nearly
+every draw); the RSX Recorder's allocator takes a short path for the common case.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),

@@ -6506,7 +6506,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..9e80836ac 100644
+index bc04cb611..1eef1d088 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -6906,10 +6906,11 @@ index bc04cb611..9e80836ac 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1109,960 @@ namespace rsx
+@@ -930,6 +1109,1020 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
+-		fifo_ctrl->sync_get();
 +		return !(state & cpu_flag::again);
 +	}
 +
@@ -6926,12 +6927,68 @@ index bc04cb611..9e80836ac 100644
 +	// follow: transform programs and constants, inline transfers); after it, arguments it took are
 +	// skipped, and a handler that asks to run again, moves the FIFO or starts a capture stops this.
 +	// Returns the packets done.
++	//
++	// v02.47 measured the fast path at ~17% of the RSX thread (Tekken 6 menu, profiler on): ~23 ns a register,
++	// most of it two lookups per register in large tables - the handler (methods, 128 KiB) and the state
++	// signals (64 KiB) - against the Jaguar's 32 KiB L1. v02.48: one byte per register instead (16 KiB, built
++	// once from those static tables): bit 7 = a handler, bits 0-6 = the index of its state-signal mask in a table of
++	// the few distinct masks. A register without a handler takes only that byte (and the mask when it changed).
++	namespace
++	{
++		u8 s_ps4_reg_info[0x10000 / 4];
++		u32 s_ps4_signal_masks[128];
++		int s_ps4_reg_compact = -1; // -1 not built yet, 1 in use, 0 more distinct masks than fit (the big tables)
++
++		void ps4_build_reg_info()
++		{
++			u32 classes = 1;
++			s_ps4_signal_masks[0] = 0;
++
++			for (u32 reg = 0; reg < std::size(s_ps4_reg_info); reg++)
++			{
++				const u32 signals = state_signals[reg];
++				u32 c = 0;
++
++				if (signals)
++				{
++					for (c = 1; c < classes && s_ps4_signal_masks[c] != signals; c++)
++					{
++					}
++
++					if (c == classes)
++					{
++						if (classes == std::size(s_ps4_signal_masks))
++						{
++							s_ps4_reg_compact = 0;
++							return;
++						}
++
++						s_ps4_signal_masks[classes++] = signals;
++					}
++				}
++
++				s_ps4_reg_info[reg] = static_cast<u8>(c | (methods[reg] ? 0x80u : 0u));
++			}
++
++			s_ps4_reg_compact = 1;
++			ps4_trace("rsx: FIFO register table built (%u distinct state signal masks)", classes - 1);
++		}
++	}
++
 +	u32 thread::ps4_fifo_fast(u32 max_packets)
 +	{
 +		auto& f = *fifo_ctrl;
 +		rsx_state* const regs = m_ctx->register_state;
 +		u32 commands = 0;
 +		u32 done = 0;
++
++		if (s_ps4_reg_compact < 0) [[unlikely]]
++		{
++			ps4_build_reg_info();
++		}
++
++		// (switch "fifo-reg-table", bit 262144)
++		const bool compact = s_ps4_reg_compact > 0 && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 262144);
 +
 +		for (; done < max_packets; done++)
 +		{
@@ -6985,8 +7042,12 @@ index bc04cb611..9e80836ac 100644
 +
 +				regs->decode(reg, value);
 +
-+				if (const auto handler = methods[reg])
++				const u32 info = compact ? s_ps4_reg_info[reg] : (methods[reg] ? 0x80u : 0u);
++
++				if (info & 0x80)
 +				{
++					const auto handler = methods[reg];
++
 +					// The FIFO at this argument, as the normal path leaves it
 +					f.m_fifo_pos = pos + 4 + i * 4;
 +					f.m_args_ptr = ea + 4 + i * 4;
@@ -7025,7 +7086,7 @@ index bc04cb611..9e80836ac 100644
 +					if (regs->latch != value)
 +					{
 +						// Something changed, set signal flags if any specified
-+						m_graphics_state |= state_signals[reg];
++						m_graphics_state |= compact ? s_ps4_signal_masks[info] : state_signals[reg];
 +					}
 +
 +					i++;
@@ -7044,7 +7105,7 @@ index bc04cb611..9e80836ac 100644
 +
 +		m_frame_stats.fifo_commands += commands;
 +		return done;
-+	}
+ 	}
 +
 +	// PS4 (rpcs3, "fifo-thread", v02.45): the RSX thread split in two. The RSX FIFO thread reads the command
 +	// stream the PPU writes - packet headers, jumps, calls and returns, NOPs, PUT, the IO address translation,
@@ -7836,9 +7897,9 @@ index bc04cb611..9e80836ac 100644
 +		run_FIFO_packet();
 +#endif
 +
- 		fifo_ctrl->sync_get();
- 	}
- }
++		fifo_ctrl->sync_get();
++	}
++}
 +
 +#ifdef __ORBIS__
 +// "fifo thread:" line every 5 s (ps4/ps4_main.cpp perf monitor) once the RSX FIFO thread has run: what it read,
@@ -7865,7 +7926,7 @@ index bc04cb611..9e80836ac 100644
 +
 +	ps4_trace("fifo thread: %s, %.0f packets/s (%.0f argument words), idle polls %.0f/s, ring full %.0f/s, semaphore waits %.0f/s; the RSX thread found the ring empty %.0f/s",
 +		g.parked.load() ? "stopped" : "reading", rate[0], rate[1], rate[2], rate[3], rate[4], rate[5]);
-+}
+ }
 +#endif
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.h b/rpcs3/Emu/RSX/RSXFIFO.h
 index 007b71d99..db425bdf5 100644
@@ -8101,10 +8162,10 @@ index 6e1e5d747..8c928d141 100644
  		// Fault recovery
  		utils::address_range32 get_fault_range(bool writing) const;
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..34c527384 100644
+index cae668571..a235f4245 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
-@@ -52,6 +52,101 @@ extern atomic_t<u32> g_lv2_preempts_taken;
+@@ -52,6 +52,102 @@ extern atomic_t<u32> g_lv2_preempts_taken;
  
  LOG_CHANNEL(perf_log, "PERF");
  
@@ -8150,6 +8211,7 @@ index cae668571..34c527384 100644
 +		u64 last_used = 0;
 +		std::vector<v128> ucode;     // the block's 16-byte slots to the program's end, when made
 +		std::vector<u8> is_constant; // slots holding constants (not compared: games rewrite them)
++		std::vector<u16> live;       // v02.48: the other slots (instructions), the ones compared
 +
 +		program_hash_util::fragment_program_utils::fragment_program_metadata meta{};
 +
@@ -8206,7 +8268,7 @@ index cae668571..34c527384 100644
  template <>
  bool serialize<rsx::rsx_state>(utils::serial& ar, rsx::rsx_state& o)
  {
-@@ -812,7 +907,12 @@ namespace rsx
+@@ -812,7 +908,12 @@ namespace rsx
  				ar(u32{0});
  			}
  
@@ -8219,7 +8281,7 @@ index cae668571..34c527384 100644
  		}
  		else
  		{
-@@ -1074,6 +1174,14 @@ namespace rsx
+@@ -1074,6 +1175,14 @@ namespace rsx
  
  	void thread::on_task()
  	{
@@ -8234,7 +8296,7 @@ index cae668571..34c527384 100644
  		g_tls_log_prefix = []
  		{
  			const auto rsx = get_current_renderer();
-@@ -1254,8 +1362,23 @@ namespace rsx
+@@ -1254,8 +1363,23 @@ namespace rsx
  		} join_vblank_obj{};
  
  		// Raise priority above other threads
@@ -8258,7 +8320,7 @@ index cae668571..34c527384 100644
  		if (g_cfg.core.thread_scheduler != thread_scheduler_mode::os)
  		{
  			thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(thread_class::rsx));
-@@ -1311,6 +1434,11 @@ namespace rsx
+@@ -1311,6 +1435,11 @@ namespace rsx
  
  	void thread::on_exit()
  	{
@@ -8270,7 +8332,7 @@ index cae668571..34c527384 100644
  		if (zcull_ctrl)
  		{
  			zcull_ctrl->sync(this);
-@@ -1394,6 +1522,10 @@ namespace rsx
+@@ -1394,6 +1523,10 @@ namespace rsx
  				if (const u64 get_put = new_get_put.exchange(u64{umax});
  					get_put != umax)
  				{
@@ -8281,7 +8343,7 @@ index cae668571..34c527384 100644
  					vm::_ptr<atomic_be_t<u64>>(dma_address + ::offset32(&RsxDmaControl::put))->release(get_put);
  					fifo_ctrl->set_get(static_cast<u32>(get_put));
  					fifo_ctrl->abort();
-@@ -2181,8 +2313,75 @@ namespace rsx
+@@ -2181,8 +2314,122 @@ namespace rsx
  		const auto [program_offset, program_location] = method_registers.shader_program_address();
  		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
  
@@ -8295,19 +8357,56 @@ index cae668571..34c527384 100644
 +		ps4_fp_memo_entry* const set = memo_on ? ps4_memo_set(s_fp_memo, program_address) : nullptr;
 +		m_frame_stats.fp_analyses++;
 +
-+		for (u32 w = 0; memo_on && w < c_memo_ways && !memo; w++)
-+		{
-+			const auto& e = set[w];
-+			bool same = e.address == program_address && !e.ucode.empty();
++		// v02.48 ("fp-memo-fast", bit 524288): the entries of this block, the one used last first, compared on their
++		// instruction slots only (a list made with the entry) - Tekken 6 patches a program's constants before
++		// nearly every draw, so this ran ~570 times a frame (3.1% of the RSX thread, v02.47 profile)
++		const bool fast_compare = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 524288);
++		u32 order[c_memo_ways];
++		u32 candidates = 0;
 +
-+			for (usz i = 0; same && i < e.ucode.size(); i++)
++		for (u32 w = 0; memo_on && w < c_memo_ways; w++)
++		{
++			if (set[w].address == program_address && !set[w].ucode.empty())
 +			{
-+				same = e.is_constant[i] || !(v128::loadu(data_ptr, i)._u ^ e.ucode[i]._u);
++				order[candidates++] = w;
++			}
++		}
++
++		for (u32 a = 1; fast_compare && a < candidates; a++)
++		{
++			for (u32 b = a; b > 0 && set[order[b]].last_used > set[order[b - 1]].last_used; b--)
++			{
++				std::swap(order[b], order[b - 1]);
++			}
++		}
++
++		for (u32 k = 0; k < candidates && !memo; k++)
++		{
++			const auto& e = set[order[k]];
++			bool same = true;
++
++			if (fast_compare)
++			{
++				for (const u16 i : e.live)
++				{
++					if (v128::loadu(data_ptr, i)._u ^ e.ucode[i]._u)
++					{
++						same = false;
++						break;
++					}
++				}
++			}
++			else
++			{
++				for (usz i = 0; same && i < e.ucode.size(); i++)
++				{
++					same = e.is_constant[i] || !(v128::loadu(data_ptr, i)._u ^ e.ucode[i]._u);
++				}
 +			}
 +
 +			if (same)
 +			{
-+				memo = &set[w];
++				memo = &set[order[k]];
 +			}
 +		}
 +
@@ -8340,6 +8439,16 @@ index cae668571..34c527384 100644
 +				}
 +			}
 +
++			memo->live.clear();
++
++			for (u32 i = 0; i < slots; i++)
++			{
++				if (!memo->is_constant[i])
++				{
++					memo->live.push_back(static_cast<u16>(i));
++				}
++			}
++
 +			memo->meta = current_fp_metadata;
 +			memo->program = nullptr;
 +		}
@@ -8357,7 +8466,7 @@ index cae668571..34c527384 100644
  
  		current_fragment_program.data = (static_cast<u8*>(data_ptr) + current_fp_metadata.program_start_offset);
  		current_fragment_program.offset = program_offset + current_fp_metadata.program_start_offset;
-@@ -2191,6 +2390,21 @@ namespace rsx
+@@ -2191,6 +2438,21 @@ namespace rsx
  		current_fragment_program.texture_state.import(current_fp_texture_state, current_fp_metadata.referenced_textures_mask);
  		current_fragment_program.valid = true;
  
@@ -8379,7 +8488,7 @@ index cae668571..34c527384 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2231,15 +2445,107 @@ namespace rsx
+@@ -2231,15 +2493,107 @@ namespace rsx
  		current_vertex_program.data.reserve(512 * 4);
  		current_vertex_program.jump_table.clear();
  
@@ -8487,7 +8596,7 @@ index cae668571..34c527384 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2258,6 +2564,31 @@ namespace rsx
+@@ -2258,6 +2612,31 @@ namespace rsx
  
  	void thread::analyse_current_rsx_pipeline()
  	{
@@ -8519,7 +8628,7 @@ index cae668571..34c527384 100644
  		m_program_cache_hint.invalidate(m_graphics_state.load());
  
  		if (u32 export_ctrl = get_fragment_program_export_config();
-@@ -2975,6 +3306,12 @@ namespace rsx
+@@ -2975,6 +3354,12 @@ namespace rsx
  
  	void thread::recover_fifo(std::source_location src_loc)
  	{
@@ -8532,7 +8641,7 @@ index cae668571..34c527384 100644
  		bool kill_itself = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::as_ps3;
  
  		const u64 current_time = get_system_time();
-@@ -3395,6 +3732,20 @@ namespace rsx
+@@ -3395,6 +3780,20 @@ namespace rsx
  		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
  		rsx::mm_flush_lazy();
  
@@ -8553,7 +8662,7 @@ index cae668571..34c527384 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
-@@ -3470,13 +3821,76 @@ namespace rsx
+@@ -3470,13 +3869,76 @@ namespace rsx
  
  			if (g_cfg.video.frame_skip_enabled)
  			{
@@ -8580,7 +8689,9 @@ index cae668571..34c527384 100644
 +						const u64 frame_us = m_ps4_skip_wall / m_ps4_skip_frames;
 +						const bool rsx_busy = m_ps4_skip_idle * 100 < m_ps4_skip_wall * 7;   // over 93%
 +						const bool rsx_spare = m_ps4_skip_idle * 100 > m_ps4_skip_wall * 15; // under 85%
-+
+ 
+-				if (m_skip_frame_ctr >= g_cfg.video.consecutive_frames_to_draw)
+-					m_skip_frame_ctr = -g_cfg.video.consecutive_frames_to_skip;
 +						if (frame_us < 17'500 || rsx_spare || m_ps4_skip_wall > 16'000'000)
 +						{
 +							// fast enough, or the RSX thread has time to spare (or a pause): skip less
@@ -8590,7 +8701,8 @@ index cae668571..34c527384 100644
 +						{
 +							m_ps4_skip_every = m_ps4_skip_every == 0 ? 8 : std::max<u32>(1, m_ps4_skip_every - 1);
 +						}
-+
+ 
+-				skip_current_frame = (m_skip_frame_ctr < 0);
 +						m_ps4_skip_frames = 0;
 +						m_ps4_skip_wall = 0;
 +						m_ps4_skip_idle = 0;
@@ -8610,31 +8722,28 @@ index cae668571..34c527384 100644
 +#endif
 +				{
 +					m_skip_frame_ctr++;
- 
--				if (m_skip_frame_ctr >= g_cfg.video.consecutive_frames_to_draw)
--					m_skip_frame_ctr = -g_cfg.video.consecutive_frames_to_skip;
++
 +					if (m_skip_frame_ctr >= g_cfg.video.consecutive_frames_to_draw)
 +						m_skip_frame_ctr = -g_cfg.video.consecutive_frames_to_skip;
 +
 +					skip_current_frame = (m_skip_frame_ctr < 0);
 +				}
- 
--				skip_current_frame = (m_skip_frame_ctr < 0);
++
 +#ifdef __ORBIS__
 +				g_ps4_frames_skipped += skip_current_frame;
 +#endif
- 			}
++			}
 +#ifdef __ORBIS__
 +			else
 +			{
 +				// frame skip switched off live: the next frame is drawn
 +				skip_current_frame = false;
-+			}
+ 			}
 +#endif
  		}
  		else
  		{
-@@ -3498,9 +3912,22 @@ namespace rsx
+@@ -3498,9 +3960,22 @@ namespace rsx
  			thread_ctrl::wait_for(30'000);
  		}
  
@@ -15117,10 +15226,10 @@ index 000000000..502b8b66e
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..0b9bd1cd3
+index 000000000..0923660d0
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2765 @@
+@@ -0,0 +1,2767 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -15422,6 +15531,8 @@ index 000000000..0b9bd1cd3
 +	{"fifo-fast-path", 32768, "RSX FIFO: plain method packets straight from FIFO memory, one tight loop, handlers given the FIFO state they expect (RSXFIFO.cpp)"},
 +	{"submit-no-dma-sync", 65536, "the RSX thread doesn't wait for the offloader (and its previous queue submit) before closing a command buffer; the submit goes behind the offloader's copies anyway (VKGSRender.cpp)"},
 +	{"submit-done-throttle", 131072, "sceGnmSubmitDone at most every 12 ms instead of after every queue submit (ac_ps4_drm.c)"},
++	{"fifo-reg-table", 262144, "RSX FIFO fast path: one byte per register (handler bit, state signal class) instead of the 128 KiB handler and 64 KiB signal tables (RSXFIFO.cpp)"},
++	{"fp-memo-fast", 524288, "fragment program memo: the entry used last first, only its instruction slots compared (RSXThread.cpp)"},
 +};
 +
 +extern "C" void ac_ps4_set_options(unsigned opts); // port/mesa/ac_ps4_drm.c
@@ -18899,10 +19010,10 @@ index 000000000..06e1f2888
 +PS4_EMPTY_TLS_INIT(_ZTHN7lv2_obj25g_postpone_notify_barrierE)
 diff --git a/rpcs3/ps4/ps4_vulkan.cpp b/rpcs3/ps4/ps4_vulkan.cpp
 new file mode 100644
-index 000000000..998cebdb1
+index 000000000..67f38b26f
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_vulkan.cpp
-@@ -0,0 +1,1861 @@
+@@ -0,0 +1,1877 @@
 +// rpcs3: Vulkan on the PS4 - the loader's role for the statically linked RADV, and window system
 +// integration on VideoOut (from Crema's PS4WSI.cpp / DeCast-S4's ps4_wsi.cpp).
 +//
@@ -20071,8 +20182,22 @@ index 000000000..998cebdb1
 +		std::vector<u8*> big;
 +		usz chunk = 0;
 +		usz used = 0;
++		u8* cur = nullptr; // v02.48: chunks[chunk] once there is one
 +
 +		void* alloc(usz size, usz align)
++		{
++			// v02.48: the common case first - 16-byte aligned, in the current chunk (the allocator was 1.2% of the
++			// RSX thread, v02.47 profile: several calls a draw, through Mesa's allocation callbacks)
++			if (const usz offset = (used + 15) & ~usz{15}; cur && offset + size <= c_chunk) [[likely]]
++			{
++				used = offset + size;
++				return cur + offset;
++			}
++
++			return alloc_slow(size, align);
++		}
++
++		void* alloc_slow(usz size, usz align)
 +		{
 +			// malloc's blocks are 16-byte aligned: enough for every copy here (Vulkan structs, handles)
 +			align = std::clamp<usz>(align, 8, 16);
@@ -20093,7 +20218,8 @@ index 000000000..998cebdb1
 +					if (offset + size <= c_chunk)
 +					{
 +						used = offset + size;
-+						return chunks[chunk] + offset;
++						cur = chunks[chunk];
++						return cur + offset;
 +					}
 +
 +					chunk++;
@@ -20115,6 +20241,7 @@ index 000000000..998cebdb1
 +			big.clear();
 +			chunk = 0;
 +			used = 0;
++			cur = chunks.empty() ? nullptr : chunks[0];
 +		}
 +	};
 +
