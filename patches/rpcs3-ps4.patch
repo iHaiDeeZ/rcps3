@@ -5589,10 +5589,10 @@ index 942bb7ebf..c7394085d 100644
  		{
  			return m_texture_upload_calls_this_frame;
 diff --git a/rpcs3/Emu/RSX/Core/RSXDisplay.h b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-index 6a04374e1..16af833de 100644
+index 6a04374e1..488013f95 100644
 --- a/rpcs3/Emu/RSX/Core/RSXDisplay.h
 +++ b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-@@ -64,6 +64,18 @@ namespace rsx
+@@ -64,9 +64,45 @@ namespace rsx
  		u32 program_cache_lookups_total;
  		u32 program_cache_lookups_ellided;
  
@@ -5608,9 +5608,36 @@ index 6a04374e1..16af833de 100644
 +		u32 fp_analyses;   // fragment program ucode changes
 +		u32 fp_memo_hits;
 +
++		// PS4 (rpcs3, v02.47): the draw path's parts (us, timed frames only), for the "rsx draw:" line - indices
++		// in ps4_draw_part (VKDraw.cpp, ps4/ps4_main.cpp)
++		s64 ps4_draw[14];
++
  		framebuffer_statistics_t framebuffer_stats;
  	};
  
++	// PS4 (rpcs3, v02.47): frame_statistics_t::ps4_draw - where a draw's time goes, in the order it is spent
++	enum ps4_draw_part : u32
++	{
++		ps4_draw_analyse,    // VKGSRender::end: analyse_current_rsx_pipeline (program ucode, texture state)
++		ps4_draw_tex_lookup, // load_texture_env: texture cache lookups
++		ps4_draw_program,    // load_program: the pipeline
++		ps4_draw_vconst,     // load_program_env: vertex environment, transform constants
++		ps4_draw_fconst,     // ... fragment constants
++		ps4_draw_state_bufs, // ... fragment environment, texture parameters, stipple, interpreter
++		ps4_draw_binds,      // ... uniform binds, the rest
++		ps4_draw_barriers,   // render target write barriers
++		ps4_draw_tex_bind,   // bind_texture_env
++		ps4_draw_vertex,     // emit_geometry: vertex layout and upload
++		ps4_draw_emit_setup, // ... program bind, vertex environment, dynamic state
++		ps4_draw_exec,       // ... the draw commands
++		ps4_draw_tail,       // end(): render target bookkeeping, rsx::thread::end
++		ps4_draw_begin,      // VKGSRender::begin: render targets (init_buffers)
++		ps4_draw_parts
++	};
++
+ 	struct frame_time_t
+ 	{
+ 		u64 preempt_count;
 diff --git a/rpcs3/Emu/RSX/NV47/HW/nv308a.cpp b/rpcs3/Emu/RSX/NV47/HW/nv308a.cpp
 index ab811eb2b..387ad7f5d 100644
 --- a/rpcs3/Emu/RSX/NV47/HW/nv308a.cpp
@@ -6479,10 +6506,19 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..6a5c0d6ea 100644
+index bc04cb611..9e80836ac 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
-@@ -18,6 +18,26 @@ using spu_rdata_t = std::byte[128];
+@@ -11,6 +11,8 @@
+ 
+ #include "util/asm.hpp"
+ 
++#include <condition_variable>
++#include <mutex>
+ #include <thread>
+ 
+ using spu_rdata_t = std::byte[128];
+@@ -18,6 +20,26 @@ using spu_rdata_t = std::byte[128];
  extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
  extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
  
@@ -6509,7 +6545,7 @@ index bc04cb611..6a5c0d6ea 100644
  namespace rsx
  {
  	namespace FIFO
-@@ -36,15 +56,19 @@ namespace rsx
+@@ -36,15 +58,19 @@ namespace rsx
  
  		void FIFO_control::sync_get() const
  		{
@@ -6536,7 +6572,7 @@ index bc04cb611..6a5c0d6ea 100644
  		}
  
  		void FIFO_control::restore_state(u32 cmd, u32 count, u32 position)
-@@ -53,6 +77,9 @@ namespace rsx
+@@ -53,6 +79,9 @@ namespace rsx
  			m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
  			m_remaining_commands = count;
  			m_fifo_pos = position - (count ? 4 : 0);
@@ -6546,7 +6582,7 @@ index bc04cb611..6a5c0d6ea 100644
  			m_args_ptr = m_iotable->get_addr(m_fifo_pos);
  			m_command_reg = (m_cmd & 0xffff) + m_command_inc * (((m_cmd >> 18) - count) & 0x7ff) - m_command_inc;
  		}
-@@ -61,7 +88,11 @@ namespace rsx
+@@ -61,7 +90,11 @@ namespace rsx
  		{
  			m_fifo_pos += 4;
  
@@ -6558,7 +6594,7 @@ index bc04cb611..6a5c0d6ea 100644
  			{
  				// NOTE: Only supposed to be invoked to wait for a single arg on command[0] (4 bytes)
  				// Wait for put to allow us to procceed execution
-@@ -221,6 +252,7 @@ namespace rsx
+@@ -221,6 +254,7 @@ namespace rsx
  		void FIFO_control::set_get(u32 get, u32 spin_cmd)
  		{
  			invalidate_cache();
@@ -6566,7 +6602,7 @@ index bc04cb611..6a5c0d6ea 100644
  
  			m_thread->last_code_jump = m_fifo_pos;
  
-@@ -246,6 +278,15 @@ namespace rsx
+@@ -246,6 +280,15 @@ namespace rsx
  				return {};
  			}
  
@@ -6582,7 +6618,7 @@ index bc04cb611..6a5c0d6ea 100644
  			if (g_cfg.core.rsx_fifo_accuracy)
  			{
  				// Return a pointer to the cache storage with confined access
-@@ -312,11 +353,33 @@ namespace rsx
+@@ -312,11 +355,33 @@ namespace rsx
  				}
  				else
  				{
@@ -6616,7 +6652,7 @@ index bc04cb611..6a5c0d6ea 100644
  
  					m_args_ptr += 4;
  					arg = vm::read32(m_args_ptr);
-@@ -357,6 +420,19 @@ namespace rsx
+@@ -357,6 +422,19 @@ namespace rsx
  			m_remaining_commands = 0;
  		}
  
@@ -6636,7 +6672,7 @@ index bc04cb611..6a5c0d6ea 100644
  		void FIFO_control::read(register_pair& data)
  		{
  			if (m_remaining_commands)
-@@ -390,9 +466,26 @@ namespace rsx
+@@ -390,9 +468,26 @@ namespace rsx
  				m_memwatch_cmp = 0;
  			}
  
@@ -6663,7 +6699,7 @@ index bc04cb611..6a5c0d6ea 100644
  
  				if (put == m_fifo_pos)
  				{
-@@ -404,6 +497,11 @@ namespace rsx
+@@ -404,6 +499,11 @@ namespace rsx
  				if (const u32 addr = m_iotable->get_addr(m_fifo_pos); addr + 1)
  				{
  					m_cmd = vm::read32(addr);
@@ -6675,7 +6711,7 @@ index bc04cb611..6a5c0d6ea 100644
  				}
  				else
  				{
-@@ -487,6 +585,21 @@ namespace rsx
+@@ -487,6 +587,21 @@ namespace rsx
  				return;
  			}
  
@@ -6697,7 +6733,7 @@ index bc04cb611..6a5c0d6ea 100644
  			inc_get(true); // Wait for data block to become available
  
  			// Validate the args ptr if the command attempts to read from it
-@@ -665,7 +778,9 @@ namespace rsx
+@@ -665,7 +780,9 @@ namespace rsx
  		}
  	}
  
@@ -6708,7 +6744,7 @@ index bc04cb611..6a5c0d6ea 100644
  	{
  		FIFO::register_pair command;
  		fifo_ctrl->read(command);
-@@ -684,7 +799,7 @@ namespace rsx
+@@ -684,7 +801,7 @@ namespace rsx
  					performance_counters.state = FIFO::state::nop;
  				}
  
@@ -6717,7 +6753,7 @@ index bc04cb611..6a5c0d6ea 100644
  			}
  			case FIFO::FIFO_EMPTY:
  			{
-@@ -695,21 +810,27 @@ namespace rsx
+@@ -695,21 +812,27 @@ namespace rsx
  				}
  				else
  				{
@@ -6748,7 +6784,7 @@ index bc04cb611..6a5c0d6ea 100644
  			}
  			}
  
-@@ -738,7 +859,7 @@ namespace rsx
+@@ -738,7 +861,7 @@ namespace rsx
  
  				//rsx_log.warning("rsx jump(0x%x) #addr=0x%x, cmd=0x%x, get=0x%x, put=0x%x", offs, m_ioAddress + get, cmd, get, put);
  				fifo_ctrl->set_get(offs, cmd);
@@ -6757,7 +6793,7 @@ index bc04cb611..6a5c0d6ea 100644
  			}
  			if ((cmd & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD)
  			{
-@@ -747,14 +868,14 @@ namespace rsx
+@@ -747,14 +870,14 @@ namespace rsx
  					// Only one layer is allowed in the call stack.
  					rsx_log.error("FIFO: CALL found inside a subroutine (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -6774,7 +6810,7 @@ index bc04cb611..6a5c0d6ea 100644
  			}
  			if ((cmd & RSX_METHOD_RETURN_MASK) == RSX_METHOD_RETURN_CMD)
  			{
-@@ -762,7 +883,7 @@ namespace rsx
+@@ -762,7 +885,7 @@ namespace rsx
  				{
  					rsx_log.error("FIFO: RET found without corresponding CALL (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -6783,7 +6819,7 @@ index bc04cb611..6a5c0d6ea 100644
  				}
  
  				// Optimize returning to another CALL
-@@ -778,14 +899,14 @@ namespace rsx
+@@ -778,14 +901,14 @@ namespace rsx
  							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
  							last_known_code_start = ctrl->get;
  							fifo_ret_addr += 4;
@@ -6800,7 +6836,7 @@ index bc04cb611..6a5c0d6ea 100644
  			}
  
  			// If we reached here, this is likely an error
-@@ -809,6 +930,58 @@ namespace rsx
+@@ -809,6 +932,58 @@ namespace rsx
  			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
  		}
  
@@ -6859,7 +6895,7 @@ index bc04cb611..6a5c0d6ea 100644
  		do
  		{
  			if (capture_current_frame) [[unlikely]]
-@@ -910,6 +1083,10 @@ namespace rsx
+@@ -910,6 +1085,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
  
@@ -6870,7 +6906,7 @@ index bc04cb611..6a5c0d6ea 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1107,949 @@ namespace rsx
+@@ -930,6 +1109,960 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -7051,6 +7087,8 @@ index bc04cb611..6a5c0d6ea 100644
 +			alignas(64) std::atomic<u32> park{1}; // the RSX thread asks the FIFO thread to stop (it starts stopped)
 +			std::atomic<u32> parked{1};           // the FIFO thread is stopped and touches nothing
 +			std::atomic<bool> started{false};
++			std::mutex park_mutex;                // v02.47: a stopped FIFO thread sleeps on this until it is wanted
++			std::condition_variable park_cv;
 +
 +			// The FIFO thread's own (set by the RSX thread while it is stopped)
 +			::rsx::thread* rsx = nullptr;
@@ -7434,7 +7472,9 @@ index bc04cb611..6a5c0d6ea 100644
 +						stopped = true;
 +					}
 +
-+					ps4_spin_sleep(200);
++					// Asleep until the RSX thread wants it again (v02.46 polled every 200 us: ~11% of a core)
++					std::unique_lock lock(g.park_mutex);
++					g.park_cv.wait_for(lock, std::chrono::milliseconds(100), [] { return !g.park.load(std::memory_order_seq_cst); });
 +					continue;
 +				}
 +
@@ -7527,6 +7567,13 @@ index bc04cb611..6a5c0d6ea 100644
 +		m_ps4_fe_active = true;
 +		ps4_trace("fifo thread: on at FIFO position 0x%x", m_ps4_pos);
 +		g.park.store(0, std::memory_order_seq_cst);
++
++		{
++			// (under the lock: the FIFO thread checks `park` under it before it sleeps - no lost wake-up)
++			std::lock_guard lock(g.park_mutex);
++		}
++
++		g.park_cv.notify_all();
 +	}
 +
 +	void thread::ps4_fe_deactivate()
@@ -8708,13 +8755,18 @@ index 72c0fee56..fe513d735 100644
  
  	struct submit_packet
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-index 0f387462b..9ab24c378 100644
+index 0f387462b..7c7f1c278 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-@@ -9,6 +9,66 @@
+@@ -9,6 +9,76 @@
  #include "vkutils/chip_class.h"
  #include <vulkan/vulkan_core.h>
  
++#ifndef __ORBIS__
++#define PS4_DRAW_T(field, part) m_frame_stats.field += m_profiler.duration()
++#define PS4_DRAW_ONLY(part) do {} while (0)
++#endif
++
 +#ifdef __ORBIS__
 +// PS4 (rpcs3): fragment texture lookups remembered by the texture's registers. Tekken 6 looked up ~450
 +// textures a frame (~2.5 us each on the Jaguar, 4.5% of the RSX thread, v02.25 profile) while only 2
@@ -8726,6 +8778,11 @@ index 0f387462b..9ab24c378 100644
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 2 = texture-memo off
 +extern std::atomic<u32> g_ps4_rsx_skip_first, g_ps4_rsx_skip_end, g_ps4_rsx_draw_dump; // remote rsx-skip, rsx-draw
 +void ps4_trace(const char* fmt, ...);
++
++// PS4 (rpcs3, v02.47): the time since the last checkpoint to one of the "rsx:" line's totals and to its part of the
++// draw path ("rsx draw:" line; timed frames only, as the totals)
++#define PS4_DRAW_T(field, part) do { const s64 ps4_d = m_profiler.duration(); m_frame_stats.field += ps4_d; m_frame_stats.ps4_draw[rsx::part] += ps4_d; } while (0)
++#define PS4_DRAW_ONLY(part) do { m_frame_stats.ps4_draw[rsx::part] += m_profiler.duration(); } while (0)
 +
 +namespace
 +{
@@ -8778,7 +8835,25 @@ index 0f387462b..9ab24c378 100644
  namespace vk
  {
  	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
-@@ -290,6 +350,19 @@ void VKGSRender::load_texture_env()
+@@ -203,7 +273,7 @@ void VKGSRender::update_draw_state()
+ 	if (!(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state))
+ 	{
+ 		// Dynamic state already set
+-		m_frame_stats.setup_time += m_profiler.duration();
++		PS4_DRAW_T(setup_time, ps4_draw_emit_setup);
+ 		return;
+ 	}
+ 
+@@ -263,7 +333,7 @@ void VKGSRender::update_draw_state()
+ 
+ 	m_current_command_buffer->flags &= ~vk::command_buffer::cb_reload_dynamic_state;
+ 	m_graphics_state.clear(rsx::pipeline_state::polygon_offset_state_dirty | rsx::pipeline_state::depth_bounds_state_dirty);
+-	m_frame_stats.setup_time += m_profiler.duration();
++	PS4_DRAW_T(setup_time, ps4_draw_emit_setup);
+ }
+ 
+ void VKGSRender::load_texture_env()
+@@ -290,6 +360,19 @@ void VKGSRender::load_texture_env()
  
  	std::lock_guard lock(m_sampler_mutex);
  
@@ -8798,7 +8873,7 @@ index 0f387462b..9ab24c378 100644
  	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
  	{
  		if (!(textures_ref & 1))
-@@ -322,7 +395,36 @@ void VKGSRender::load_texture_env()
+@@ -322,7 +405,36 @@ void VKGSRender::load_texture_env()
  			continue;
  		}
  
@@ -8835,7 +8910,56 @@ index 0f387462b..9ab24c378 100644
  		if (!sampler_state->validate())
  		{
  			continue;
-@@ -1262,6 +1364,18 @@ void VKGSRender::begin()
+@@ -1023,7 +1135,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+ 		return;
+ 	}
+ 
+-	m_frame_stats.vertex_upload_time += m_profiler.duration();
++	PS4_DRAW_T(vertex_upload_time, ps4_draw_vertex);
+ 
+ 	// Faults are allowed during vertex upload. Ensure consistent CB state after uploads.
+ 	// Queries are spawned and closed outside render pass scope for consistency reasons.
+@@ -1152,7 +1264,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+ 	}
+ 
+ 	// Bind the new set of descriptors for use with this draw call
+-	m_frame_stats.setup_time += m_profiler.duration();
++	PS4_DRAW_T(setup_time, ps4_draw_emit_setup);
+ 
+ 	if (!upload_info.index_info)
+ 	{
+@@ -1233,11 +1345,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
+ 		}
+ 	}
+ 
+-	m_frame_stats.draw_exec_time += m_profiler.duration();
++	PS4_DRAW_T(draw_exec_time, ps4_draw_exec);
+ }
+ 
+ void VKGSRender::begin()
+ {
++#ifdef __ORBIS__
++	m_profiler.start(); // "rsx draw:" begin
++#endif
++
+ 	// Save shader state now before prefetch and loading happens
+ 	m_interpreter_state = (m_graphics_state.load() & rsx::pipeline_state::invalidate_pipeline_bits);
+ 
+@@ -1247,6 +1363,7 @@ void VKGSRender::begin()
+ 		swapchain_unavailable ||
+ 		cond_render_ctrl.disable_rendering())
+ 	{
++		PS4_DRAW_ONLY(ps4_draw_begin);
+ 		return;
+ 	}
+ 
+@@ -1258,10 +1375,24 @@ void VKGSRender::begin()
+ 		m_prev_program = m_program;
+ 		m_program = nullptr;
+ 	}
++
++	PS4_DRAW_ONLY(ps4_draw_begin);
+ }
  
  void VKGSRender::end()
  {
@@ -8854,10 +8978,30 @@ index 0f387462b..9ab24c378 100644
  	if (skip_current_frame || !m_graphics_state.test(rsx::rtt_config_valid) || swapchain_unavailable || cond_render_ctrl.disable_rendering())
  	{
  		execute_nop_draw();
-@@ -1309,6 +1423,76 @@ void VKGSRender::end()
- 	load_program_env();
- 	m_frame_stats.setup_time += m_profiler.duration();
+@@ -1290,10 +1421,10 @@ void VKGSRender::end()
  
+ 	analyse_current_rsx_pipeline();
+ 
+-	m_frame_stats.setup_time += m_profiler.duration();
++	PS4_DRAW_T(setup_time, ps4_draw_analyse);
+ 
+ 	load_texture_env();
+-	m_frame_stats.textures_upload_time += m_profiler.duration();
++	PS4_DRAW_T(textures_upload_time, ps4_draw_tex_lookup);
+ 
+ 	if (!load_program())
+ 	{
+@@ -1305,9 +1436,81 @@ void VKGSRender::end()
+ 		return;
+ 	}
+ 
++	PS4_DRAW_T(setup_time, ps4_draw_program);
++
+ 	// Load program execution environment
+ 	load_program_env();
+-	m_frame_stats.setup_time += m_profiler.duration();
++	PS4_DRAW_T(setup_time, ps4_draw_binds);
++
 +#ifdef __ORBIS__
 +	// PS4 (rpcs3): remote "rsx-draw <n>": this draw's state in boot-trace.log - RSX registers as the game
 +	// set them and what RPCS3 made of them (Vulkan formats of render targets and textures)
@@ -8927,15 +9071,53 @@ index 0f387462b..9ab24c378 100644
 +		}
 +	}
 +#endif
-+
+ 
  	// Apply write memory barriers
  	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
- 	{
+@@ -1337,7 +1540,7 @@ void VKGSRender::end()
+ 
+ 	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
+ 
+-	m_frame_stats.setup_time += m_profiler.duration();
++	PS4_DRAW_T(setup_time, ps4_draw_barriers);
+ 
+ 	// Now bind the shader resources. It is important that this takes place after the barriers so that we don't end up with stale descriptors
+ 	for (int retry = 0; retry < 3; ++retry)
+@@ -1373,7 +1576,7 @@ void VKGSRender::end()
+ 	}
+ 
+ 	m_texture_cache.release_uncached_temporary_subresources();
+-	m_frame_stats.textures_upload_time += m_profiler.duration();
++	PS4_DRAW_T(textures_upload_time, ps4_draw_tex_bind);
+ 
+ 	u32 sub_index = 0;               // RSX subdraw ID
+ 	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value
+@@ -1406,4 +1609,5 @@ void VKGSRender::end()
+ 	m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
+ 
+ 	rsx::thread::end();
++	PS4_DRAW_ONLY(ps4_draw_tail);
+ }
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..421ec8973 100644
+index 929b70d9c..22486f6d3 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-@@ -1029,6 +1029,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
+@@ -26,6 +26,14 @@
+ #include "util/asm.hpp"
+ #include <vulkan/vulkan_core.h>
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3, v02.47): the time since the last checkpoint to the "rsx:" line's setup total and to its part of the
++// draw path ("rsx draw:" line, VKDraw.cpp)
++#define PS4_DRAW_SETUP(part) do { const s64 ps4_d = m_profiler.duration(); m_frame_stats.setup_time += ps4_d; m_frame_stats.ps4_draw[rsx::part] += ps4_d; } while (0)
++#else
++#define PS4_DRAW_SETUP(part) do {} while (0)
++#endif
++
+ namespace vk
+ {
+ 	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
+@@ -1029,6 +1037,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
  {
  	ensure(!vk::is_uninterruptible() && rsx::get_current_renderer()->is_current_thread());
  
@@ -8948,7 +9130,7 @@ index 929b70d9c..421ec8973 100644
  	bool texture_cache_relieved = false;
  	if (severity >= rsx::problem_severity::fatal)
  	{
-@@ -1891,7 +1897,9 @@ bool VKGSRender::load_program()
+@@ -1891,7 +1905,9 @@ bool VKGSRender::load_program()
  	{
  		vk::enter_uninterruptible();
  
@@ -8958,7 +9140,34 @@ index 929b70d9c..421ec8973 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
-@@ -2382,6 +2390,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
+@@ -2069,6 +2085,8 @@ void VKGSRender::load_program_env()
+ 		}
+ 	}
+ 
++	PS4_DRAW_SETUP(ps4_draw_vconst);
++
+ 	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
+ 	{
+ 		// Fragment constants
+@@ -2087,6 +2105,8 @@ void VKGSRender::load_program_env()
+ 		}
+ 	}
+ 
++	PS4_DRAW_SETUP(ps4_draw_fconst);
++
+ 	if (update_fragment_env)
+ 	{
+ 		m_fragment_env_dynamic_offset = m_fragment_env_ring_info.static_alloc<32>();
+@@ -2162,6 +2182,8 @@ void VKGSRender::load_program_env()
+ 		}
+ 	}
+ 
++	PS4_DRAW_SETUP(ps4_draw_state_bufs);
++
+ 	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
+ 	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
+ 	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
+@@ -2382,6 +2404,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
  	prepare_rtts(context);
  }
  
@@ -8969,7 +9178,7 @@ index 929b70d9c..421ec8973 100644
  void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore, VkPipelineStageFlags pipeline_stage_flags)
  {
  	ensure(!m_queue_status.test_and_set(flush_queue_state::flushing));
-@@ -2391,7 +2403,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
+@@ -2391,7 +2417,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
  
  	// Workaround for deadlock occuring during RSX offloader fault
  	// TODO: Restructure command submission infrastructure to avoid this condition
@@ -8987,7 +9196,7 @@ index 929b70d9c..421ec8973 100644
  	const VkBool32 force_flush = !sync_success;
  
  	if (vk::test_status_interrupt(vk::heap_dirty))
-@@ -2725,6 +2747,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+@@ -2725,6 +2761,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
  		free(packet);
  		break;
  	}
@@ -14225,7 +14434,7 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..97cfa4ac8
+index 000000000..502b8b66e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
 @@ -0,0 +1,677 @@
@@ -14628,7 +14837,7 @@ index 000000000..97cfa4ac8
 +		if (verb == "status")
 +		{
 +			std::string out;
-+			for (std::string_view prefix : {"perf:", "rsx:", "rsx work:", "submits:", "vk record:", "fifo thread:", "gpu:", "gpu waits:", "audio:", "sync:", "snr:", "precise sleeps:"})
++			for (std::string_view prefix : {"perf:", "rsx:", "rsx work:", "rsx draw:", "submits:", "vk record:", "fifo thread:", "gpu:", "gpu waits:", "audio:", "sync:", "snr:", "precise sleeps:"})
 +			{
 +				if (std::string line = latest_line(prefix); !line.empty())
 +					out += line + "\n";
@@ -14908,10 +15117,10 @@ index 000000000..97cfa4ac8
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..c1bee7627
+index 000000000..0b9bd1cd3
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2750 @@
+@@ -0,0 +1,2765 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -15013,6 +15222,7 @@ index 000000000..c1bee7627
 +		u64 fifo_commands, texture_lookups, texture_cpu_uploads, texture_copies_ellided, texture_flushes, vertex_bytes;
 +		u64 vertex_cache_requests, vertex_cache_misses, program_lookups, program_lookups_ellided;
 +		u64 vp_analyses, vp_memo_hits, fp_analyses, fp_memo_hits;
++		u64 draw_us[rsx::ps4_draw_parts]; // v02.47: the draw path's parts (timed frames)
 +	};
 +
 +	std::mutex s_frame_mutex;
@@ -15045,6 +15255,11 @@ index 000000000..c1bee7627
 +		s_frames.textures_us += stats.textures_upload_time;
 +		s_frames.exec_us += stats.draw_exec_time;
 +		s_frames.flip_us += stats.flip_time;
++
++		for (u32 i = 0; i < rsx::ps4_draw_parts; i++)
++		{
++			s_frames.draw_us[i] += stats.ps4_draw[i];
++		}
 +	}
 +
 +	s_frames.submits += stats.submit_count;
@@ -17044,6 +17259,15 @@ index 000000000..c1bee7627
 +							w.vertex_cache_requests / f, w.program_lookups / f, w.program_lookups_ellided / f,
 +							w.vp_analyses / f, w.vp_memo_hits / f, w.fp_analyses / f, w.fp_memo_hits / f,
 +							off.empty() ? "" : " | off: ", off.c_str());
++
++						// v02.47: the draw path's parts, ms per frame (VKDraw.cpp, VKGSRender.cpp; RSXDisplay.h ps4_draw_part)
++						const double t = 1000. * std::max(w.timed_frames, 1u);
++						const auto& d = w.draw_us;
++						ps4_trace("rsx draw: per frame analyse %.2f ms, texture lookups %.2f, program %.2f, vertex constants %.2f, fragment constants %.2f, state buffers %.2f, binds %.2f, barriers %.2f, texture binds %.2f, vertex upload %.2f, emit setup %.2f, draw %.2f, end %.2f, begin %.2f",
++							d[rsx::ps4_draw_analyse] / t, d[rsx::ps4_draw_tex_lookup] / t, d[rsx::ps4_draw_program] / t, d[rsx::ps4_draw_vconst] / t,
++							d[rsx::ps4_draw_fconst] / t, d[rsx::ps4_draw_state_bufs] / t, d[rsx::ps4_draw_binds] / t, d[rsx::ps4_draw_barriers] / t,
++							d[rsx::ps4_draw_tex_bind] / t, d[rsx::ps4_draw_vertex] / t, d[rsx::ps4_draw_emit_setup] / t, d[rsx::ps4_draw_exec] / t,
++							d[rsx::ps4_draw_tail] / t, d[rsx::ps4_draw_begin] / t);
 +					}
 +				}
 +
