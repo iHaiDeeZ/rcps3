@@ -1,5 +1,5 @@
 Core:
-  Max SPURS Threads: 4
+  Max SPURS Threads: 5
   Accurate SPU Reservations: false
   RSX FIFO Fetch Accuracy: Fast
   Set DAZ and FTZ: true
