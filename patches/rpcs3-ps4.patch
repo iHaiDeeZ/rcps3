@@ -4305,7 +4305,7 @@ index c444e5e98..8cff1fbed 100644
  		addr.value = m_interp_magn ? m_ir->CreateZExt(m_interp_pc, get_type<u64>()) : get_pc_as_u64(m_pos);
  		addr = eval(((get_imm<u64>(op.i16, false) << 2) + addr) & (m_interp_magn ? 0x3fff0 : ~0xf));
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..90560f85e 100644
+index 9c8064979..02dae7ab6 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -4314,7 +4314,45 @@ index 9c8064979..90560f85e 100644
  #include "Utilities/JIT.h"
  #include "Utilities/date_time.h"
  #include "Emu/Memory/vm.h"
-@@ -1471,6 +1472,16 @@ extern thread_local std::string(*g_tls_log_prefix)();
+@@ -335,6 +336,37 @@ static FORCE_INLINE void mov_rdata_avx(__m256i* dst, const __m256i* src)
+ 
+ // Check if only a single 16-bytes block has changed
+ // Returning its position, or -1 if that is not the situation
++#ifdef __ORBIS__
++// PS4 (rpcs3, v02.55): PUTLLC (the SPU's atomic 128-byte store) by how it was done, for the "spu:" line (ps4/ps4_main.cpp):
++// [0] all, [1] data unchanged, [2] SPURS area written directly, [3] one 16-byte part changed (compare-exchange),
++// [4] several parts under vm::writer_lock (every running PPU thread stopped), [5] several parts under the reservation and
++// range locks ("spu-putllc-light"), [6] failed. Counted per thread, added up every 64
++std::atomic<u64> g_ps4_putllc[7]{};
++extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: the PS4 optimizations switched off
++
++static thread_local u64 t_ps4_putllc[7]{};
++static thread_local u32 t_ps4_putllc_n = 0;
++
++static inline void ps4_putllc_count(u32 what)
++{
++	t_ps4_putllc[what]++;
++
++	if (++t_ps4_putllc_n >= 64)
++	{
++		t_ps4_putllc_n = 0;
++
++		for (u32 i = 0; i < 7; i++)
++		{
++			if (t_ps4_putllc[i])
++			{
++				g_ps4_putllc[i].fetch_add(t_ps4_putllc[i], std::memory_order_relaxed);
++				t_ps4_putllc[i] = 0;
++			}
++		}
++	}
++}
++#endif
++
+ static inline usz scan16_rdata(const decltype(spu_thread::rdata)& _lhs, const decltype(spu_thread::rdata)& _rhs)
+ {
+ 	const auto lhs = reinterpret_cast<const v128*>(_lhs);
+@@ -1471,6 +1503,16 @@ extern thread_local std::string(*g_tls_log_prefix)();
  
  void spu_thread::cpu_task()
  {
@@ -4331,7 +4369,7 @@ index 9c8064979..90560f85e 100644
  #ifdef __APPLE__
  	pthread_jit_write_protect_np(true);
  #endif
-@@ -1999,6 +2010,11 @@ void spu_thread::save(utils::serial& ar)
+@@ -1999,6 +2041,11 @@ void spu_thread::save(utils::serial& ar)
  	ar(!!(state & cpu_flag::stop));
  }
  
@@ -4343,7 +4381,7 @@ index 9c8064979..90560f85e 100644
  void spu_thread::push_snr(u32 number, u32 value)
  {
  	// Get channel
-@@ -2015,11 +2031,37 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -2015,11 +2062,37 @@ void spu_thread::push_snr(u32 number, u32 value)
  	});
  
  	// Check corresponding SNR register settings
@@ -4381,7 +4419,7 @@ index 9c8064979..90560f85e 100644
  	}
  	else if (!push_state.op_done)
  	{
-@@ -2035,6 +2077,10 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -2035,6 +2108,10 @@ void spu_thread::push_snr(u32 number, u32 value)
  	{
  		ev.locks--;
  	});
@@ -4392,7 +4430,101 @@ index 9c8064979..90560f85e 100644
  }
  
  void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
-@@ -4326,7 +4372,16 @@ bool spu_thread::process_mfc_cmd()
+@@ -3385,6 +3462,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
+ 
+ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+ {
++#ifdef __ORBIS__
++	ps4_putllc_count(0);
++#endif
+ 	perf_meter<"PUTLLC-"_u64> perf0;
+ 	perf_meter<"PUTLLC+"_u64> perf1 = perf0;
+ 
+@@ -3410,10 +3490,16 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+ 		{
+ 			if (!g_cfg.core.spu_accurate_reservations && cmp_rdata(to_write, rdata))
+ 			{
++#ifdef __ORBIS__
++				ps4_putllc_count(1);
++#endif
+ 				raddr = 0;
+ 				return true;
+ 			}
+ 
++#ifdef __ORBIS__
++			ps4_putllc_count(6);
++#endif
+ 			return false;
+ 		}
+ 
+@@ -3421,6 +3507,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+ 		{
+ 			if (!g_cfg.core.spu_accurate_reservations)
+ 			{
++#ifdef __ORBIS__
++				ps4_putllc_count(1);
++#endif
+ 				raddr = 0;
+ 				return true;
+ 			}
+@@ -3455,6 +3544,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+ 		if (!_ok)
+ 		{
+ 			// Already locked or updated: give up
++#ifdef __ORBIS__
++			ps4_putllc_count(6);
++#endif
+ 			return false;
+ 		}
+ 
+@@ -3464,6 +3556,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+ 			{
+ 				mov_rdata(*vm::_ptr<spu_rdata_t>(addr), to_write);
+ 				res += 64;
++#ifdef __ORBIS__
++				ps4_putllc_count(2);
++#endif
+ 				return true;
+ 			}
+ 		}
+@@ -3480,9 +3575,36 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+ 				vm::range_lock<128>(range_lock, addr, 128);
+ 				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
+ 				range_lock->release(0);
++#ifdef __ORBIS__
++				ps4_putllc_count(ok ? 3 : 6);
++#endif
++				return ok;
++			}
++
++#ifdef __ORBIS__
++			// PS4 (rpcs3, v02.55, "spu-putllc-light", bit 1073741824, off by default while tried): several 16-byte parts changed and
++			// reservations not accurate - the line written under this thread's range lock while the reservation's unique lock
++			// (taken above) keeps other SPU and PPU reservation operations off it, instead of under vm::writer_lock, which stops
++			// every running PPU thread until all have (a PPU plain store to the line in that moment is not excluded, as with one
++			// changed part above)
++			if (!g_cfg.core.spu_accurate_reservations && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 1073741824))
++			{
++				vm::range_lock<128>(range_lock, addr, 128);
++				const bool ok = cmp_rdata(rdata, super_data);
++
++				if (ok)
++				{
++					mov_rdata(super_data, to_write);
++				}
++
++				range_lock->release(0);
++				ps4_putllc_count(ok ? 5 : 6);
+ 				return ok;
+ 			}
+ 
++			ps4_putllc_count(4);
++#endif
++
+ 			// Full lock (heavyweight)
+ 			// TODO: vm::check_addr
+ 			vm::writer_lock lock(addr, range_lock);
+@@ -4326,7 +4448,16 @@ bool spu_thread::process_mfc_cmd()
  						if ([&]() -> bool
  						{
  							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
@@ -4410,7 +4542,7 @@ index 9c8064979..90560f85e 100644
  							{
  								// Seemingly not
  								getllar_busy_waiting_switch = umax;
-@@ -4743,6 +4798,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +4874,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -4423,7 +4555,7 @@ index 9c8064979..90560f85e 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5894,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +5970,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -5486,10 +5618,23 @@ index 86779c085..0f02a696a 100644
  	cfg_player player6{ this, "Player 6 Input", pad_handler::null };
  	cfg_player player7{ this, "Player 7 Input", pad_handler::null };
 diff --git a/rpcs3/Emu/Memory/vm.cpp b/rpcs3/Emu/Memory/vm.cpp
-index 92d3b45d8..694a53f60 100644
+index 92d3b45d8..9a69b432b 100644
 --- a/rpcs3/Emu/Memory/vm.cpp
 +++ b/rpcs3/Emu/Memory/vm.cpp
-@@ -40,7 +40,13 @@ namespace vm
+@@ -24,6 +24,12 @@ LOG_CHANNEL(vm_log, "VM");
+ void ppu_remove_hle_instructions(u32 addr, u32 size);
+ extern bool is_memory_compatible_for_copy_from_executable_optimization(u32 addr, u32 size);
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3, v02.55): vm::writer_lock taken, by thread class (0 SPU, 1 RSX, 2 PPU, 3 other): [0] count, [1] TSC ticks
++// spent getting it (ps4/ps4_main.cpp "spu:" line)
++std::atomic<u64> g_ps4_writer_locks[4][2]{};
++#endif
++
+ namespace vm
+ {
+ 	static u8* memory_reserve_4GiB(void* _addr, u64 size = 0x100000000, bool is_memory_mapping = false)
+@@ -40,7 +46,13 @@ namespace vm
  	}
  
  	// Emulated virtual memory
@@ -5503,7 +5648,7 @@ index 92d3b45d8..694a53f60 100644
  
  	// Unprotected virtual memory mirror
  	u8* const g_sudo_addr = g_base_addr + 0x1'0000'0000;
-@@ -49,7 +55,12 @@ namespace vm
+@@ -49,7 +61,12 @@ namespace vm
  	u8* const g_exec_addr = memory_reserve_4GiB(g_sudo_addr, 0x300000000);
  
  	// Hooks for memory R/W interception (default: zero offset to some function with only ret instructions)
@@ -5516,7 +5661,38 @@ index 92d3b45d8..694a53f60 100644
  
  	// Stats for debugging
  	u8* const g_stat_addr = memory_reserve_4GiB(g_hook_addr);
-@@ -2306,7 +2317,9 @@ namespace vm
+@@ -450,6 +467,30 @@ namespace vm
+ 	writer_lock::writer_lock(u32 const addr, atomic_t<u64, 128>* range_lock, u32 const size, u64 const flags) noexcept
+ 		: range_lock(range_lock)
+ 	{
++#ifdef __ORBIS__
++		// PS4 (rpcs3, v02.55): who takes the writer lock (it stops every running PPU thread) and how long getting it took,
++		// for the "spu:" line (ps4/ps4_main.cpp)
++		const u64 ps4_t0 = utils::get_tsc();
++		struct ps4_count_on_exit
++		{
++			u64 t0;
++
++			~ps4_count_on_exit()
++			{
++				u32 cls = 3;
++
++				if (cpu_thread* cpu = cpu_thread::get_current())
++				{
++					const thread_class c = cpu->get_class();
++					cls = c == thread_class::spu ? 0 : c == thread_class::rsx ? 1 : c == thread_class::ppu ? 2 : 3;
++				}
++
++				g_ps4_writer_locks[cls][0].fetch_add(1, std::memory_order_relaxed);
++				g_ps4_writer_locks[cls][1].fetch_add(utils::get_tsc() - t0, std::memory_order_relaxed);
++			}
++		} ps4_count{ps4_t0};
++#endif
++
+ 		if (cpu_thread* cpu = cpu_thread::get_current(); cpu && cpu->get_class() == thread_class::ppu)
+ 		{
+ 			// cpu_flag::wait must be added by the caller
+@@ -2306,7 +2347,9 @@ namespace vm
  
  	inline namespace ps3_
  	{
@@ -5526,7 +5702,7 @@ index 92d3b45d8..694a53f60 100644
  
  		void init()
  		{
-@@ -2345,7 +2358,9 @@ namespace vm
+@@ -2345,7 +2388,9 @@ namespace vm
  #ifdef _WIN32
  			utils::memory_release(g_hook_addr, 0x800000000);
  #endif
@@ -5536,7 +5712,7 @@ index 92d3b45d8..694a53f60 100644
  		}
  	}
  
-@@ -2372,7 +2387,7 @@ namespace vm
+@@ -2372,7 +2417,7 @@ namespace vm
  #ifdef _WIN32
  		s_hook.unmap(g_hook_addr);
  		ensure(utils::memory_reserve(0x800000000, g_hook_addr));
@@ -15137,7 +15313,7 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..0b1573556
+index 000000000..76b1900a7
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
 @@ -0,0 +1,693 @@
@@ -15544,7 +15720,7 @@ index 000000000..0b1573556
 +		if (verb == "status")
 +		{
 +			std::string out;
-+			for (std::string_view prefix : {"perf:", "rsx:", "rsx work:", "rsx draw:", "rsx memo:", "rsx fifo:", "submits:", "vk record:", "fifo thread:", "gpu:", "gpu waits:", "audio:", "sync:", "snr:", "precise sleeps:"})
++			for (std::string_view prefix : {"perf:", "rsx:", "rsx work:", "rsx draw:", "rsx memo:", "rsx fifo:", "spu:", "submits:", "vk record:", "fifo thread:", "gpu:", "gpu waits:", "audio:", "sync:", "snr:", "precise sleeps:"})
 +			{
 +				if (std::string line = latest_line(prefix); !line.empty())
 +					out += line + "\n";
@@ -15836,10 +16012,10 @@ index 000000000..0b1573556
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..dba8417ae
+index 000000000..2ff01a451
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2821 @@
+@@ -0,0 +1,2855 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -16119,8 +16295,13 @@ index 000000000..dba8417ae
 +// "rsx-opt"). All of them at once: Miscellaneous > "PS4 Optimizations" (config.yml, the home menu's
 +// Advanced page, hook "opt all on|off"; v02.33): off = the upstream code paths, for comparisons.
 +// g_ps4_rsx_off holds the bits of those switched off now (all of them with the master switch off).
-+std::atomic<u32> g_ps4_rsx_off{0};
-+static std::atomic<u32> s_ps4_opt_user_off{0}; // switched off one by one
++// v02.55: the "spu:" line's counters (Emu/Cell/SPUThread.cpp, Emu/Memory/vm.cpp)
++extern std::atomic<u64> g_ps4_putllc[7];
++extern std::atomic<u64> g_ps4_writer_locks[4][2];
++
++// (v02.55: "spu-putllc-light", 1073741824, starts off while it is tried - "opt spu-putllc-light on" through the hook)
++std::atomic<u32> g_ps4_rsx_off{1073741824};
++static std::atomic<u32> s_ps4_opt_user_off{1073741824}; // switched off one by one
 +
 +// "fifo-thread" (v02.45, Emu/RSX/RSXFIFO.cpp): the RSX thread split in two - the RSX FIFO thread reads the command
 +// stream, the RSX thread runs the methods. Off by default while it is tried: /data/rpcs3/fifo-thread.txt at game
@@ -16175,6 +16356,7 @@ index 000000000..dba8417ae
 +	{"texture-memo-keep", 33554432, "texture memo: kept while the texture cache is unchanged when samplers are marked dirty (the frame's end) (VKDraw.cpp)"},
 +	{"offload-ring", 67108864, "RSX offloader jobs through a ring of preallocated slots instead of a queue that allocated a node per job (RSXOffload.cpp)"},
 +	{"vp-write-range", 134217728, "a transform program write away from the current vertex program's instructions doesn't mark it changed (nv4097.cpp, RSXThread.cpp)"},
++	{"spu-putllc-light", 1073741824, "SPU atomic stores changing several 16-byte parts: under the reservation and range locks instead of the writer lock that stops every running PPU thread (off by default while tried) (SPUThread.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +};
@@ -18077,6 +18259,34 @@ index 000000000..dba8417ae
 +						ps4_trace("framegen: %.1f real + %.1f generated frames/s (up to %u per real frame), a game frame every %.2f vblanks; "
 +							"generated frames left out: %llu with VideoOut behind, %llu with their buffers on screen",
 +							v[0] / secs, v[1] / secs, fg_max, v[2] / 100.0 / v[0], v[3], v[4]);
++					}
++				}
++
++				// v02.55: the SPU's atomic stores (PUTLLC) by how they were done, and vm::writer_lock - each one stops every running
++				// PPU thread - by who took it and how long getting it took (SPUThread.cpp, Memory/vm.cpp)
++				{
++					u64 p[7];
++					u64 w[4][2];
++
++					for (int i = 0; i < 7; i++)
++					{
++						p[i] = g_ps4_putllc[i].exchange(0);
++					}
++
++					for (int c = 0; c < 4; c++)
++					{
++						w[c][0] = g_ps4_writer_locks[c][0].exchange(0);
++						w[c][1] = g_ps4_writer_locks[c][1].exchange(0);
++					}
++
++					const double tus = 1e6 / static_cast<double>(utils::get_tsc_freq());
++					const auto each = [&](int c) { return w[c][0] ? w[c][1] * tus / w[c][0] : 0.; };
++
++					if (p[0] || w[0][0] || w[1][0] || w[2][0] || w[3][0])
++					{
++						ps4_trace("spu: PUTLLC %.0f/s (data unchanged %.0f, SPURS area %.0f, one 16-byte part %.0f, several parts: writer lock %.0f, light %.0f; failed %.0f) | writer locks per second (each stops every running PPU thread): SPU %.0f (%.1f us to get), RSX %.0f (%.1f us), PPU %.0f (%.1f us), other %.0f (%.1f us)",
++							p[0] / secs, p[1] / secs, p[2] / secs, p[3] / secs, p[4] / secs, p[5] / secs, p[6] / secs,
++							w[0][0] / secs, each(0), w[1][0] / secs, each(1), w[2][0] / secs, each(2), w[3][0] / secs, each(3));
 +					}
 +				}
 +

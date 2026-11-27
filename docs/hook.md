@@ -188,6 +188,19 @@ per draw 29.8 -> 28.3 us, fps ~51 (unchanged: the PPU main thread, ~86%, limits 
 with ~6 of the 7 cores busy (six SPURS kernels ~60% each, PPU main ~66%, RSX ~88%). Each further draw-path change
 now buys ~0.5-1.5% of RSX time and fractions of a percent of fps.
 
+SPU side (v02.54 profile, Lightning Storm fight): each SPURS kernel thread is ~44% blocked (a channel read: waiting for
+work, no CPU), ~49% in the game's recompiled SPU code (the same ~10 functions on all six: real job work, not polling)
+and ~8% in RPCS3 (DMA transfers 2.3%, vm::writer_lock 2%, memcpy). LLVM compiles for the Jaguar (btver2). The PPU main
+thread is blocked ~37% of the time: event queues, conditions, timed waits, and 8% of its waits in vm::passive_lock -
+stopped by a vm::writer_lock. Without TSX, an SPU PUTLLC (atomic 128-byte store) that changes several 16-byte parts
+takes vm::writer_lock, which stops every running PPU thread and spins until all have.
+
+v02.55: "spu:" line (status): PUTLLC per second by how it was done (data unchanged, SPURS area, one 16-byte part,
+several parts under the writer lock or the light path, failed) and vm::writer_lock per second by SPU/RSX/PPU/other
+with the time to get it. `spu-putllc-light` (off by default: `opt spu-putllc-light on`) - with reservations not
+accurate, several changed parts are written under the reservation's lock and the SPU's range lock instead of the
+writer lock (a PPU plain store to the line in that moment is not excluded, as already with one changed part).
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
