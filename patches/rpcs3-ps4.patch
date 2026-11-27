@@ -6043,10 +6043,10 @@ index 797ca562a..a30f29b18 100644
  			{
  				AUDIT(!is_locked());
 diff --git a/rpcs3/Emu/RSX/Core/RSXDisplay.h b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-index 6a04374e1..7e9c5ef8b 100644
+index 6a04374e1..8b455e643 100644
 --- a/rpcs3/Emu/RSX/Core/RSXDisplay.h
 +++ b/rpcs3/Emu/RSX/Core/RSXDisplay.h
-@@ -64,9 +64,94 @@ namespace rsx
+@@ -64,9 +64,95 @@ namespace rsx
  		u32 program_cache_lookups_total;
  		u32 program_cache_lookups_ellided;
  
@@ -6068,7 +6068,7 @@ index 6a04374e1..7e9c5ef8b 100644
 +		u32 ps4_program_states_used; // v02.53: programs found in the memo for a draw's changed state (no search)
 +
 +		// v02.49: the texture memo (VKDraw.cpp load_texture_env) - see ps4_tex_memo_stat
-+		u32 ps4_tex_memo[9];
++		u32 ps4_tex_memo[10];
 +
 +		// v02.49: the FIFO fast path (RSXFIFO.cpp ps4_fifo_fast) - calls, packets it ran, why each call stopped
 +		// (ps4_fifo_stop), and the packets the normal path ran after it
@@ -6117,10 +6117,11 @@ index 6a04374e1..7e9c5ef8b 100644
 +		ps4_tex_memo_kept,         // v02.57: of the remembered: the texture cache changed since, all of it elsewhere in memory
 +		ps4_tex_memo_changes,      // v02.57: changes the texture cache logged (texture_cache_utils.h ps4_tex_change_log)
 +		ps4_tex_memo_changes_all,  // v02.57: ... of them for all of memory (no range known)
++		ps4_tex_memo_full,         // v02.58: of the remembered: the whole setup (format, view, sampler) from memory too
 +		ps4_tex_memo_stats
 +	};
 +
-+	static_assert(ps4_tex_memo_stats == 9, "frame_statistics_t::ps4_tex_memo holds one count per ps4_tex_memo_stat");
++	static_assert(ps4_tex_memo_stats == 10, "frame_statistics_t::ps4_tex_memo holds one count per ps4_tex_memo_stat");
 +
 +	// PS4 (rpcs3, v02.49): frame_statistics_t::ps4_fifo_stop - what ended a call of the FIFO fast path
 +	enum ps4_fifo_stop_reason : u32
@@ -9879,10 +9880,10 @@ index 72c0fee56..fe513d735 100644
  
  	struct submit_packet
 diff --git a/rpcs3/Emu/RSX/VK/VKDraw.cpp b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-index 0f387462b..ba69b836b 100644
+index 0f387462b..69869532c 100644
 --- a/rpcs3/Emu/RSX/VK/VKDraw.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKDraw.cpp
-@@ -9,6 +9,116 @@
+@@ -9,6 +9,182 @@
  #include "vkutils/chip_class.h"
  #include <vulkan/vulkan_core.h>
  
@@ -9900,6 +9901,7 @@ index 0f387462b..ba69b836b 100644
 +// did not change. Render targets read as textures keep the normal path (they expire when drawn to).
 +atomic_t<u32> g_ps4_vram_pressure_events{0}; // VKGSRender::on_vram_exhausted
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 2 = texture-memo off
++extern std::atomic<u32> g_ps4_rsx_off2; // v02.58: switches 32-63 (1 = texture-memo-full off)
 +extern std::atomic<u32> g_ps4_rsx_skip_first, g_ps4_rsx_skip_end, g_ps4_rsx_draw_dump; // remote rsx-skip, rsx-draw
 +void ps4_trace(const char* fmt, ...);
 +
@@ -9925,6 +9927,16 @@ index 0f387462b..ba69b836b 100644
 +			u32 start = 0;
 +			u32 end = 0;
 +			bool has_range = false;
++
++			// v02.58 ("texture-memo-full"): the whole setup the loop made from this lookup - the descriptor with its
++			// format and view, the sampler (holding a reference of its own: the sampler cache disposes of samplers
++			// nothing references) and what else the view depended on (the fragment program reading the unit with
++			// bx2, the texel remapping setting). Dropped with every new lookup stored in the entry
++			vk::texture_cache::sampled_image_descriptor full_desc{};
++			vk::sampler* sampler = nullptr;
++			bool has_full = false;
++			bool full_bx2 = false;
++			bool full_no_remap = false;
 +		};
 +
 +		// v02.50 ("texture-memo-big", bit 8388608): 1024 slots (128 with it off) - the Tekken 6 menu missed 162 lookups a
@@ -9967,6 +9979,44 @@ index 0f387462b..ba69b836b 100644
 +		return key;
 +	}
 +
++	// v02.58: the entry's remembered setup forgotten, its sampler reference given back
++	void ps4_memo_drop_full(ps4_texture_memo_t::entry_t& e)
++	{
++		if (e.sampler)
++		{
++			static_cast<vk::cached_sampler_object_t*>(e.sampler)->release();
++			e.sampler = nullptr;
++		}
++
++		e.has_full = false;
++	}
++
++	// v02.58: the setup the loop just made for a unit whose lookup is remembered in `e` (null: not remembered)
++	void ps4_memo_keep_full(ps4_texture_memo_t::entry_t* e, const vk::texture_cache::sampled_image_descriptor& desc, vk::sampler* sampler,
++		bool bx2, bool no_remap)
++	{
++		if (!e || !sampler)
++		{
++			return;
++		}
++
++		if (e->sampler != sampler)
++		{
++			if (e->sampler)
++			{
++				static_cast<vk::cached_sampler_object_t*>(e->sampler)->release();
++			}
++
++			static_cast<vk::cached_sampler_object_t*>(sampler)->add_ref();
++			e->sampler = sampler;
++		}
++
++		e->full_desc = desc;
++		e->full_bx2 = bx2;
++		e->full_no_remap = no_remap;
++		e->has_full = true;
++	}
++
 +	// v02.57: the memory a lookup of `tex` that found an image at `found` depends on, [start, end] - the texture's
 +	// own memory when the image was found at the texture's address (its section starts there, so every change to
 +	// that section, and any other section made there, logs a range holding the address). Elsewhere: no range, the
@@ -9994,12 +10044,29 @@ index 0f387462b..ba69b836b 100644
 +		return true;
 +	}
 +}
++
++// v02.58: the renderer goes away, and its samplers with it (the sampler cache is cleared with the device): every
++// remembered setup forgotten without giving references back (VKGSRender::~VKGSRender)
++void ps4_texture_memo_drop()
++{
++	auto& memo = s_ps4_texture_memo;
++
++	for (auto& e : memo.entries)
++	{
++		e.sampler = nullptr;
++		e.has_full = false;
++		e.epoch = 0;
++	}
++
++	memo.epoch++;
++	memo.owner = nullptr;
++}
 +#endif
 +
  namespace vk
  {
  	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
-@@ -203,7 +313,7 @@ void VKGSRender::update_draw_state()
+@@ -203,7 +379,7 @@ void VKGSRender::update_draw_state()
  	if (!(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state))
  	{
  		// Dynamic state already set
@@ -10008,7 +10075,7 @@ index 0f387462b..ba69b836b 100644
  		return;
  	}
  
-@@ -263,7 +373,7 @@ void VKGSRender::update_draw_state()
+@@ -263,7 +439,7 @@ void VKGSRender::update_draw_state()
  
  	m_current_command_buffer->flags &= ~vk::command_buffer::cb_reload_dynamic_state;
  	m_graphics_state.clear(rsx::pipeline_state::polygon_offset_state_dirty | rsx::pipeline_state::depth_bounds_state_dirty);
@@ -10017,7 +10084,7 @@ index 0f387462b..ba69b836b 100644
  }
  
  void VKGSRender::load_texture_env()
-@@ -290,6 +400,60 @@ void VKGSRender::load_texture_env()
+@@ -290,6 +466,66 @@ void VKGSRender::load_texture_env()
  
  	std::lock_guard lock(m_sampler_mutex);
  
@@ -10046,6 +10113,12 @@ index 0f387462b..ba69b836b 100644
 +	// cache's update tag is unchanged: Tekken 6 moved that tag 2-3 times a frame (render targets committed, CPU
 +	// writes, blits) and ~200 lookups a frame (v02.56 arcade fight, ~70% of them) were made again after each move
 +	const bool range_on = memo_on && !(opts_off & 2147483648u);
++
++	// v02.58 ("texture-memo-full", g_ps4_rsx_off2 & 1): with a lookup remembered, its whole setup too (format, view,
++	// sampler): Tekken 6 sets up ~700 textures a frame in a fight, nearly all of them already remembered, and each
++	// computed its sampler's parameters and looked the sampler up again (v02.57 profile: ~3% of the RSX thread)
++	const bool full_on = memo_on && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 1u);
++	const bool no_remap = g_cfg.video.disable_hardware_texel_remapping.get();
 +
 +	if (memo_on)
 +	{
@@ -10078,7 +10151,7 @@ index 0f387462b..ba69b836b 100644
  	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
  	{
  		if (!(textures_ref & 1))
-@@ -322,7 +486,71 @@ void VKGSRender::load_texture_env()
+@@ -322,7 +558,104 @@ void VKGSRender::load_texture_env()
  			continue;
  		}
  
@@ -10090,6 +10163,8 @@ index 0f387462b..ba69b836b 100644
 +		// (another thread's CPU write, or the lookup's own new section) is then seen as a change since, once
 +		const u64 changes_now = rsx::g_ps4_tex_changes.serial();
 +		bool remembered = false;
++		ps4_texture_memo_t::entry_t* full_entry = nullptr; // v02.58: where this unit's setup is remembered
++		const bool bx2 = (current_fp_metadata.bx2_texture_reads_mask & (1u << i)) != 0;
 +
 +		if (entry.epoch == memo.epoch && entry.key == key && g_ps4_vram_pressure_events == memo.pressure_seen)
 +		{
@@ -10110,10 +10185,39 @@ index 0f387462b..ba69b836b 100644
 +			}
 +		}
 +
++		if (remembered && full_on && entry.has_full && entry.full_bx2 == bx2 && entry.full_no_remap == no_remap)
++		{
++			// v02.58: the whole setup from memory - what the rest of the loop would make again from the same lookup
++			*sampler_state = entry.full_desc;
++			m_frame_stats.ps4_tex_memo[rsx::ps4_tex_memo_hit]++;
++			m_frame_stats.ps4_tex_memo[rsx::ps4_tex_memo_full]++;
++
++			if (!is_sampler_dirty && sampler_state->format_class != previous_format_class)
++			{
++				// Host details changed but RSX is not aware
++				m_graphics_state |= rsx::fragment_program_state_dirty;
++			}
++
++			if (fs_sampler_handles[i] != entry.sampler)
++			{
++				// As get_sampler: the unit's sampler reference moves to the new one
++				if (fs_sampler_handles[i])
++				{
++					static_cast<vk::cached_sampler_object_t*>(fs_sampler_handles[i])->release();
++				}
++
++				static_cast<vk::cached_sampler_object_t*>(entry.sampler)->add_ref();
++				fs_sampler_handles[i] = entry.sampler;
++			}
++
++			continue;
++		}
++
 +		if (remembered)
 +		{
 +			*sampler_state = entry.desc;
 +			m_frame_stats.ps4_tex_memo[rsx::ps4_tex_memo_hit]++;
++			full_entry = full_on ? &entry : nullptr;
 +		}
 +		else
 +		{
@@ -10132,12 +10236,14 @@ index 0f387462b..ba69b836b 100644
 +				!sampler_state->is_cyclic_reference &&
 +				g_ps4_vram_pressure_events == memo.pressure_seen)
 +			{
++				ps4_memo_drop_full(entry); // made from the lookup this one replaces
 +				entry.key = key;
 +				entry.tag = m_texture_cache.get_cache_update_tag(); // after the lookup: it may have made a section
 +				entry.epoch = memo.epoch;
 +				entry.desc = *sampler_state;
 +				entry.changes = changes_now;
 +				entry.has_range = ps4_texture_range(tex, sampler_state->ref_address, entry.start, entry.end);
++				full_entry = full_on ? &entry : nullptr;
 +			}
 +			else if (memo_on)
 +			{
@@ -10150,7 +10256,28 @@ index 0f387462b..ba69b836b 100644
  		if (!sampler_state->validate())
  		{
  			continue;
-@@ -1023,7 +1251,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -510,6 +843,9 @@ void VKGSRender::load_texture_env()
+ 			fs_sampler_handles[i]->matches(wrap_s, wrap_t, wrap_r, false, lod_bias, af_level, min_lod, max_lod,
+ 				min_filter.filter, mag_filter, min_filter.mipmap_mode, border_color, compare_enabled, depth_compare_mode))
+ 		{
++#ifdef __ORBIS__
++			ps4_memo_keep_full(full_entry, *sampler_state, fs_sampler_handles[i], bx2, no_remap);
++#endif
+ 			continue;
+ 		}
+ 
+@@ -521,6 +857,10 @@ void VKGSRender::load_texture_env()
+ 			lod_bias, af_level, min_lod, max_lod,
+ 			min_filter.filter, mag_filter, min_filter.mipmap_mode,
+ 			border_color, compare_enabled, depth_compare_mode);
++
++#ifdef __ORBIS__
++		ps4_memo_keep_full(full_entry, *sampler_state, fs_sampler_handles[i], bx2, no_remap);
++#endif
+ 	}
+ 
+ 	for (u32 textures_ref = current_vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+@@ -1023,7 +1363,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
  		return;
  	}
  
@@ -10159,7 +10286,7 @@ index 0f387462b..ba69b836b 100644
  
  	// Faults are allowed during vertex upload. Ensure consistent CB state after uploads.
  	// Queries are spawned and closed outside render pass scope for consistency reasons.
-@@ -1152,7 +1380,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1152,7 +1492,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
  	}
  
  	// Bind the new set of descriptors for use with this draw call
@@ -10168,7 +10295,7 @@ index 0f387462b..ba69b836b 100644
  
  	if (!upload_info.index_info)
  	{
-@@ -1233,11 +1461,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
+@@ -1233,11 +1573,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
  		}
  	}
  
@@ -10185,7 +10312,7 @@ index 0f387462b..ba69b836b 100644
  	// Save shader state now before prefetch and loading happens
  	m_interpreter_state = (m_graphics_state.load() & rsx::pipeline_state::invalidate_pipeline_bits);
  
-@@ -1247,6 +1479,7 @@ void VKGSRender::begin()
+@@ -1247,6 +1591,7 @@ void VKGSRender::begin()
  		swapchain_unavailable ||
  		cond_render_ctrl.disable_rendering())
  	{
@@ -10193,7 +10320,7 @@ index 0f387462b..ba69b836b 100644
  		return;
  	}
  
-@@ -1258,10 +1491,24 @@ void VKGSRender::begin()
+@@ -1258,10 +1603,24 @@ void VKGSRender::begin()
  		m_prev_program = m_program;
  		m_program = nullptr;
  	}
@@ -10218,7 +10345,7 @@ index 0f387462b..ba69b836b 100644
  	if (skip_current_frame || !m_graphics_state.test(rsx::rtt_config_valid) || swapchain_unavailable || cond_render_ctrl.disable_rendering())
  	{
  		execute_nop_draw();
-@@ -1290,10 +1537,10 @@ void VKGSRender::end()
+@@ -1290,10 +1649,10 @@ void VKGSRender::end()
  
  	analyse_current_rsx_pipeline();
  
@@ -10231,7 +10358,7 @@ index 0f387462b..ba69b836b 100644
  
  	if (!load_program())
  	{
-@@ -1305,9 +1552,81 @@ void VKGSRender::end()
+@@ -1305,9 +1664,81 @@ void VKGSRender::end()
  		return;
  	}
  
@@ -10314,7 +10441,7 @@ index 0f387462b..ba69b836b 100644
  
  	// Apply write memory barriers
  	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
-@@ -1337,7 +1656,7 @@ void VKGSRender::end()
+@@ -1337,7 +1768,7 @@ void VKGSRender::end()
  
  	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
  
@@ -10323,7 +10450,7 @@ index 0f387462b..ba69b836b 100644
  
  	// Now bind the shader resources. It is important that this takes place after the barriers so that we don't end up with stale descriptors
  	for (int retry = 0; retry < 3; ++retry)
-@@ -1373,7 +1692,7 @@ void VKGSRender::end()
+@@ -1373,7 +1804,7 @@ void VKGSRender::end()
  	}
  
  	m_texture_cache.release_uncached_temporary_subresources();
@@ -10332,14 +10459,14 @@ index 0f387462b..ba69b836b 100644
  
  	u32 sub_index = 0;               // RSX subdraw ID
  	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value
-@@ -1406,4 +1725,5 @@ void VKGSRender::end()
+@@ -1406,4 +1837,5 @@ void VKGSRender::end()
  	m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
  
  	rsx::thread::end();
 +	PS4_DRAW_ONLY(ps4_draw_tail);
  }
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..22486f6d3 100644
+index 929b70d9c..70d6fa02e 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 @@ -26,6 +26,14 @@
@@ -10357,7 +10484,28 @@ index 929b70d9c..22486f6d3 100644
  namespace vk
  {
  	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
-@@ -1029,6 +1037,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
+@@ -792,6 +800,10 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
+ 	}
+ }
+ 
++#ifdef __ORBIS__
++void ps4_texture_memo_drop(); // VKDraw.cpp
++#endif
++
+ VKGSRender::~VKGSRender()
+ {
+ 	// Force-release ZCULL-ctrl since it is a pointer to self.
+@@ -866,6 +878,9 @@ VKGSRender::~VKGSRender()
+ 	m_frame_context_storage.clear();
+ 
+ 	// Textures
++#ifdef __ORBIS__
++	ps4_texture_memo_drop(); // v02.58: the texture memo's samplers go with the device (VKDraw.cpp)
++#endif
+ 	m_rtts.destroy();
+ 	m_texture_cache.destroy();
+ 
+@@ -1029,6 +1044,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
  {
  	ensure(!vk::is_uninterruptible() && rsx::get_current_renderer()->is_current_thread());
  
@@ -10370,7 +10518,7 @@ index 929b70d9c..22486f6d3 100644
  	bool texture_cache_relieved = false;
  	if (severity >= rsx::problem_severity::fatal)
  	{
-@@ -1891,7 +1905,9 @@ bool VKGSRender::load_program()
+@@ -1891,7 +1912,9 @@ bool VKGSRender::load_program()
  	{
  		vk::enter_uninterruptible();
  
@@ -10380,7 +10528,7 @@ index 929b70d9c..22486f6d3 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
-@@ -2069,6 +2085,8 @@ void VKGSRender::load_program_env()
+@@ -2069,6 +2092,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -10389,7 +10537,7 @@ index 929b70d9c..22486f6d3 100644
  	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
  	{
  		// Fragment constants
-@@ -2087,6 +2105,8 @@ void VKGSRender::load_program_env()
+@@ -2087,6 +2112,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -10398,7 +10546,7 @@ index 929b70d9c..22486f6d3 100644
  	if (update_fragment_env)
  	{
  		m_fragment_env_dynamic_offset = m_fragment_env_ring_info.static_alloc<32>();
-@@ -2162,6 +2182,8 @@ void VKGSRender::load_program_env()
+@@ -2162,6 +2189,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -10407,7 +10555,7 @@ index 929b70d9c..22486f6d3 100644
  	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
  	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
  	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
-@@ -2382,6 +2404,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
+@@ -2382,6 +2411,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
  	prepare_rtts(context);
  }
  
@@ -10418,7 +10566,7 @@ index 929b70d9c..22486f6d3 100644
  void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore, VkPipelineStageFlags pipeline_stage_flags)
  {
  	ensure(!m_queue_status.test_and_set(flush_queue_state::flushing));
-@@ -2391,7 +2417,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
+@@ -2391,7 +2424,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
  
  	// Workaround for deadlock occuring during RSX offloader fault
  	// TODO: Restructure command submission infrastructure to avoid this condition
@@ -10436,7 +10584,7 @@ index 929b70d9c..22486f6d3 100644
  	const VkBool32 force_flush = !sync_success;
  
  	if (vk::test_status_interrupt(vk::heap_dirty))
-@@ -2725,6 +2761,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+@@ -2725,6 +2768,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
  		free(packet);
  		break;
  	}
@@ -16395,10 +16543,10 @@ index 000000000..76b1900a7
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..cb83e5af6
+index 000000000..4d802493f
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,2856 @@
+@@ -0,0 +1,2868 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -16683,7 +16831,10 @@ index 000000000..cb83e5af6
 +extern std::atomic<u64> g_ps4_writer_locks[4][2];
 +
 +std::atomic<u32> g_ps4_rsx_off{0};
-+static std::atomic<u32> s_ps4_opt_user_off{0}; // switched off one by one
++// v02.58: switches 32-63 (bit 32 = 1 here): g_ps4_rsx_off's 32 bits are all taken. The table and the user's mask are
++// 64-bit; each word is read on its own where the switch is used
++std::atomic<u32> g_ps4_rsx_off2{0};
++static std::atomic<u64> s_ps4_opt_user_off{0}; // switched off one by one
 +
 +// "fifo-thread" (v02.45, Emu/RSX/RSXFIFO.cpp): the RSX thread split in two - the RSX FIFO thread reads the command
 +// stream, the RSX thread runs the methods. Off by default while it is tried: /data/rpcs3/fifo-thread.txt at game
@@ -16704,7 +16855,7 @@ index 000000000..cb83e5af6
 +struct ps4_rsx_opt
 +{
 +	const char* name;
-+	u32 bit;
++	u64 bit; // v02.58: bits 32-63 are g_ps4_rsx_off2's
 +	const char* what;
 +};
 +
@@ -16742,13 +16893,22 @@ index 000000000..cb83e5af6
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
++	{"texture-memo-full", 4294967296ull, "texture memo: a texture's whole setup remembered with its lookup - format, view and sampler - so a draw that binds it again skips the sampler's parameters and the sampler cache (VKDraw.cpp)"},
 +};
 +
 +extern "C" void ac_ps4_set_options(unsigned opts); // port/mesa/ac_ps4_drm.c
 +
++// v02.58: the switched-off bits of both words
++static u64 ps4_opts_off_now()
++{
++	return g_ps4_rsx_off.load() | (u64{g_ps4_rsx_off2.load()} << 32);
++}
++
 +static void ps4_opts_apply()
 +{
-+	g_ps4_rsx_off = s_ps4_opt_master ? s_ps4_opt_user_off.load() : 0xffffffffu;
++	const u64 off = s_ps4_opt_master ? s_ps4_opt_user_off.load() : ~u64{0};
++	g_ps4_rsx_off = static_cast<u32>(off);
++	g_ps4_rsx_off2 = static_cast<u32>(off >> 32);
 +	ac_ps4_set_options(((g_ps4_rsx_off & 256) ? 0u : 1u) | ((g_ps4_rsx_off & 131072) ? 0u : 2u));
 +}
 +
@@ -16803,7 +16963,7 @@ index 000000000..cb83e5af6
 +
 +	for (const auto& opt : c_ps4_rsx_opts)
 +	{
-+		if (g_ps4_rsx_off & opt.bit)
++		if (ps4_opts_off_now() & opt.bit)
 +		{
 +			off += off.empty() ? "" : ",";
 +			off += opt.name;
@@ -16864,7 +17024,7 @@ index 000000000..cb83e5af6
 +
 +		for (const auto& opt : c_ps4_rsx_opts)
 +		{
-+			out += fmt::format("  %-18s %-3s %s\n", opt.name, (g_ps4_rsx_off & opt.bit) ? "off" : "on", opt.what);
++			out += fmt::format("  %-18s %-3s %s\n", opt.name, (ps4_opts_off_now() & opt.bit) ? "off" : "on", opt.what);
 +		}
 +
 +		return out;
@@ -18593,10 +18753,10 @@ index 000000000..cb83e5af6
 +						// were the program already current), fragment misses by kind (address not remembered, or
 +						// remembered with other instructions), texture lookups by outcome and the memo's invalidations
 +						const auto& tm = w.tex_memo;
-+						ps4_trace("rsx memo: per frame vertex %.0f changes (%.0f known, %.0f the current one), fragment %.0f (%.0f known, %.0f the current one; misses: %.0f new address, %.0f other instructions), %.0f programs found for a changed state | textures: %.1f remembered (%.1f across changes elsewhere), %.1f stale, %.1f not remembered, %.1f not kept; %.1f invalidations (%.1f with the texture cache unchanged); texture cache changes %.1f (%.1f of all memory)",
++						ps4_trace("rsx memo: per frame vertex %.0f changes (%.0f known, %.0f the current one), fragment %.0f (%.0f known, %.0f the current one; misses: %.0f new address, %.0f other instructions), %.0f programs found for a changed state | textures: %.1f remembered (%.1f across changes elsewhere, %.1f with their whole setup), %.1f stale, %.1f not remembered, %.1f not kept; %.1f invalidations (%.1f with the texture cache unchanged); texture cache changes %.1f (%.1f of all memory)",
 +							w.vp_analyses / f, w.vp_memo_hits / f, w.vp_memo_same / f, w.fp_analyses / f, w.fp_memo_hits / f,
 +							w.fp_memo_same / f, w.fp_memo_new / f, w.fp_memo_changed / f, w.program_states_used / f,
-+							tm[rsx::ps4_tex_memo_hit] / f, tm[rsx::ps4_tex_memo_kept] / f, tm[rsx::ps4_tex_memo_stale] / f,
++							tm[rsx::ps4_tex_memo_hit] / f, tm[rsx::ps4_tex_memo_kept] / f, tm[rsx::ps4_tex_memo_full] / f, tm[rsx::ps4_tex_memo_stale] / f,
 +							tm[rsx::ps4_tex_memo_other] / f, tm[rsx::ps4_tex_memo_not_kept] / f, tm[rsx::ps4_tex_memo_invalidations] / f,
 +							tm[rsx::ps4_tex_memo_inval_same] / f, tm[rsx::ps4_tex_memo_changes] / f, tm[rsx::ps4_tex_memo_changes_all] / f);
 +
