@@ -269,6 +269,12 @@ What the Tekken 6 fight waits on (base PS4, Lightning Storm, ~38.5 fps = 26 ms a
   three ~29%), ~9% RPCS3's DMA (do_dma_transfer 3.4% of all samples, list transfers 1.0, memcpy 0.9, MFC commands
   0.7), ~1.4% recompiled helpers. The SPURS kernels' idle back-off (SPUThread.cpp, `wait_for(200)`) never runs here:
   it counts SPU code being compiled (`g_spu_work_count`), not busy SPUs.
+- SPU Block Size Giga vs Mega (Tekken's config, each from a fresh `boot-direct`, same fight, 60 s): 39.35 vs 39.45 fps -
+  no gain. Giga's SPU kernels used ~4% less CPU a frame, but with 5 SPURS threads the fight is RSX-limited, so it
+  doesn't show; Mega kept (RPCS3 calls Giga the riskier setting). Profiler on then off: 39.16 vs 39.45 (no lasting cost).
+- Absolute fps differs between sessions by up to ~4%: an app start from the PS4 home screen ran this fight at 37.8-38.4
+  from its first minutes, fresh `boot-direct` restarts at 39.2-39.5. Compare settings within one session (live A/B), or
+  over several boots each.
 
 ## Which PS4 (v02.35+)
 
