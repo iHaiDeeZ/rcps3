@@ -1699,10 +1699,10 @@ index e694d44e7..1602d89f8 100644
  	{
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..a259da7fb
+index 000000000..548798a65
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,1116 @@
+@@ -0,0 +1,1123 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
@@ -2705,6 +2705,12 @@ index 000000000..a259da7fb
 +// again from its own code (as the boot's precompilation does: only then is the analysis the
 +// recompiler holds this program's) and keeps the result; after that only the lookup.
 +// Null: no such build (the caller leaves to the dispatcher).
++//
++// v02.68: built by an LLVM recompiler made for it. An SPU thread's own (spu->jit) is the quick one
++// (spu_fast, SPUCommonRecompiler.cpp), and its compile() hands back the function a program already
++// has: that, not the analysis, is why the take-over never happened (v02.08-v02.65: the same build
++// again, for ever; v02.66/67: "could NOT be built again" for every program in the forced-failure
++// test, spu-spec-failtest.txt).
 +u8* ps4_spu_spec_fail(spu_thread* spu, u8*, u64 id)
 +{
 +	auto* slot = reinterpret_cast<ps4_spu_spec_slot*>(id);
@@ -2754,6 +2760,9 @@ index 000000000..a259da7fb
 +	u32 words = 0;
 +	const char* how = "its own code";
 +
++	const std::unique_ptr<spu_recompiler_base> llvm = spu_recompiler_base::make_llvm_recompiler();
++	llvm->init();
++
 +	// 1. From the program as it was compiled (local storage holding nothing else, as at precompilation)
 +	{
 +		std::vector<be_t<u32>> image(SPU_LS_SIZE / sizeof(be_t<u32>));
@@ -2763,15 +2772,14 @@ index 000000000..a259da7fb
 +			image[pos / 4] = std::bit_cast<be_t<u32>>(slot->program.data[i]);
 +		}
 +
-+		spu->jit->init();
-+		spu_program again = spu->jit->analyse(image.data(), slot->program.entry_point);
++		spu_program again = llvm->analyse(image.data(), slot->program.entry_point);
 +		words = ::size32(again.data);
 +
 +		if (!again.data.empty())
 +		{
-+			spu->jit->ps4_force_nospec = true;
-+			fn = spu->jit->compile(std::move(again));
-+			spu->jit->ps4_force_nospec = false;
++			llvm->ps4_force_nospec = true;
++			fn = llvm->compile(std::move(again));
++			llvm->ps4_force_nospec = false;
 +		}
 +	}
 +
@@ -2779,16 +2787,15 @@ index 000000000..a259da7fb
 +	if (!fn || fn == self)
 +	{
 +		how = "local storage";
-+		spu->jit->init();
-+		spu_program again = spu->jit->analyse(spu->_ptr<u32>(0), spu->pc);
++		spu_program again = llvm->analyse(spu->_ptr<u32>(0), spu->pc);
 +		words = ::size32(again.data);
 +		fn = nullptr;
 +
 +		if (!again.data.empty())
 +		{
-+			spu->jit->ps4_force_nospec = true;
-+			fn = spu->jit->compile(std::move(again));
-+			spu->jit->ps4_force_nospec = false;
++			llvm->ps4_force_nospec = true;
++			fn = llvm->compile(std::move(again));
++			llvm->ps4_force_nospec = false;
 +		}
 +	}
 +

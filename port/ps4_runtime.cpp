@@ -66,6 +66,8 @@ void* memcpy(void* dst, const void* src, size_t n);
 // port/ps4_crashlog.cpp (weak: a program may link without it).
 __attribute__((weak)) void ps4_boot_trace(const char* stage);
 int ps4_heap_ok(void* msp);  // port/ps4_dlmalloc.c
+int ps4_mspace_lock_test(void* msp);  // 0: the mspace's lock can be taken (v02.68)
+int ps4_mspace_lock_init(void* msp);  // makes its lock again; 0: made
 
 extern char __text_start[];  // OpenOrbis link.x: start of .text (ELF address 0)
 }
@@ -332,6 +334,27 @@ __attribute__((tls_model("initial-exec"))) thread_local char t_threadName[40] = 
 // Bytes in use in all heaps (the threads add their changes in steps, accountChunk)
 std::atomic<int64_t> g_heapInUse{0};
 
+// rpcs3 v02.68: a new mspace serves an allocation before anyone relies on it. create_mspace_with_base ignores a
+// failed lock creation (dlmalloc: "(void)INITIAL_LOCK"), and an mspace whose lock cannot be taken fails every
+// allocation without a word. v02.66 on Devil May Cry 4: the main thread asked for 50 KB, the main heap was full,
+// overflow heap 1 (512 MiB) was mapped for that very request - and could not serve it; with no direct memory for a
+// second one the allocation failed and the emulator ended. Whatever broke that heap is caught here: the lock is
+// tested and made again, and a heap that still fails is not used.
+bool mspaceWorks(mspace msp, const char* what) {
+    void* test = mspace_malloc(msp, 4096);
+    for (int attempt = 0; !test && attempt < 3; attempt++) {
+        const int locked = ps4_mspace_lock_test(msp);
+        const int made = locked ? ps4_mspace_lock_init(msp) : 0;
+        heapLog("[rpcs3] heap: %s: its first allocation failed (lock test %d, lock made again: %d)\n", what, locked,
+                made);
+        test = mspace_malloc(msp, 4096);
+    }
+    if (!test)
+        return false;
+    mspace_free(msp, test);
+    return true;
+}
+
 // The largest block a heap can still give, found by trying (only on the overflow and failure paths)
 size_t largestBlock(mspace m) {
     static const size_t sizes[] = {256 * MB, 128 * MB, 64 * MB, 32 * MB, 16 * MB, 8 * MB,   4 * MB,
@@ -367,9 +390,16 @@ void logHeaps(const char* why) {
 // Maps one more overflow heap; false if none could be (no direct memory to spare, or all in use)
 // `asked`: the request that needs it (v02.67: logged with its thread and caller - until then nothing said what
 // had filled the heaps when Devil May Cry 4 ran out of them in a cutscene)
+__attribute__((tls_model("initial-exec"))) thread_local bool t_addingOverflowHeap = false;
+
 bool addOverflowHeap(int seen, size_t asked) {
+    // (an allocation made while this thread sets a heap up - by anything the system does under it - must not come
+    // back here: the lock below is this thread's own)
+    if (t_addingOverflowHeap)
+        return false;
     while (g_overflowLock.test_and_set(std::memory_order_acquire))
         sched_yield();
+    t_addingOverflowHeap = true;
     int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
     int slot = -1;
     for (int i = 0; i < count && slot < 0; i++)
@@ -379,8 +409,17 @@ bool addOverflowHeap(int seen, size_t asked) {
         slot = count;
     bool added = count != seen;  // another thread added one meanwhile: try that first
     if (!added && slot >= 0 && !g_overflowExhausted) {
-        const size_t sizes[] = {512 * MB, 384 * MB, 256 * MB, 128 * MB};
-        for (size_t size : sizes) {
+        // v02.68: the first one 256 MiB (was 512 when it fitted): Devil May Cry 4 put 20 MiB in it, and the 512 left
+        // the game ~200 MiB of direct memory for its own memory and the GPU's. A second one means a real burst
+        // (compiling): 512 as before. Never smaller than twice the request.
+        int mapped = 0;
+        for (int i = 0; i < count; i++)
+            mapped += __atomic_load_n(&g_overflow[i], __ATOMIC_ACQUIRE) != nullptr;
+        const size_t first[] = {256 * MB, 128 * MB, 384 * MB, 512 * MB};
+        const size_t more[] = {512 * MB, 384 * MB, 256 * MB, 128 * MB};
+        for (size_t size : (mapped == 0 && asked < 100 * MB ? first : more)) {
+            if (size < asked * 2)
+                continue;
             off_t largestStart = 0;
             size_t largest = 0;
             sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 2 * MB, &largestStart, &largest);
@@ -399,7 +438,8 @@ bool addOverflowHeap(int seen, size_t asked) {
                 continue;
             }
             mspace msp = create_mspace_with_base(base, size, 1);
-            if (!msp) {
+            if (!msp || !mspaceWorks(msp, "new overflow heap")) {
+                heapLog("[rpcs3] heap: overflow heap of %zu MiB at %p unusable, given back\n", size / MB, base);
                 sceKernelMunmap(base, size);
                 sceKernelReleaseDirectMemory(phys, size);
                 continue;
@@ -427,6 +467,7 @@ bool addOverflowHeap(int seen, size_t asked) {
             logHeaps("heaps");
         }
     }
+    t_addingOverflowHeap = false;
     g_overflowLock.clear(std::memory_order_release);
     return added;
 }
@@ -834,6 +875,35 @@ bool isBigArena(const void* arena) {
             return true;
     return false;
 }
+
+// rpcs3 v02.68: the compiler arenas' room for everyone, once their threads are gone. They are carved out of the main
+// heap for the boot's LLVM threads (SPU functions, PPU modules) and then sit idle for the whole game: Devil May Cry 4
+// had 7 of them, 224 MiB, while the main heap - 1 GiB, with the 24 thread arenas in it too - could not give a 4 KiB
+// block from its first screen on (hook "heap"), and every load mapped an overflow heap of direct memory for a few
+// MiB. A request the main heap can't serve now goes to an idle compiler arena first (any thread may allocate in an
+// mspace; FOOTERS returns the chunk to it). One a new compiler thread takes over is simply fuller.
+std::atomic<bool> g_bigArenaIdle[MAX_BIG_ARENAS];
+
+void setBigArenaIdle(const void* arena, bool idle) {
+    const int loaded = g_bigArenaCount.load(std::memory_order_acquire);
+    const int count = loaded < MAX_BIG_ARENAS ? loaded : MAX_BIG_ARENAS;
+    for (int i = 0; i < count; i++)
+        if (g_bigArenas[i] == arena)
+            g_bigArenaIdle[i].store(idle, std::memory_order_release);
+}
+
+template <typename F>
+void* spareAlloc(F alloc) {
+    const int loaded = g_bigArenaCount.load(std::memory_order_acquire);
+    const int count = loaded < MAX_BIG_ARENAS ? loaded : MAX_BIG_ARENAS;
+    for (int i = 0; i < count; i++) {
+        if (!g_bigArenaIdle[i].load(std::memory_order_acquire))
+            continue;
+        if (void* p = alloc(g_bigArenas[i]))
+            return p;
+    }
+    return nullptr;
+}
 std::atomic_flag g_freeArenaLock = ATOMIC_FLAG_INIT;
 pthread_key_t g_arenaKey;
 std::atomic<bool> g_arenaKeyReady{false};
@@ -853,6 +923,7 @@ void releaseArena(void* arena) {
     if (isBigArena(arena)) {
         if (g_freeBigArenaCount < MAX_BIG_ARENAS)
             g_freeBigArenas[g_freeBigArenaCount++] = static_cast<mspace>(arena);
+        setBigArenaIdle(arena, true);
     } else if (g_freeArenaCount < MAX_ARENAS) {
         g_freeArenas[g_freeArenaCount++] = static_cast<mspace>(arena);
     }
@@ -941,8 +1012,9 @@ void* __wrap_malloc(size_t size) {
     if (!p)
         p = mspace_malloc(getHeap(), size);
     if (!p)
-        if (!p)
-            p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); }, size);
+        p = spareAlloc([&](mspace m) { return mspace_malloc(m, size); });
+    if (!p)
+        p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); }, size);
     if (!p)
         reportFailure("malloc", size);
     accountChunk(p, +1);
@@ -975,8 +1047,9 @@ void* __wrap_calloc(size_t nelem, size_t size) {
     if (!p)
         p = mspace_calloc(getHeap(), nelem, size);
     if (!p)
-        if (!p)
-            p = overflowAlloc([&](mspace m) { return mspace_calloc(m, nelem, size); }, nelem * size);
+        p = spareAlloc([&](mspace m) { return mspace_calloc(m, nelem, size); });
+    if (!p)
+        p = overflowAlloc([&](mspace m) { return mspace_calloc(m, nelem, size); }, nelem * size);
     if (!p)
         reportFailure("calloc", nelem * size);
     accountChunk(p, +1);
@@ -1016,8 +1089,9 @@ void* __wrap_realloc(void* ptr, size_t size) {
         if (!p)
             p = mspace_malloc(getHeap(), size);
         if (!p)
-            if (!p)
-                p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); }, size);
+            p = spareAlloc([&](mspace m) { return mspace_malloc(m, size); });
+        if (!p)
+            p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); }, size);
         if (p)
             accountChunk(p, +1);
         if (p && ptr) {
@@ -1040,8 +1114,9 @@ void* __wrap_memalign(size_t alignment, size_t size) {
     if (!p)
         p = mspace_memalign(getHeap(), alignment, size);
     if (!p)
-        if (!p)
-            p = overflowAlloc([&](mspace m) { return mspace_memalign(m, alignment, size); }, size);
+        p = spareAlloc([&](mspace m) { return mspace_memalign(m, alignment, size); });
+    if (!p)
+        p = overflowAlloc([&](mspace m) { return mspace_memalign(m, alignment, size); }, size);
     if (!p)
         reportFailure("memalign", size);
     accountChunk(p, +1);
@@ -1092,8 +1167,10 @@ void ps4_heap_private_arena(const char* name) {
         // An exited compiler's arena first (quietly: a new thread per PPU module), else a new one
         // while there are fewer than MAX_BIG_ARENAS; past that, a normal arena
         lockFreeArenas();
-        if (g_freeBigArenaCount > 0)
+        if (g_freeBigArenaCount > 0) {
             t_arena = g_freeBigArenas[--g_freeBigArenaCount];
+            setBigArenaIdle(t_arena, false);
+        }
         unlockFreeArenas();
         if (!t_arena) {
             const int index = g_bigArenaCount.load(std::memory_order_acquire);
@@ -1105,6 +1182,8 @@ void ps4_heap_private_arena(const char* name) {
                 const int slot = g_bigArenaCount.load(std::memory_order_relaxed);
                 if (slot < MAX_BIG_ARENAS) {
                     t_arena = create_mspace_with_base(block, BIG_ARENA_SIZE, 1);
+                    if (t_arena && !mspaceWorks(t_arena, "new compiler arena"))
+                        t_arena = nullptr;
                     if (t_arena) {
                         g_bigArenas[slot] = t_arena;
                         g_bigArenaCount.store(slot + 1, std::memory_order_release);
@@ -1139,6 +1218,10 @@ void ps4_heap_private_arena(const char* name) {
     if (!block)
         return;
     t_arena = create_mspace_with_base(block, ARENA_SIZE, 1);
+    if (t_arena && !mspaceWorks(t_arena, "new thread arena")) {
+        t_arena = nullptr;
+        mspace_free(getHeap(), block);
+    }
     if (t_arena)
         pthread_setspecific(g_arenaKey, t_arena);
     heapLog("[rpcs3] heap: private %zu MiB arena for '%s'%s\n", ARENA_SIZE / MB, name,
@@ -1207,6 +1290,19 @@ int ps4_heap_status(char* out, size_t size) {
                       "%zu MiB (%d without a thread)\n",
                       arenas < MAX_ARENAS ? arenas : MAX_ARENAS, ARENA_SIZE / MB, freeArenas, big, BIG_ARENA_SIZE / MB,
                       freeBig);
+        // what the idle compiler arenas can still give (v02.68: they serve what the main heap can't)
+        size_t room = 0;
+        int idle = 0;
+        for (int i = 0; i < (big < MAX_BIG_ARENAS ? big : MAX_BIG_ARENAS); i++) {
+            if (!g_bigArenaIdle[i].load(std::memory_order_acquire))
+                continue;
+            idle++;
+            const size_t block = largestBlock(g_bigArenas[i]);
+            room = block > room ? block : room;
+        }
+        if (n > 0 && static_cast<size_t>(n) < size)
+            n += snprintf(out + n, size - n, "idle compiler arenas: %d, the largest block one can give %zu KiB\n", idle,
+                          room / 1024);
     }
     return n;
 }

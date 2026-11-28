@@ -37,3 +37,20 @@ int ps4_heap_ok(void* msp) {
   mstate ms = (mstate)msp;
   return ok_magic(ms);
 }
+
+/* rpcs3 v02.68: create_mspace_with_base ignores a failed lock creation ("(void)INITIAL_LOCK"), and every allocation
+ * from an mspace whose lock cannot be taken then fails without a word. 0: the lock can be taken. */
+int ps4_mspace_lock_test(void* msp) {
+  mstate ms = (mstate)msp;
+  int r = ACQUIRE_LOCK(&ms->mutex);
+  if (r == 0) {
+    RELEASE_LOCK(&ms->mutex);
+  }
+  return r;
+}
+
+/* Makes the lock of a new mspace again (nobody else knows the mspace yet); 0: made. */
+int ps4_mspace_lock_init(void* msp) {
+  mstate ms = (mstate)msp;
+  return INITIAL_LOCK(&ms->mutex);
+}
