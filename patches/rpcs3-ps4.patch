@@ -16438,10 +16438,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..eb6b17919
+index 000000000..44d8e62fb
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1091 @@
+@@ -0,0 +1,1100 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -16506,6 +16506,7 @@ index 000000000..eb6b17919
 +extern "C" void ps4_dump_thread_stacks_matching(const char* path, const char* reason, const char* prefix);
 +extern "C" void ps4_alloc_watch(int on);                               // port/ps4_runtime.cpp (v02.51)
 +extern "C" int ps4_alloc_report(char* out, size_t size, int top);
++extern "C" int ps4_heap_status(char* out, size_t size);                           // port/ps4_runtime.cpp (v02.67)
 +// port/mesa/ac_ps4_drm.c: GPU busy and spanned time so far (GPU clock ticks), queue submission costs
 +// since the last call
 +extern "C" void ac_ps4_get_gpu_busy(uint64_t* busy_ticks, uint64_t* span_ticks);
@@ -17154,6 +17155,7 @@ index 000000000..eb6b17919
 +		"  peek-spu <id> <addr> [bytes]  an SPU thread's local storage as big-endian words (id as spu prints it)\n"
 +		"  stacks [name|all] [n]      host stacks of the threads whose name starts with <name> (_ = space),\n"
 +		"                             n rounds 100 ms apart: e.g. stacks (unnamed) 10 (symbolize with the oelf)\n"
++		"  heap                       every heap now: in use, the largest block it can still give, arenas, direct memory\n"
 +		"  allocs on|off | allocs [n] the RSX thread's heap allocations: per second, and the n call sites with the most\n"
 +		"                             (code addresses relative to .text, nearest first; counted from \"on\")\n"
 +		"  gpu                        GPU busy share and queue submission costs (since the last ask)\n"
@@ -17286,6 +17288,13 @@ index 000000000..eb6b17919
 +				out += "\n";
 +			}
 +			return out;
++		}
++		if (verb == "heap")
++		{
++			// v02.67: every heap now - what it holds, the largest block it can still give - the arenas, direct memory
++			std::vector<char> buffer(2048);
++			ps4_heap_status(buffer.data(), buffer.size());
++			return buffer.data();
 +		}
 +		if (verb == "allocs")
 +		{

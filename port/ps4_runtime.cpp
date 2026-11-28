@@ -102,12 +102,14 @@ unsigned long long elf(const void* address) {
 }
 
 // Logs the code addresses on the current stack (no frame pointers in release builds).
+// rpcs3 v02.67: the whole text (was its first 16 MiB: RPCS3's is ~120 MiB, so the callers that matter - LLVM, the
+// RSX code, the syscalls - were never in an allocation failure's stack)
 void logStack() {
     const uintptr_t base = reinterpret_cast<uintptr_t>(__text_start);
     const auto* stack = static_cast<const uintptr_t*>(__builtin_frame_address(0));
     int found = 0;
     for (int i = 0; i < 512 && found < 16; i++) {
-        if (stack[i] >= base && stack[i] < base + 0x1000000) {
+        if (stack[i] >= base && stack[i] < base + 0x8000000) {
             heapLog("[rpcs3] heap:   stack elf 0x%llx\n", static_cast<unsigned long long>(stack[i] - base));
             found++;
         }
@@ -321,8 +323,51 @@ void countChunk(int i, const void* p, int64_t sign) {
         g_overflowInUse[i].fetch_add(sign * static_cast<int64_t>(mspace_usable_size(p)), std::memory_order_acq_rel);
 }
 
+// The operation in progress, for error reports (thread-local: allocations happen on any thread).
+// initial-exec: the executable's own TLS, so access never goes through __tls_get_addr.
+__attribute__((tls_model("initial-exec"))) thread_local const char* t_op = "?";
+__attribute__((tls_model("initial-exec"))) thread_local const void* t_caller = nullptr;
+// rpcs3 v02.67: who an allocation is for, in the overflow and failure lines (set when a thread names itself)
+__attribute__((tls_model("initial-exec"))) thread_local char t_threadName[40] = "?";
+// Bytes in use in all heaps (the threads add their changes in steps, accountChunk)
+std::atomic<int64_t> g_heapInUse{0};
+
+// The largest block a heap can still give, found by trying (only on the overflow and failure paths)
+size_t largestBlock(mspace m) {
+    static const size_t sizes[] = {256 * MB, 128 * MB, 64 * MB, 32 * MB, 16 * MB, 8 * MB,   4 * MB,
+                                   2 * MB,   MB,       256 * 1024, 64 * 1024, 16 * 1024, 4096};
+    for (size_t s : sizes) {
+        if (void* p = mspace_malloc(m, s)) {
+            mspace_free(m, p);
+            return s;
+        }
+    }
+    return 0;
+}
+
+// What every heap holds and can still give, one line each
+void logHeaps(const char* why) {
+    heapLog("[rpcs3] heap: %s: main heap %zu MiB, largest block it can give %zu KiB; %lld MiB in use in all heaps\n", why,
+            g_heapSize / MB, getHeap() ? largestBlock(getHeap()) / 1024 : 0,
+            static_cast<long long>(g_heapInUse.load(std::memory_order_relaxed) >> 20));
+    const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; i++) {
+        const mspace msp = __atomic_load_n(&g_overflow[i], __ATOMIC_ACQUIRE);
+        if (!msp)
+            continue;
+        g_overflowPins[i].fetch_add(1, std::memory_order_acq_rel);
+        const bool closing = g_overflowClosing[i].load(std::memory_order_acquire);
+        heapLog("[rpcs3] heap:   overflow heap %d: %zu MiB, %lld MiB in use, largest block it can give %zu KiB%s\n", i + 1,
+                g_overflowSize[i] / MB, static_cast<long long>(g_overflowInUse[i].load() >> 20),
+                closing ? 0 : largestBlock(msp) / 1024, closing ? " (being released)" : "");
+        g_overflowPins[i].fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
 // Maps one more overflow heap; false if none could be (no direct memory to spare, or all in use)
-bool addOverflowHeap(int seen) {
+// `asked`: the request that needs it (v02.67: logged with its thread and caller - until then nothing said what
+// had filled the heaps when Devil May Cry 4 ran out of them in a cutscene)
+bool addOverflowHeap(int seen, size_t asked) {
     while (g_overflowLock.test_and_set(std::memory_order_acquire))
         sched_yield();
     int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
@@ -369,12 +414,17 @@ bool addOverflowHeap(int seen) {
                 __atomic_store_n(&g_overflowCount, count + 1, __ATOMIC_RELEASE);
             heapLog("[rpcs3] heap: heaps full: overflow heap %d of %d, %zu MiB of direct memory at %p (largest "
                     "free direct block was %zu MiB)\n", slot + 1, MAX_OVERFLOW, size / MB, base, largest / MB);
+            heapLog("[rpcs3] heap:   for %s of %zu bytes by '%s', caller elf 0x%llx; the main heap can still give a "
+                    "%zu KiB block\n", t_op, asked, t_threadName, elf(t_caller), largestBlock(getHeap()) / 1024);
             added = true;
             break;
         }
         if (!added) {
             g_overflowExhausted = true;
             heapLog("[rpcs3] heap: heaps full and no direct memory to spare for another overflow heap\n");
+            heapLog("[rpcs3] heap:   for %s of %zu bytes by '%s', caller elf 0x%llx\n", t_op, asked, t_threadName,
+                    elf(t_caller));
+            logHeaps("heaps");
         }
     }
     g_overflowLock.clear(std::memory_order_release);
@@ -383,7 +433,7 @@ bool addOverflowHeap(int seen) {
 
 // An allocation from the overflow heaps, adding one when they are all full
 template <typename F>
-void* overflowAlloc(F alloc) {
+void* overflowAlloc(F alloc, size_t asked) {
     for (;;) {
         const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
         for (int i = 0; i < count; i++) {
@@ -400,7 +450,7 @@ void* overflowAlloc(F alloc) {
             if (p)
                 return p;
         }
-        if (!addOverflowHeap(count))
+        if (!addOverflowHeap(count, asked))
             return nullptr;
     }
 }
@@ -415,7 +465,6 @@ bool ownsPointer(const void* p) {
 // rpcs3: bytes in use in all heaps, for the performance lines (a heap that keeps growing is a leak).
 // Each thread collects its changes and adds them to the total once they pass 1 MiB either way, so
 // the threads don't fight over one counter.
-std::atomic<int64_t> g_heapInUse{0};
 __attribute__((tls_model("initial-exec"))) thread_local int64_t t_heapDelta = 0;
 
 // rpcs3: sampling heap profiler, to find what keeps growing (Devil May Cry 4 lost ~70 KiB of heap per
@@ -745,10 +794,6 @@ void trimOverflowHeaps() {
     }
 }
 
-// The operation in progress, for error reports (thread-local: allocations happen on any thread).
-// initial-exec: the executable's own TLS, so access never goes through __tls_get_addr.
-__attribute__((tls_model("initial-exec"))) thread_local const char* t_op = "?";
-__attribute__((tls_model("initial-exec"))) thread_local const void* t_caller = nullptr;
 int g_errors = 0;
 
 // Per-thread arenas. One locked heap made Dolphin's busy threads (CPU, video, Vulkan submission,
@@ -840,10 +885,16 @@ void checkHeap(const char* op, const void* caller) {
     g_prevCaller = caller;
 }
 
+// rpcs3 v02.67: with the thread, what every heap can still give and (the first time) the sites holding the most
+// live memory - the request that fails is rarely the one that used the memory up
 void reportFailure(const char* what, size_t size) {
-    if (g_errors++ < 8) {
-        heapLog("[rpcs3] heap: %s(%zu) failed, caller elf 0x%llx\n", what, size, elf(t_caller));
+    const int n = g_errors++;
+    if (n < 8) {
+        heapLog("[rpcs3] heap: %s(%zu) failed in '%s', caller elf 0x%llx\n", what, size, t_threadName, elf(t_caller));
         logStack();
+        logHeaps("failure");
+        if (n == 0)
+            reportHeapProfile();
     }
 }
 
@@ -891,7 +942,7 @@ void* __wrap_malloc(size_t size) {
         p = mspace_malloc(getHeap(), size);
     if (!p)
         if (!p)
-            p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); });
+            p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); }, size);
     if (!p)
         reportFailure("malloc", size);
     accountChunk(p, +1);
@@ -925,7 +976,7 @@ void* __wrap_calloc(size_t nelem, size_t size) {
         p = mspace_calloc(getHeap(), nelem, size);
     if (!p)
         if (!p)
-            p = overflowAlloc([&](mspace m) { return mspace_calloc(m, nelem, size); });
+            p = overflowAlloc([&](mspace m) { return mspace_calloc(m, nelem, size); }, nelem * size);
     if (!p)
         reportFailure("calloc", nelem * size);
     accountChunk(p, +1);
@@ -966,7 +1017,7 @@ void* __wrap_realloc(void* ptr, size_t size) {
             p = mspace_malloc(getHeap(), size);
         if (!p)
             if (!p)
-                p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); });
+                p = overflowAlloc([&](mspace m) { return mspace_malloc(m, size); }, size);
         if (p)
             accountChunk(p, +1);
         if (p && ptr) {
@@ -990,7 +1041,7 @@ void* __wrap_memalign(size_t alignment, size_t size) {
         p = mspace_memalign(getHeap(), alignment, size);
     if (!p)
         if (!p)
-            p = overflowAlloc([&](mspace m) { return mspace_memalign(m, alignment, size); });
+            p = overflowAlloc([&](mspace m) { return mspace_memalign(m, alignment, size); }, size);
     if (!p)
         reportFailure("memalign", size);
     accountChunk(p, +1);
@@ -1005,6 +1056,8 @@ void ps4_heap_private_arena(const char* name) {
     static const char* const busy[] = {"PPCRecompiler", "OSSched[core=0]", "OSSched[core=1]", "OSSched[core=2]",
                                        "LatteThread", "compilePl", "vkShaderComp", "plCacheCompiler",
                                        "vkDriverPlCache", "fileCache", "PS4AudioOut", "H264Decoder"};
+    if (name)
+        snprintf(t_threadName, sizeof(t_threadName), "%s", name);
     if (t_arena || !name || !getHeap())
         return;
     // rpcs3: RPCS3's busy threads, by name prefix (PPU[0x...] Thread (...), SPU[0x...] ...)
@@ -1117,6 +1170,45 @@ size_t ps4_heap_in_use_mib(int* overflowHeaps) {
         *overflowHeaps = mapped;
     const int64_t bytes = g_heapInUse.load(std::memory_order_relaxed);
     return bytes > 0 ? static_cast<size_t>(bytes) / MB : 0;
+}
+
+// rpcs3 (v02.67, hook "heap"): what every heap holds and can still give right now, the arenas handed out and the
+// direct memory left - what the 5 s perf line can't show (its one number, bytes in use, said 608 MiB of 1024 when
+// the main heap could no longer give 50 KB: the per-thread arenas are carved out of it too)
+int ps4_heap_status(char* out, size_t size) {
+    off_t start = 0;
+    size_t largest = 0;
+    sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 2 * MB, &start, &largest);
+    int n = snprintf(out, size,
+                     "main heap %zu MiB: largest block it can give %zu KiB | %lld MiB in use in all heaps | largest free "
+                     "direct block %zu MiB\n",
+                     g_heapSize / MB, getHeap() ? largestBlock(getHeap()) / 1024 : 0,
+                     static_cast<long long>(g_heapInUse.load(std::memory_order_relaxed) >> 20), largest / MB);
+    const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count && n > 0 && static_cast<size_t>(n) < size; i++) {
+        const mspace msp = __atomic_load_n(&g_overflow[i], __ATOMIC_ACQUIRE);
+        if (!msp)
+            continue;
+        g_overflowPins[i].fetch_add(1, std::memory_order_acq_rel);
+        const bool closing = g_overflowClosing[i].load(std::memory_order_acquire);
+        n += snprintf(out + n, size - n, "overflow heap %d: %zu MiB, %lld MiB in use, largest block it can give %zu KiB\n",
+                      i + 1, g_overflowSize[i] / MB, static_cast<long long>(g_overflowInUse[i].load() >> 20),
+                      closing ? 0 : largestBlock(msp) / 1024);
+        g_overflowPins[i].fetch_sub(1, std::memory_order_acq_rel);
+    }
+    if (n > 0 && static_cast<size_t>(n) < size) {
+        lockFreeArenas();
+        const int freeArenas = g_freeArenaCount, freeBig = g_freeBigArenaCount;
+        unlockFreeArenas();
+        const int arenas = g_arenaCount.load(std::memory_order_relaxed);
+        const int big = g_bigArenaCount.load(std::memory_order_relaxed);
+        n += snprintf(out + n, size - n,
+                      "arenas (carved out of the main heap): %d of %zu MiB (%d without a thread), %d compiler arenas of "
+                      "%zu MiB (%d without a thread)\n",
+                      arenas < MAX_ARENAS ? arenas : MAX_ARENAS, ARENA_SIZE / MB, freeArenas, big, BIG_ARENA_SIZE / MB,
+                      freeBig);
+    }
+    return n;
 }
 
 // rpcs3 (v02.51): the allocation watch (hook "allocs") - the calling thread's allocations are watched from now on
