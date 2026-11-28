@@ -823,8 +823,47 @@ part of a store before the others are there. `opt spu-putllc-accurate off` = ups
 function now serves `spu-putllc-light` (setting off, several parts: Tekken 6's config). The `spu:` line counts these
 stores under "one 16-byte part" and "light"; "writer lock" should read 0.
 
-To test on v02.77: the Genesis Collection (default config) past the intro film; Grand Theft Auto IV's loading and
-cutscene against v02.75 (23.8-24.8 and 8.0-9.2 fps) with `opt spu-putllc-accurate` on and off; Tekken 6 (its own
-config, setting off); Devil May Cry 4 and Tekken Tag Tournament 2 (setting on by default).
+**v02.77 on the console** (base PS4; `defaults v16: Accurate SPU Reservations on again`, config.yml has `true`):
 
-Not yet run on a console: v02.77.
+- **Sonic's Ultimate Genesis Collection plays** (its own config, the setting on by default): title screen, the
+  Backbone logo, a Sonic 3 demo at 60 fps, three minutes without a stall. `spu:` PUTLLC 12,300 a second - one part
+  5,019, several ("light") 1,015, failed 1,114 - and **0 writer locks**. `opt spu-putllc-accurate off` in the same
+  scene: writer lock 6,092, failed 1,155 (the new path fails as often as upstream's, so it does not fail for nothing).
+- **Devil May Cry 4** (setting on): title, then its demo at 60 fps (111-245 draws) for two minutes, 40.8 fps at 253
+  draws; `spu:` 87,400 PUTLLC a second (one part 57,079), SPU writer locks 0, PPU 201. On v02.75 (setting off) the app
+  was back at the game list 190 s after the start at this point - what the survey above took for "the process started
+  again" was that. So v02.75's default broke two games of the ten.
+- **Tekken Tag Tournament 2** (setting on): attract fights 36.8-44.2 fps (150-437 draws), menus 50.8-53.5 fps - as
+  on v02.75. Writer locks 0.
+- **Tekken 6, Practice fight** (~1000 draws; `tools/liveab.py`, 15 s a side, three rounds):
+
+| config | `spu-putllc-accurate` | frames/s | SPU writer locks a second |
+|---|---|---|---|
+| a test copy of its config with the setting **on** | off (upstream) | 36.83, 37.53, 37.13 = 37.2 | 20,700 |
+| the same | on | 38.23, 38.23, 38.43 = **38.3** (+3.0%) | 0 |
+| its own config (setting off) | - (`spu-putllc-light` on) | 38.3 | 0 |
+| its own config, `spu-putllc-light` off | - | 37.7 | 5,018 |
+
+  With the new path the setting costs Tekken 6 nothing any more. (In this fight the draws a frame follow the frame
+  rate - 975-990 at 38.3 fps, 1009-1029 at 37.2: the slower side draws more per frame, in every A/B so far.)
+- **Grand Theft Auto IV**, the loading screen (153 draws, 70 s, eight reports each), separate boots:
+
+| build | Multithreaded RSX | setting | store path | frames/s |
+|---|---|---|---|---|
+| v02.74 | on (database) | on | upstream writer lock | 20.6-21.8 |
+| v02.77 | off | on | upstream (`opt spu-putllc-accurate off` at the start) | 22.0-23.2, average 22.5 |
+| v02.77 | off | on | new | 23.2-23.9, average **23.5** (+4.4%) |
+| v02.75 | off | off | - | 23.8-24.8, average 24.3 |
+
+  The cutscene's first 50 s (441-468 draws): new path 8.6 8.4 8.6 8.6 8.0, upstream 8.4 8.4 8.6 8.4 7.2 - the same
+  (a live A/B in the cutscene gave nothing: the shots change every 15 s). What is left with the new path on: **4,200-
+  6,700 SPU writer locks a second, 5-8 us each** - not PUTLLC (its "writer lock" count is 0) but the unconditional
+  store, PUTLLUC (`do_cell_atomic_128_store`), which takes the writer lock with the setting on.
+
+**v02.78**: the unconditional store without the writer lock too, under the same switch: the reservation's lock (held
+anyway) and the thread's range lock, then the copy - what RPCS3 does with the setting off. Nothing is compared in an
+unconditional store; the writer lock only kept PPU threads from reading the line half written. The `spu:` line names
+them (`PUTLLUC without the writer lock N/s`) and now counts the setting-on PUTLLC that writes back what was loaded
+("data unchanged" / "failed").
+
+Not yet run on a console: v02.78.
