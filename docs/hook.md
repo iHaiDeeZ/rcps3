@@ -478,6 +478,49 @@ console's `patch_config.yml` has "Game speed 90% (with real-time speed)" on next
 runs at 0.90x by design while streamed audio plays at 1.0x. With only the real-time patch the cutscene clock follows real
 time and stays with the sound.
 
+## The other games on v02.69, and two that did not start (v02.70)
+
+An automatic pass over the games on the test console (boot, wait for the compile threads, screenshot, `status`,
+`threads`, `heap`, `probe 6 1000 all`; first screens and intro movies only):
+
+| Game | State on v02.69 | Notes |
+|---|---|---|
+| Tekken Tag Tournament 2 | title, at its cap | heap 985 MiB in use |
+| Sonic the Hedgehog | intro movie 60 fps | heap 1098 MiB in use (overflow heaps), 306 MiB of direct memory left |
+| Prince of Persia: The Forgotten Sands | logos 30 fps | all threads together 149% (see above) |
+| Dante's Inferno | intro movie 60 fps | two `Job Manager` SPU threads 93-95% busy; `Presentation` polls with `usleep(30)`: 5,000 precise sleeps a second, 41% of a core |
+| Grand Theft Auto IV (1.00, disc) | dies 60 ms into `cellGcmInit` | `Dead FIFO commands queue state` |
+| inFamous | never starts | `nothing running yet` |
+
+Neither failure is from v02.69: Grand Theft Auto IV dies the same way with every PS4 optimization off
+(`opt all off` sent right after the start).
+
+**Grand Theft Auto IV 1.00.** The game calls an unnamed cellGcmSys function, 0xB70B4AD3: `_cellGcmInitBody` with a
+fifth argument (`_cellGcmInitBody` itself is `li r7, 1` in front of the same body). The game passes
+`(context, 0x100000, 0, NULL, 0)`. With the fifth argument 0, libgcm (read out of the running game with `peek`,
+0x1aa0000 + 0x70c, 0x9a8, 0xcc0):
+
+- ORs 0x10 into the system mode it gives `sys_rsx_context_allocate` (0x210 instead of 0x200),
+- takes the address `sys_rsx_memory_allocate` returned - local memory, 0xC0000000 - as the command buffer's address
+  instead of an IO address, and maps no IO for it (no `sys_rsx_context_iomap`),
+- writes its first commands there (`begin` 0xC0001000), sets GET = PUT = 0x1000 (`sys_rsx_context_attribute` 0x001) and
+  waits for the RSX to reach its reference command.
+
+So FIFO positions are offsets into local memory. RPCS3 looks every FIFO position up in the IO table, found nothing
+mapped at IO offset 0x1000 (`FIFO error: possible desync event (last cmd = 0xffffffff)`, 21 times in 63 ms) and gave up.
+The game maps its whole 179 MiB heap at IO offset 0 right after `cellGcmInit`, so the two address spaces cannot be
+merged. Upstream has the same failure (RPCS3 issues 14194 and 14888: version 1.00 does not boot, "needs the game
+update"). v02.70: with system mode bit 0x10 the FIFO code translates positions through a table of local memory
+(`fifo_local_iomap`, `fifo_iomap()` in RSXContext.h; `rsx: command buffer in video memory` in the boot trace).
+
+**inFamous.** Its disc carries packages to install (`Found PKGDIR`). `Emulator::Load` asks the main thread to install
+them and waits (`BlockingCallFromMainThread`) - and on the PS4 `Load` runs on the main thread, from the main thread's
+own queue: the call it waited for was queued behind itself. v02.70: a call the main thread waits for runs at once (as
+RPCS3's Qt front end does); the boot trace says `installing the game's package ...`. The screen stands still while
+the package installs.
+
+Not yet run on a console: v02.70.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),

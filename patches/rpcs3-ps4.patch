@@ -5607,6 +5607,38 @@ index 614b1f3fe..98f58a41e 100644
  		std::string disc;
  
  		if (Emu.GetCat() == "DG" || Emu.GetCat() == "GD")
+diff --git a/rpcs3/Emu/Cell/lv2/sys_rsx.cpp b/rpcs3/Emu/Cell/lv2/sys_rsx.cpp
+index 3598e9194..6ddf4dd55 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_rsx.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_rsx.cpp
+@@ -472,6 +472,27 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
+ 	sys_event_queue_create(cpu, vm::get_addr(&driverInfo.handler_queue), attr, 0, 0x20);
+ 	sys_event_port_connect_local(cpu, render->rsx_event_port, driverInfo.handler_queue);
+ 
++	// PS4 port (rpcs3, v02.70): system mode bit 0x10 = the command buffer is in local memory (RSXContext.h,
++	// fifo_local_iomap). Set before init(): the RSX thread makes its FIFO control once the context is there
++	if (system_mode & 0x10)
++	{
++		if (!render->fifo_local_iomap)
++		{
++			render->fifo_local_iomap = std::make_unique<rsx::rsx_iomap_table>();
++		}
++
++		for (u32 i = 0, count = render->local_mem_size >> 20; i < count; i++)
++		{
++			render->fifo_local_iomap->ea[i].release(rsx::constants::local_mem_base + (i << 20));
++		}
++
++		sys_rsx.success("sys_rsx_context_allocate(): system mode 0x10: the command buffer is in local memory, FIFO positions are offsets into it (%u MiB)", render->local_mem_size >> 20);
++#ifdef __ORBIS__
++		extern void ps4_trace(const char* fmt, ...);
++		ps4_trace("rsx: command buffer in video memory (system mode 0x%llx): FIFO positions are local memory offsets", static_cast<unsigned long long>(system_mode));
++#endif
++	}
++
+ 	render->display_buffers_count = 0;
+ 	render->current_display_buffer = 0;
+ 	render->label_addr = vm::cast(*lpar_reports);
 diff --git a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp b/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
 index 10ac8aa83..dd24f1e06 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_rsxaudio.cpp
@@ -6549,6 +6581,32 @@ index 797ca562a..a30f29b18 100644
  			if (old_prot != utils::protection::rw && prot == utils::protection::rw)
  			{
  				AUDIT(!is_locked());
+diff --git a/rpcs3/Emu/RSX/Core/RSXContext.h b/rpcs3/Emu/RSX/Core/RSXContext.h
+index e09d31c7a..311e1bd6a 100644
+--- a/rpcs3/Emu/RSX/Core/RSXContext.h
++++ b/rpcs3/Emu/RSX/Core/RSXContext.h
+@@ -35,6 +35,21 @@ namespace rsx
+ 		u32 dma_address{ 0 };
+ 		rsx_iomap_table iomap_table;
+ 
++		// PS4 port (rpcs3, v02.70): libgcm's "command buffer in video memory". cellGcmSys' unnamed init 0xB70B4AD3
++		// (_cellGcmInitBody with a fifth argument) called with that argument 0 puts the default command buffer at the
++		// start of local memory, maps no IO for it, and allocates the context with system mode bit 0x10
++		// (sys_rsx_context_allocate). FIFO positions - GET, PUT, jump and call targets - are then offsets into local
++		// memory, not IO offsets: this table maps them, and the FIFO code asks fifo_iomap() where it asked iomap_table.
++		// Grand Theft Auto IV 1.00 starts this way (and maps its whole heap at IO offset 0 afterwards): without it the
++		// RSX thread found nothing at IO offset 0x1000 and died of "Dead FIFO commands queue state" inside cellGcmInit
++		// (RPCS3 issues 14194, 14888: "needs the game update")
++		std::unique_ptr<rsx_iomap_table> fifo_local_iomap;
++
++		const rsx_iomap_table& fifo_iomap() const
++		{
++			return fifo_local_iomap ? *fifo_local_iomap : iomap_table;
++		}
++
+ 		GcmTileInfo tiles[gcm::limits::tiles_count];
+ 		GcmZcullInfo zculls[gcm::limits::zculls_count];
+ 
 diff --git a/rpcs3/Emu/RSX/Core/RSXDisplay.h b/rpcs3/Emu/RSX/Core/RSXDisplay.h
 index 6a04374e1..8b455e643 100644
 --- a/rpcs3/Emu/RSX/Core/RSXDisplay.h
@@ -7627,7 +7685,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..e07223120 100644
+index bc04cb611..8f186a1a2 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -7667,6 +7725,15 @@ index bc04cb611..e07223120 100644
  namespace rsx
  {
  	namespace FIFO
+@@ -26,7 +49,7 @@ namespace rsx
+ 		{
+ 			m_thread = pctrl;
+ 			m_ctrl = pctrl->ctrl;
+-			m_iotable = &pctrl->iomap_table;
++			m_iotable = &pctrl->fifo_iomap(); // v02.70: local memory when the command buffer is there (RSXContext.h)
+ 		}
+ 
+ 		u32 FIFO_control::translate_address(u32 address) const
 @@ -36,15 +59,19 @@ namespace rsx
  
  		void FIFO_control::sync_get() const
@@ -7932,7 +7999,7 @@ index bc04cb611..e07223120 100644
  			}
  			if ((cmd & RSX_METHOD_RETURN_MASK) == RSX_METHOD_RETURN_CMD)
  			{
-@@ -762,7 +886,7 @@ namespace rsx
+@@ -762,13 +886,13 @@ namespace rsx
  				{
  					rsx_log.error("FIFO: RET found without corresponding CALL (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -7941,6 +8008,13 @@ index bc04cb611..e07223120 100644
  				}
  
  				// Optimize returning to another CALL
+ 				if ((ctrl->put & ~3) != fifo_ret_addr)
+ 				{
+-					if (u32 addr = iomap_table.get_addr(fifo_ret_addr); addr != umax)
++					if (u32 addr = fifo_iomap().get_addr(fifo_ret_addr); addr != umax)
+ 					{
+ 						const u32 cmd0 = vm::read32(addr);
+ 
 @@ -778,14 +902,14 @@ namespace rsx
  							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
  							last_known_code_start = ctrl->get;
@@ -8022,6 +8096,15 @@ index bc04cb611..e07223120 100644
  		do
  		{
  			if (capture_current_frame) [[unlikely]]
+@@ -857,7 +1038,7 @@ namespace rsx
+ 
+ 								for (u32 i = 1; i < remaining && fifo_ctrl->get_pos() + i * 4 != (ctrl->put & ~3); i++)
+ 								{
+-									replay_cmd.rsx_command = std::make_pair(0, vm::read32(iomap_table.get_addr(fifo_ctrl->get_pos()) + (i * 4)));
++									replay_cmd.rsx_command = std::make_pair(0, vm::read32(fifo_iomap().get_addr(fifo_ctrl->get_pos()) + (i * 4)));
+ 
+ 									commands.push_back(replay_cmd);
+ 								}
 @@ -910,6 +1091,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
@@ -8409,7 +8492,7 @@ index bc04cb611..e07223120 100644
 +		step_result step()
 +		{
 +			::rsx::thread* const rsx = g.rsx;
-+			const auto& io = rsx->iomap_table;
++			const auto& io = rsx->fifo_iomap();
 +
 +			if (g.error)
 +			{
@@ -17629,10 +17712,10 @@ index 000000000..44d8e62fb
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..b2f1af6ac
+index 000000000..bd25de7ff
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3013 @@
+@@ -0,0 +1,3033 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -18741,6 +18824,19 @@ index 000000000..b2f1af6ac
 +	{
 +		g_emu_callbacks.call_from_main_thread = [](std::function<void()> func, atomic_t<u32>* wake_up)
 +		{
++			// v02.70: a call the main thread itself waits for runs here and now. Emulator::Load - on the main thread,
++			// from a queued call - asks for the packages a disc carries in PS3_GAME/PKGDIR to be installed and waits
++			// (BlockingCallFromMainThread): queued, that call waited for the thread that was waiting for it, and
++			// inFamous never started ("nothing running yet"; RPCS3's Qt front end calls it directly as well: a
++			// signal emitted on the receiver's thread)
++			if (wake_up && thread_ctrl::is_main())
++			{
++				func();
++				*wake_up = true;
++				wake_up->notify_one();
++				return;
++			}
++
 +			queue_main_call(std::move(func), wake_up);
 +		};
 +
@@ -18968,7 +19064,6 @@ index 000000000..b2f1af6ac
 +			// v02.69: for every game unless its precise-sleep-off-<title ID> file exists (was: only with precise-sleep-<title ID>)
 +			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && !fs::is_file(ps4::c_data_root + "/precise-sleep-off-" + Emu.GetTitleID());
 +			update_hr_sleep_state();
-+			ps4_trace("precise-sleep: %s for %s", g_hr_sleep_state == 1 ? "on" : "off", Emu.GetTitleID().c_str());
 +
 +			// v02.45: the RSX FIFO thread (RSXFIFO.cpp), while it is tried
 +			if (fs::is_file(ps4::c_data_root + "/fifo-thread.txt"))
@@ -19125,11 +19220,19 @@ index 000000000..b2f1af6ac
 +		{
 +			for (const std::string& pkg : pkgs)
 +			{
++				// v02.70: said in the boot trace - the screen stands still meanwhile (the main thread does it)
++				fs::stat_t info{};
++				fs::get_stat(pkg, info);
++				ps4_trace("installing the game's package %s (%llu MiB) before it starts", pkg.c_str(), static_cast<unsigned long long>(info.size >> 20));
++
 +				if (!rpcs3::utils::install_pkg(pkg, from_optical_drive))
 +				{
 +					sys_log.error("Failed to install %s", pkg);
++					ps4_trace("installing %s failed (see RPCS3.log)", pkg.c_str());
 +					return false;
 +				}
++
++				ps4_trace("installed %s", pkg.c_str());
 +			}
 +
 +			return true;
