@@ -10,5 +10,10 @@ files in `/data/rpcs3/`.
 | Devil May Cry 4 (BLUS30092) | config_BLUS30092.yml: PPU Vector NaN Handling off, DAZ/FTZ on, SPU Block Size Mega | + real-time speed patch | ~40 fps in heavy combat at full game speed |
 | Metal Gear Solid 4 (BLUS30109) | config_BLUS30109.yml: LLVM Precompilation off (the mself archive would compile ~10 h) | | launcher -> MGS4.SELF crashes at first flip (open) |
 
-Global switches (all games): `rsx-idle-sleep.txt` (RSX sleeps instead of spinning when its FIFO
-is empty, v01.87), `spu-opt.txt` (InstCombine + GVN on SPU code, v01.86).
+Global switches (all games): `spu-opt.txt` (InstCombine + GVN on SPU code, v01.86).
+
+From v02.69 two of the switch files above are built in for every game and no longer read: precise
+sleeps (was `precise-sleep-<TITLE ID>`; `precise-sleep-off-<TITLE ID>` now leaves a game out) and the
+sleeping RSX wait (was `rsx-idle-sleep.txt`). Both are PS4 Optimizations (`precise-sleep`,
+`rsx-wait-sleep`): Devil May Cry 4 +12% on a still scene, Tekken 6 +0.7% in a fight and +1.9% in the
+menu, nothing slower.

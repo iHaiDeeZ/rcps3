@@ -457,7 +457,26 @@ v02.69 (switches in the PS4 Optimizations table, all on):
   (`Channel pattern breakage [51c cause=53] (read_pc=0x510)`); the LLVM recompiler now recognises the two plain shapes
   of such a loop itself and compiles the `rchcnt` as a wait for a message. Decided when a program is compiled.
 
-Not yet run on a console: v02.69's three switches.
+v02.69 measured on the base PS4 (live A/B through `opt <name> off|on`, 12 s phases, 3-4 rounds):
+
+| Scene | `precise-sleep` on vs off | `rsx-wait-sleep` on vs off |
+|---|---|---|
+| Devil May Cry 4, still pop-up scene, cap lifted (316 draws) | 68.4 vs 60.8 fps, **+12.4%** | 68.6 vs 69.0 (noise) |
+| Tekken 6 main menu (~580 draws) | 50.9 vs 50.0, +1.9% | 51.7 vs 51.6; RSX thread 85% vs 93% busy |
+| Tekken 6 practice fight (~840-900 draws) | 42.2 vs 41.9, +0.7% | 42.7 vs 42.7 |
+
+- Devil May Cry 4's capped scenes now hold 60.0 (59.3 on v02.68); the fight in Tekken 6 ran 41.5-42.7 fps this session.
+- `spu-inbox-wait`: `_Multistream SPU` 99% -> 84% busy at Devil May Cry 4's first screen and 86-89% in the level (the
+  rest is real mixing), 99% -> 51% at Prince of Persia's logos; audio stays at real time (1875-1876 blocks per 10 s).
+- `rsx-wait-sleep` on Prince of Persia's logos: RSX thread 90% -> 17% busy with the same 94.8% of each frame spent
+  waiting for label 67; all threads together 149% (was ~425% with the first-run SPU compile, ~300% without).
+- Prince of Persia's own threads (`TaskThread1/2`, `WorkerThread`, `Dare::StreamUpdater`) sleep 30-98% of a frame in
+  usleeps under 2 ms: another game the precise sleeps are for.
+
+Sound running ahead of the picture in Devil May Cry 4's cutscenes (reported on v02.69) is not from these builds: the
+console's `patch_config.yml` has "Game speed 90% (with real-time speed)" on next to "Real-time game speed", so the game
+runs at 0.90x by design while streamed audio plays at 1.0x. With only the real-time patch the cutscene clock follows real
+time and stays with the sound.
 
 ## Which PS4 (v02.35+)
 
