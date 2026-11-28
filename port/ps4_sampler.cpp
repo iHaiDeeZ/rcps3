@@ -32,6 +32,8 @@ extern "C" void ps4_boot_trace(const char* stage);
 // libkernel: another thread's priority (256 highest .. 767 lowest; applications run at 700)
 extern "C" int32_t scePthreadGetprio(pthread_t thread, int32_t* priority);
 extern "C" int32_t scePthreadSetprio(pthread_t thread, int priority);
+extern "C" int32_t scePthreadGetschedparam(pthread_t thread, int* policy, struct sched_param* param);
+extern "C" int32_t scePthreadSetschedparam(pthread_t thread, int policy, const struct sched_param* param);
 
 namespace {
 
@@ -799,6 +801,26 @@ extern "C" int ps4_watched_set_prio(const char* prefix, int priority) {
         const pthread_t thread = g_watched[i].thread.load();
         if (thread != pthread_t{} && strncmp(g_watched[i].name, prefix, length) == 0 &&
             scePthreadSetprio(thread, priority) == 0)
+            changed++;
+    }
+    return changed;
+}
+
+// rpcs3 (v02.73, "sched fifo|rr|spu"): the watched threads whose name starts with prefix ("" = all) to a scheduling
+// policy - 1 FIFO (a thread keeps its core until it blocks or a higher priority comes), 3 round robin (threads of one
+// priority take turns) - their priority kept
+extern "C" int ps4_watched_set_policy(const char* prefix, int policy) {
+    const size_t length = strlen(prefix);
+    const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    int changed = 0;
+    for (int i = 0; i < count; i++) {
+        const pthread_t thread = g_watched[i].thread.load();
+        if (thread == pthread_t{} || strncmp(g_watched[i].name, prefix, length) != 0)
+            continue;
+        int old = 0;
+        struct sched_param param {};
+        if (scePthreadGetschedparam(thread, &old, &param) == 0 && old != policy &&
+            scePthreadSetschedparam(thread, policy, &param) == 0)
             changed++;
     }
     return changed;

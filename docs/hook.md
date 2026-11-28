@@ -40,6 +40,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
 | `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
 | `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest (v02.37+). Measured on v02.60 (hang.log): the PPU, SPU, RSX and offloader threads run at 700 (the system's application priority, not 650), RSX Recorder 650, audio/input 600, RSX Flip 450. Never put the SPU threads above the PPU threads: Tekken 6's SPURS kernels then starve the main thread (fight 38 -> 29 fps at 650, 6 fps at 640) |
+| `sched fifo\|rr\|spu\|test` | the scheduling policy of the running threads, live (v02.73+; new threads follow): FIFO (the PS4's default: a thread keeps its core until it blocks or a higher priority comes), round robin for every thread (threads of one priority take turns), round robin for the emulated SPU threads only; `test` measures how long a round robin slice is (two threads on one core, 2 s per policy, `sched test:` lines in the trace; at the game list). At start: `/data/rpcs3/sched-rr.txt`, `sched-rr-spu.txt` |
 | `precise-sleep on\|off` | the running game's short usleeps on the high-resolution timer or the kernel's 1 ms tick, live (v02.44+; at start: `/data/rpcs3/precise-sleep-<title ID>`) |
 | `rsx-skip <first> <last>`, `rsx-skip off` | leave those draws (numbered from 0 in each frame) out of every frame: `rsx-skip 0 99999` = the frame rate with no RSX draw work at all, i.e. the most any RSX speed-up can give |
 | `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
@@ -575,7 +576,83 @@ v02.70, the rest:
 - The hook client's `cmd` sends a command again when the connection drops before the reply: `boot-direct` booted twice
   (harmless; the test scripts now send it over a plain socket).
 
-Not yet run on a console: v02.71.
+v02.71 on the console:
+
+- File dates: `file times: libkernel utimes found (0x0)`, Grand Theft Auto IV's installed files carry their 2007-2008
+  dates and the second start goes straight to the logos (no install screen).
+- **Relaxed ZCULL Sync still gave no picture** - with the database's settings and with a custom config holding nothing
+  but that setting. What is known: the logged vertex programs have the predicate test (`if (cr_predicate_value == 0)`
+  on `layout(std430, set=0, binding=4) readonly restrict buffer EXT_Conditional_Rendering`); the captured frame has
+  `SET_RENDER_ENABLE` = always and no report commands, so no conditional rendering is in force and the word bound is the
+  "all ones" one; the driver's write scan (`RADV_PS4_SCAN=1` in `mesa-env.txt`) saw the fill submitted and not disabled.
+  The word still reads 0 in the shader. Which part fails - the GPU-side 4-byte fill (`vkCmdFillBuffer`, a `DMA_DATA`
+  with immediate data) or the 4-byte binding at offset 4 - is not found out. The PS4's driver cannot offer
+  `VK_EXT_conditional_rendering` itself: the command processor hangs on `SET_PREDICATION`.
+- v02.72 (in v02.73; v02.72 was never installed): each draw's parameters say whether the draw is under conditional
+  rendering (`draw_parameters_t.reserved`, a field nothing wrote), and the vertex program looks at the predicate word
+  only then - a draw outside conditional rendering no longer depends on that word. The "not in force" word now comes
+  from a buffer the CPU wrote. `/data/rpcs3/cr-mode.txt` (one digit, read when the renderer starts) picks another way,
+  to find the failing part on a console: `1` as upstream (word always read, the GPU-filled one), `2` always read, the
+  CPU-written word at offset 0, `3` the same at offset 4, `0` no emulation (a draw under conditional rendering is drawn
+  while its test is pending). Trace: `vulkan: Relaxed ZCULL Sync - conditional rendering is emulated in the vertex
+  shader (mode 4)` and, once, `vulkan: the game draws under conditional rendering (...)`.
+
+## Threads that never get a core: FIFO scheduling (found on v02.71, tools in v02.73)
+
+The PS4 gives an app's threads the FIFO policy at priority 700: a thread keeps its core until it blocks or a thread
+of a higher priority wants it. RPCS3's code assumes an operating system that takes the core away now and then: it has
+waits that only spin (`vm::writer_lock` waits with `utils::pause()` until every PPU thread has acknowledged,
+`rsx::dma_manager::sync()` until the offloader has caught up), and games bring their own (SPURS kernels polling for
+work, PPU threads polling with short sleeps).
+
+**Grand Theft Auto IV's loading, FIFO (v02.71).** From 240 s on: no frame, no queue submit, and no perf line for 20
+minutes. Seven threads held the seven cores (four or five SPURS kernels "running", the streaming and audio PPU
+threads); every other thread at 700 that had ever waited for anything stayed without a core - the perf monitor sat in
+its 5 s sleep (`freeze: the perf monitor has not finished a round for 25 s (stuck in step 0)`), the freeze watch's
+remedy (the SPU threads at the lowest priority for 10 s) let it finish two rounds, then it was gone again. **Not even
+a restart worked**: `boot-direct` wrote `launch.txt` and called `sceSystemServiceLoadExec`, and for three and a half
+minutes nothing happened (the hook's thread sits in that call, so the hook was gone too). `prio SPU 750` through
+`/data/rpcs3/remote.txt` (the file remote's thread runs at 600) freed the cores and the app restarted at once.
+
+**The same with round robin** (`sched-rr.txt`, the database's settings, first run with them: the SPU cache compiled
+with seven workers at 80-90% while the logos ran at 30 fps): the loading screen at 22 fps for 80 s, the opening
+cutscene from 296 s at 7-10 fps (440-1400 draws a frame), in the game 3.4-4 fps (2500 draws). A perf line every 5 s
+throughout.
+
+**What else costs there** (live A/Bs under round robin, `cfg` in the running game, 20 s a side, three rounds each;
+the cutscene moves on, so the draw counts are given):
+
+| setting | as the game ran | other value | result |
+|---|---|---|---|
+| Multithreaded RSX | true (RPCS3's config database, for this game) | false (the PS4 default) | 7.72 -> **10.21 fps** (563 / 602 draws): +32% |
+| Accurate SPU Reservations | true (RPCS3's default) | false | 44,000-66,000 -> **0 writer locks a second**; 3.40 -> 3.77 fps at 2500 draws (+11%), 6.73 -> 8.34 in the cutscene (1035 / 829 draws) |
+| RSX FIFO Fetch Accuracy | Atomic (RPCS3's default) | Fast | 9.12 -> 8.75 fps (594 / 636 draws): nothing |
+
+- Multithreaded RSX: with it on, the RSX thread's profile was 59.2% `rsx::dma_manager::sync()` and 11.0%
+  `VKGSRender::on_semaphore_acquire_wait()`, called from `texture_read_semaphore_release` - it spins until the
+  offloader thread has run, and that thread has to get a core first. The PS4 defaults have had it off since v01.28
+  (God of War); the database switches it back on for the games it lists.
+- Accurate SPU Reservations: with it on, every SPU atomic store that changes data takes `vm::writer_lock`, which stops
+  every running PPU thread (60,000-95,000 PUTLLC a second here, 4-5 us to get each lock). The port's lighter paths
+  (`spu-putllc-light`) only run with it off.
+- RSX FIFO Fetch Accuracy: the port's FIFO fast path only runs with Fast. Here it took 7,769 of ~34,000 packets a
+  frame and stopped at a new PUT 4,511 times a frame - the game feeds the FIFO in small pieces.
+- In the game the RSX thread is at 48%; SPURS kernels 2 and 3 are at 86-91%, 74% of that the game's own SPU code, and
+  the game's render thread waits 89% of the time: its SPU jobs set the pace.
+
+Of the games on the console only Tekken 6 has its own config with Accurate SPU Reservations false and RSX FIFO Fetch
+Accuracy Fast (and Max SPURS Threads 5); every other game runs RPCS3's defaults for both.
+
+**v02.73**: `sched fifo|rr|spu|test` (above), the perf monitor at priority 600 (above the emulation, so the numbers
+keep coming), and `boot` / `boot-direct` / `quit` put the emulated SPU and PPU threads at the lowest priority first
+(`threads: N SPU and N PPU threads at the lowest priority (a restart or shutdown follows)`). The default policy is
+still FIFO. `tools/liveab.py <ip> <seconds> <rounds> "<command A>" "<command B>"` is the A/B used above.
+
+Open: whether round robin - for all threads or for the SPU threads only - costs anything in games that run well under
+FIFO (Tekken 6's fights have eight busy threads on seven cores), how long a slice is (`sched test`), and the three
+settings above as defaults (the user's decision).
+
+Not yet run on a console: v02.73.
 
 ## Which PS4 (v02.35+)
 
