@@ -652,7 +652,29 @@ Open: whether round robin - for all threads or for the SPU threads only - costs 
 FIFO (Tekken 6's fights have eight busy threads on seven cores), how long a slice is (`sched test`), and the three
 settings above as defaults (the user's decision).
 
-Not yet run on a console: v02.73.
+v02.73 on the console (base PS4):
+
+- **Relaxed ZCULL Sync gives a picture**: Grand Theft Auto IV with the database's settings shows its logos and loading
+  art (`conditional rendering is emulated in the vertex shader (mode 4)`). The other `cr-mode.txt` modes were not run.
+- **A round robin slice is about 4 ms** (`sched test` at the game list: two threads on one core ran 240 turns each in
+  2 s, 4.1 ms on average, 16 ms the longest). Under FIFO one of the two kept the core for 1.6-1.9 s.
+- **Grand Theft Auto IV's loading under FIFO stands still again** (0 frames/s from about 240 s; six SPU threads and
+  the audio PPU thread at 85-98%), and the perf monitor at 600 keeps reporting through it. `sched spu` in that state:
+  20 frames/s in the same report, 30 in the next, then the loading screen at 21 and the cutscene.
+- **What the modes cost where FIFO runs well** (Tekken 6, `tools/liveab.py`, 15 s a side, three rounds):
+
+| scene | FIFO | round robin, all threads | round robin, SPU threads only |
+|---|---|---|---|
+| Offline Mode menu (~600 draws) | 52.3 / 52.0 fps | 50.5 (-3.4%) | 52.1 (the same) |
+| Practice fight (~730 draws) | 41.7 / 41.4 fps | 39.6 (-5.1%) | **42.8 (+3.2%)** |
+
+  Every single phase agrees (fight: 41.4-41.8 FIFO, 39.2-40.0 all, 42.7-42.9 SPU only). In Grand Theft Auto IV's
+  loading and cutscene the two round robin modes were not told apart (the scene moves on: 8.45 against 7.55 fps at
+  460 draws).
+- `quit` in the Tekken 6 fight: `threads: 8 SPU and 27 PPU threads at the lowest priority (a restart or shutdown
+  follows)`, and the app was back at the game list. A restart out of a standstill itself was not tried.
+
+Open (the user's decision): round robin for the SPU threads as the default; the three settings above as defaults.
 
 ## Which PS4 (v02.35+)
 
