@@ -4340,7 +4340,7 @@ index 000000000..8f90d6634
 +#pragma clang diagnostic pop
 +#endif
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..1a752cad5 100644
+index c444e5e98..957ca30b9 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 @@ -54,12 +54,24 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
@@ -4368,10 +4368,40 @@ index c444e5e98..1a752cad5 100644
  #ifdef ARCH_ARM64
  #include "Emu/CPU/Backends/AArch64/AArch64JIT.h"
  
-@@ -224,6 +236,11 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -224,6 +236,41 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	// Function chunk list for processing
  	std::vector<u32> m_function_queue;
  
++	// PS4 (rpcs3, v02.69): the program being compiled, for looking at the instructions after the current one
++	const u32* m_ps4_words = nullptr;
++	u32 m_ps4_words_start = 0;
++	u32 m_ps4_words_count = 0;
++
++	u32 ps4_word_at(u32 pos) const
++	{
++		const u32 i = (pos - m_ps4_words_start) / 4;
++		return m_ps4_words && pos >= m_ps4_words_start && i < m_ps4_words_count ? u32{std::bit_cast<be_t<u32>>(m_ps4_words[i])} : 0;
++	}
++
++	// "spu-inbox-wait": is the RCHCNT at m_pos the head of a loop that does nothing but poll the channel's count?
++	//   rchcnt rt, ch ; brz rt, <the rchcnt>                    (while the count is 0)
++	//   rchcnt rt, ch ; ceqi t, rt, 1 ; brz t, <the rchcnt>     (until the count is 1 - MultiStream's SPU thread)
++	// Waiting for the count to leave 0 and handing it back is the same loop without the spinning: with a count the
++	// loop does not accept it comes straight back here, as before.
++	bool ps4_count_poll_loop(spu_opcode_t op) const
++	{
++		const u32 n1 = ps4_word_at(m_pos + 4);
++		const u32 n2 = ps4_word_at(m_pos + 8);
++
++		if ((n1 >> 23) == 0x40 && (n1 & 0x7f) == op.rt && m_pos + 4 + static_cast<s16>(n1 >> 7) * 4 == m_pos)
++		{
++			return true;
++		}
++
++		return (n1 >> 24) == 0x7c && ((n1 >> 7) & 0x7f) == op.rt && ((n1 >> 14) & 0x3ff) == 1 &&
++			(n2 >> 23) == 0x40 && (n2 & 0x7f) == (n1 & 0x7f) && m_pos + 8 + static_cast<s16>(n2 >> 7) * 4 == m_pos;
++	}
++
 +	// PS4 (rpcs3): shuffle masks compiled in as constants (SPUHLE.cpp, ps4_spu_spec_get)
 +	std::vector<std::pair<s32, std::array<u8, 16>>> m_ps4_spec;
 +	std::unordered_map<u32, v128> m_ps4_spec_pos; // LQR position -> register value
@@ -4380,7 +4410,7 @@ index c444e5e98..1a752cad5 100644
  	// Add or get the function chunk
  	function_info* add_function(u32 addr)
  	{
-@@ -1669,6 +1686,10 @@ public:
+@@ -1669,6 +1716,10 @@ public:
  		const u32 start0 = _func.entry_point;
  		const usz func_size = _func.data.size();
  
@@ -4391,7 +4421,7 @@ index c444e5e98..1a752cad5 100644
  		const auto add_loc = m_spurt->add_empty(std::move(_func));
  
  		if (!add_loc)
-@@ -1719,6 +1740,54 @@ public:
+@@ -1719,6 +1770,54 @@ public:
  			m_hash_start = hash_start;
  		}
  
@@ -4446,7 +4476,18 @@ index c444e5e98..1a752cad5 100644
  #ifdef ARCH_ARM64
  		m_use_tbl2 = !g_spu_llvm_compile_context || g_spu_llvm_compile_context->use_tbl2;
  
-@@ -1773,8 +1842,12 @@ public:
+@@ -1730,6 +1829,10 @@ public:
+ 
+ 		spu_log.notice("Building function 0x%x... (size %u, %s)", func.entry_point, func.data.size(), m_hash);
+ 
++		m_ps4_words = func.data.data();
++		m_ps4_words_start = func.lower_bound;
++		m_ps4_words_count = ::size32(func.data);
++
+ 		m_pos = func.lower_bound;
+ 		m_base = func.entry_point;
+ 		m_size = ::size32(func.data) * 4;
+@@ -1773,8 +1876,12 @@ public:
  
  		m_engine->clearAllGlobalMappings();
  
@@ -4460,7 +4501,7 @@ index c444e5e98..1a752cad5 100644
  		_module->setTargetTriple(Triple(jit_compiler::triple2()));
  		_module->setDataLayout(m_jit.get_engine().getTargetMachine()->createDataLayout());
  		m_module = _module.get();
-@@ -1784,7 +1857,7 @@ public:
+@@ -1784,7 +1891,7 @@ public:
  		m_ir = &irb;
  
  		// Add entry function (contains only state/code check)
@@ -4469,7 +4510,7 @@ index c444e5e98..1a752cad5 100644
  		const auto main_arg2 = main_func->getArg(2);
  		main_func->setCallingConv(CallingConv::GHC);
  		set_function(main_func);
-@@ -2466,6 +2539,57 @@ public:
+@@ -2466,6 +2573,57 @@ public:
  
  		// Increase block counter with statistics
  		m_ir->SetInsertPoint(label_body);
@@ -4527,7 +4568,7 @@ index c444e5e98..1a752cad5 100644
  		const auto pbcount = spu_ptr(&spu_thread::block_counter);
  		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), pbcount), m_ir->getInt64(check_iterations)), pbcount);
  
-@@ -3863,6 +3987,23 @@ public:
+@@ -3863,6 +4021,23 @@ public:
  		fpm.addPass(DSEPass());
  		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
  		fpm.addPass(ADCEPass());
@@ -4551,7 +4592,7 @@ index c444e5e98..1a752cad5 100644
  
  		for (auto& f : *m_module)
  		{
-@@ -4000,6 +4141,12 @@ public:
+@@ -4000,6 +4175,12 @@ public:
  		// Register function pointer
  		const spu_function_t fn = reinterpret_cast<spu_function_t>(m_jit.get_engine().getPointerToFunction(main_func));
  
@@ -4564,7 +4605,7 @@ index c444e5e98..1a752cad5 100644
  		// Install unconditionally, possibly replacing existing one from spu_fast
  		add_loc->compiled = fn;
  
-@@ -4593,7 +4740,30 @@ public:
+@@ -4593,7 +4774,30 @@ public:
  		if (res > 1500 && g_cfg.core.spu_loop_detection)
  		{
  			_spu->state += cpu_flag::wait;
@@ -4595,7 +4636,26 @@ index c444e5e98..1a752cad5 100644
  			static_cast<void>(_spu->test_stopped());
  		}
  
-@@ -7542,7 +7712,7 @@ public:
+@@ -4864,7 +5068,17 @@ public:
+ 		}
+ 		}
+ 
+-		if (m_inst_attrs[(m_pos - m_base) / 4] == inst_attr::rchcnt_loop)
++		bool ps4_poll_loop = false;
++#ifdef __ORBIS__
++		// PS4 (rpcs3, v02.69, "spu-inbox-wait", off2 bit 32): the analyser's own channel-loop pattern gives up on
++		// MultiStream's loop ("Channel pattern breakage [51c cause=53] (read_pc=0x510)"), so the thread that mixes
++		// the game's sound spun on its mailbox count: 99% of a core in Devil May Cry 4 and Prince of Persia: The
++		// Forgotten Sands, also with nothing to mix
++		extern std::atomic<u32> g_ps4_rsx_off2;
++		ps4_poll_loop = op.ra == SPU_RdInMbox && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 32u) && ps4_count_poll_loop(op);
++#endif
++
++		if (m_inst_attrs[(m_pos - m_base) / 4] == inst_attr::rchcnt_loop || ps4_poll_loop)
+ 		{
+ 			switch (op.ra)
+ 			{
+@@ -7542,7 +7756,7 @@ public:
  					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
  					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
  					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
@@ -4604,7 +4664,7 @@ index c444e5e98..1a752cad5 100644
  				};
  
  				// Check important constants from CWD-like constant generation instructions
-@@ -8573,7 +8743,7 @@ public:
+@@ -8573,7 +8787,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
  
@@ -4613,7 +4673,7 @@ index c444e5e98..1a752cad5 100644
  	{
  		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
  
-@@ -8595,6 +8765,23 @@ public:
+@@ -8595,6 +8809,23 @@ public:
  			return eval(fmuladd(a, b, c, true));
  		}
  
@@ -4637,7 +4697,7 @@ index c444e5e98..1a752cad5 100644
  		// Convert to doubles
  		const auto xa = fpcast<f64[4]>(a);
  		const auto xb = fpcast<f64[4]>(b);
-@@ -8633,7 +8820,7 @@ public:
+@@ -8633,7 +8864,7 @@ public:
  			const auto b_clamp = clamp_smax(b, b_known);
  			
  			a_known.fneg();
@@ -4646,7 +4706,7 @@ index c444e5e98..1a752cad5 100644
  		});
  
  		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
-@@ -9002,7 +9189,7 @@ public:
+@@ -9002,7 +9233,7 @@ public:
  				const auto a_clamp = clamp_smax(a, a_known);
  				const auto b_clamp = clamp_smax(b, b_known);
  
@@ -4655,7 +4715,7 @@ index c444e5e98..1a752cad5 100644
  			}
  			else
  			{
-@@ -9531,6 +9718,17 @@ public:
+@@ -9531,6 +9762,17 @@ public:
  
  	void LQR(spu_opcode_t op) //
  	{
@@ -6633,21 +6693,22 @@ index ab811eb2b..387ad7f5d 100644
  			u32 count = std::min<u32>({ fifo_args_cnt, fifo_read_limit, method_range });
  
 diff --git a/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp b/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
-index 705c22b95..8c1a5aabe 100644
+index 705c22b95..04c2fb495 100644
 --- a/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
 +++ b/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
-@@ -5,6 +5,10 @@
+@@ -5,6 +5,11 @@
  #include "Emu/RSX/RSXThread.h"
  #include "Emu/system_config.h"
  
 +#ifdef __ORBIS__
 +#include "ps4/ps4_rsx_wait.h"
++bool ps4_rsx_idle_sleep(u64 us); // ps4/ps4_main.cpp
 +#endif
 +
  #include "context_accessors.define.h"
  
  namespace rsx
-@@ -38,6 +42,15 @@ namespace rsx
+@@ -38,6 +43,15 @@ namespace rsx
  			RSX(ctx)->last_sema_cmd = RSX(ctx)->fifo_ctrl->get_pos() - 4;
  			RSX(ctx)->last_sema_addr = addr;
  
@@ -6663,7 +6724,7 @@ index 705c22b95..8c1a5aabe 100644
  			if (sema == arg)
  			{
  				// Flip semaphore doesnt need wake-up delay
-@@ -54,6 +67,16 @@ namespace rsx
+@@ -54,6 +68,16 @@ namespace rsx
  				//RSX(ctx)->flush_fifo();
  			}
  
@@ -6680,6 +6741,23 @@ index 705c22b95..8c1a5aabe 100644
  			u64 start = get_system_time();
  			u64 last_check_val = start;
  
+@@ -96,6 +120,16 @@ namespace rsx
+ 
+ 				RSX(ctx)->on_semaphore_acquire_wait();
+ 
++#ifdef __ORBIS__
++				// PS4 (rpcs3, v02.69, "rsx-wait-sleep"): after 200 us of waiting, 100 us sleeps on the high-resolution
++				// timer. The spin below has no UMWAIT or MWAITX on this CPU: Prince of Persia: The Forgotten Sands
++				// waits here for label 67 for 94% of every frame, and the RSX thread was 90% busy doing so
++				if (get_system_time() - start >= 200 && ps4_rsx_idle_sleep(100))
++				{
++					continue;
++				}
++#endif
++
+ 				// Wait until the value changes or until 100us pass.
+ 				utils::spin_on_cacheline_once(atomic_sema, sema, 100);
+ 			}
 diff --git a/rpcs3/Emu/RSX/NV47/HW/nv4097.cpp b/rpcs3/Emu/RSX/NV47/HW/nv4097.cpp
 index 9ef0dfd3a..0d2a2405a 100644
 --- a/rpcs3/Emu/RSX/NV47/HW/nv4097.cpp
@@ -17551,10 +17629,10 @@ index 000000000..44d8e62fb
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..481e4c6cb
+index 000000000..b2f1af6ac
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3002 @@
+@@ -0,0 +1,3013 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -17756,6 +17834,11 @@ index 000000000..481e4c6cb
 +
 +// Per game: DMC4 only polled more with precise sleeps (v01.52, worse), but TTT2's main thread sleeps
 +// ~65% of a fight in ~1,000 short usleeps a second while RSX waits for work (v01.54).
++// v02.69: for every game ("precise-sleep", off2 bit 8) unless /data/rpcs3/precise-sleep-off-<title ID> exists.
++// Measured again on v02.68 with the RSX thread several times faster than in v01.52: Devil May Cry 4's main thread
++// sleeps 24% of a frame in usleep(30) from three places and each took ~0.8 ms - 62.3 -> 68 fps on a still scene
++// with the frame cap lifted, and the capped scenes reach their 60. Tekken 6: +0.2% in a fight, +1% in the menu
++// (v02.59, v02.44).
 +void update_hr_sleep_state()
 +{
 +	g_hr_sleep_state = g_hr_sleep_precise && g_hr_sleep_wanted ? 1 : 2;
@@ -18021,6 +18104,9 @@ index 000000000..481e4c6cb
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
++	{"spu-inbox-wait", 137438953472ull, "an SPU loop that only polls its inbound mailbox count (rchcnt; [ceqi 1;] brz back) waits for a message instead: Sony's MultiStream audio thread spent a whole core on that loop in Devil May Cry 4 and Prince of Persia: The Forgotten Sands (99% busy with the game silent). Read when an SPU program is compiled: a change takes effect from the next game start (SPULLVMRecompiler.cpp)"},
++	{"rsx-wait-sleep", 68719476736ull, "the RSX thread's waits - FIFO empty, a semaphore the game has not released yet - sleep on the high-resolution timer in 100 us steps once they have lasted 200 us, instead of spinning: Prince of Persia: The Forgotten Sands kept the RSX thread 90% busy waiting for a label 94% of every frame (RSXFIFO.cpp, nv406e.cpp)"},
++	{"precise-sleep", 34359738368ull, "games' sleeps under 2 ms on the high-resolution timer: the kernel wakes sleepers on a 1 ms tick, so a 30 us sleep took ~1 ms. Devil May Cry 4's main thread spent 24% of each frame in such sleeps: 62.3 -> 68 fps with them precise (lv2.cpp). Not for a game with /data/rpcs3/precise-sleep-off-<title ID>"},
 +	{"audio-no-aa-filter", 17179869184ull, "time stretching without SoundTouch's anti-alias filter: the rate never changes (only the tempo), so the filter passed everything and only cost CPU on the cellAudio thread (audio_resampler.cpp)"},
 +	{"vertex-offload-small", 8589934592ull, "vertex data copies from 256 bytes on done by the RSX offloader instead of only those over 3584 bytes, off the RSX thread (RSXOffload.cpp)"},
 +	{"texture-memo-full", 4294967296ull, "texture memo: a texture's whole setup remembered with its lookup - format, view and sampler - so a draw that binds it again skips the sampler's parameters and the sampler cache (VKDraw.cpp)"},
@@ -18256,10 +18342,11 @@ index 000000000..481e4c6cb
 +// RSX FIFO empty for a while: a short high-resolution sleep instead of spinning on yield, with
 +// /data/rpcs3/rsx-idle-sleep.txt (TTT2 keeps ~5.5 of 7 cores busy; the idle RSX spin took most of
 +// one). Emu/RSX/RSXFIFO.cpp.
++// v02.69: for everyone ("rsx-wait-sleep", off2 bit 16; the file was this console's test switch since v01.87 and
++// every measurement there since had it on), and for the semaphore wait too (nv406e.cpp)
 +bool ps4_rsx_idle_sleep(u64 us)
 +{
-+	static const bool s_on = fs::is_file(ps4::c_data_root + "/rsx-idle-sleep.txt");
-+	return s_on && hr_sleep(us);
++	return !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 16u) && g_hr_sleep_precise.load(std::memory_order_relaxed) && hr_sleep(us);
 +}
 +
 +// v02.59: the hook's "probe" sleeps between its samples on the high-resolution timer (false: not available)
@@ -18429,7 +18516,7 @@ index 000000000..481e4c6cb
 +
 +bool ps4_precise_sleep(u64 us)
 +{
-+	if (g_hr_sleep_state.load(std::memory_order_relaxed) != 1)
++	if (g_hr_sleep_state.load(std::memory_order_relaxed) != 1 || (g_ps4_rsx_off2.load(std::memory_order_relaxed) & 8u))
 +	{
 +		return false;
 +	}
@@ -18878,8 +18965,10 @@ index 000000000..481e4c6cb
 +				g_ps4_snr_wake_us = std::max<u32>(wake, 1);
 +				ps4_snr_reset();
 +			}
-+			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && fs::is_file(ps4::c_data_root + "/precise-sleep-" + Emu.GetTitleID());
++			// v02.69: for every game unless its precise-sleep-off-<title ID> file exists (was: only with precise-sleep-<title ID>)
++			g_hr_sleep_wanted = !Emu.GetTitleID().empty() && !fs::is_file(ps4::c_data_root + "/precise-sleep-off-" + Emu.GetTitleID());
 +			update_hr_sleep_state();
++			ps4_trace("precise-sleep: %s for %s", g_hr_sleep_state == 1 ? "on" : "off", Emu.GetTitleID().c_str());
 +
 +			// v02.45: the RSX FIFO thread (RSXFIFO.cpp), while it is tried
 +			if (fs::is_file(ps4::c_data_root + "/fifo-thread.txt"))
@@ -19741,7 +19830,7 @@ index 000000000..481e4c6cb
 +			g_hr_sleep_precise = use;
 +			update_hr_sleep_state();
 +			ps4_trace("sleep accuracy: high-resolution timer %s, asked 200 us -> %llu us (median, at priority 256; slowest %llu): %s", hr_ok ? "works" : "FAILED",
-+				hr_median, hr.back(), use ? "precise (used for games with a precise-sleep-<title ID> file)" : "not used");
++				hr_median, hr.back(), use ? "precise (used for games' short sleeps and the RSX thread's waits)" : "not used");
 +		});
 +	}
 +
