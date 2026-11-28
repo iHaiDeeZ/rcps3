@@ -327,6 +327,11 @@ itself, ~1 us in this port (a blocking mutex around every mspace call, the heap 
 on every free). v02.65: the pad handler keeps its button map between polls (`ps4_kept_button_values`), so a poll makes
 no heap call.
 
+v02.65 measured: Pad Thread 7.0% -> 5.0% of a core at 1 ms polling (2 ms: 3.1%); what remains is Sony's scePadReadState
+(21 of 30 `stacks` samples in the system library). Polling every 2 ms is still ~0.5-1.5% faster in the fight (40.93 vs
+40.08 fps, 5 rounds; the same sign in every A/B since v02.63) - a setting, left at 1 ms. Buttons and sticks checked
+through the remote input (the same code path as a real pad's values).
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
