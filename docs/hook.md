@@ -681,7 +681,11 @@ v02.73 on the console (base PS4):
 
 Open (the user's decision): the three settings above as defaults.
 
-Not yet run on a console: v02.74.
+v02.74 on the console (base PS4): the trace's first lines say `the emulated SPU threads round robin (the default)`.
+Grand Theft Auto IV with the database's settings and nothing else set: logos at 30 fps, the loading screen at 21
+(236-306 s), the cutscene from 316 s at 7-9 fps (445-1059 draws); a perf report every 5 s, no freeze line, picture
+there. Tekken 6, a Practice fight on a heavier stage than before (~1000 draws): 39.0 fps with the default against
+37.5 after `sched fifo` (15 s a side, three rounds, every phase agrees: 38.9-39.2 against 36.8-38.0; +4%).
 
 ## Which PS4 (v02.35+)
 
