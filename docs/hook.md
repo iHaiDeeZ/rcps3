@@ -738,3 +738,9 @@ The thread count (High detail) is the app's live threads. The numbers change eve
 `samples`/`jit`/`top` need the profiler on (`profiler on`, then a few seconds). Recompiled code is
 named only when the hook was on from the start (it records every function the recompilers announce).
 RPCS3's own code is named by `ps4hook.py` with `~/rpcs3-build/oelf/v<version>.elf`.
+
+**Open, v02.75: a crash on `quit` out of Tekken 6's Practice fight** (once; the same `quit` went through on v02.73
+and v02.74). RPCS3.log: `The game did not react to the exit request in time. Terminating manually...`, `All CPU
+threads have been stopped`, and 270 ms later `Segfault reading location 0` at elf 0xf1aa8d =
+`radv_amdgpu_cs_finalize` <- `radv_amdgpu_cs_grow` <- `radv_CmdDraw` (a draw while the emulation is being torn
+down). Not reproduced, cause not found; whether the threads' demotion before `quit` (v02.73) plays a part is open.
