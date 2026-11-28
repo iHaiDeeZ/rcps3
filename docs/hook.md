@@ -45,6 +45,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
 | `probe [s] [us] [all]` | what the RSX thread, the PPU threads and the SPU threads do at the same moments, sampled on the console at a high priority every ~us (default 10 s, 1000 us, jittered; `all` = every PPU thread, else the ones a frame may wait on) -> `/data/rpcs3/probe.txt`; read it with `tools/probe.py` (v02.59+). From v02.60 it also logs every PPU thread lv2 wakes: who woke it and from which object |
 | `peek <addr> [bytes]` | guest memory as big-endian words (default 256 bytes), e.g. the code a thread waits in (v02.60+) |
+| `peek-spu <id> <addr> [bytes]` | an SPU thread's local storage as big-endian words (id as `spu` prints it; v02.66+): the code an SPU loops in. `peek` cannot show it, local storage is not readable guest memory |
 | `repeat on\|off` | draw-stream repeat statistics, an "rsx repeat:" line every 5 s while on (v02.62+): per draw, whether its register writes, its vertex and index data and its fragment program's code are the same as the same draw of the frame before. Costs fps while on (it hashes all vertex data on the RSX thread) |
 
 PS4 optimization switches added in v02.37 (`opt <name> on|off`, `ab <name>`): `fifo-fast-read` (a
@@ -331,6 +332,56 @@ v02.65 measured: Pad Thread 7.0% -> 5.0% of a core at 1 ms polling (2 ms: 3.1%);
 (21 of 30 `stacks` samples in the system library). Polling every 2 ms is still ~0.5-1.5% faster in the fight (40.93 vs
 40.08 fps, 5 rounds; the same sign in every A/B since v02.63) - a setting, left at 1 ms. Buttons and sticks checked
 through the remote input (the same code path as a real pad's values).
+
+## Devil May Cry 4: an SPU thread that only analysed itself (found on v02.65, fixed in v02.66)
+
+The first game of the survey of the other games. Its `_Multistream SPU` thread sat at 99% of a core, and from
+76 s after the start the game had no sound (`audio: 0 blocks` in every report; `snddrv_ms_update_thread`
+asleep). `stacks SPU[0x0000400] 30`: all 30 samples inside `spu_recompiler_base::analyse`. RPCS3.log: the same
+three `SPU block is a loop` lines every 4.8 ms from that thread - 208 analyses a second, 81 KB of log a
+second (96 MB after 20 minutes).
+
+Cause: the port's own shuffle-mask speculation (v02.08, SPUHLE.cpp). A program's LQR-loaded SHUFB masks are
+recorded at first run, compiled in as constants from the next boot on, and checked at the program's entry.
+Two faults met:
+
+- The rule that picked the loads took any LQR into a register that *some* SHUFB of the program used as its
+  mask. MultiStream's program at 0x45c0 reads a state variable (0x2aba0) fifteen times into registers it
+  later reuses for generated masks, and its bytes happened to look like a mask. It was recorded on one boot
+  and compiled in on the next, where it had another value.
+- The fallback for exactly that case never worked. It analysed the program again and left to the
+  dispatcher, which ran the same build once more (the dispatcher's table and patched branches still pointed
+  at it), whose check failed again. Tekken 6 had hit the same loop in v02.30 ("analyse() never returned";
+  worked around then by not taking all-zero values).
+
+v02.66:
+
+- A failed check hands over to a build of the program without masks: `ps4_spu_spec_fail` builds it once from
+  the program's own code (as the boot's precompilation does) and returns it, and the old build jumps to it
+  from its entry every time it is still reached. `/data/rpcs3/spu-spec-failtest.txt` makes every check fail,
+  to try the hand-over with any game (trace: `SPU spec: ... built again without them from its own code`).
+- A load counts only if the value it loads reaches a SHUFB as the mask along the program's own code (both
+  ways at conditional branches, past calls only in $80-$127), and never one the program stores to by
+  address. Checked against the cached programs with the real function compiled on the PC
+  (`scripts/spu-spec-test.py`): Tekken 6 keeps 489 of 541 loads in 51 programs (the dropped ones: a
+  pointer-and-sizes record in 0x10830/0x10920 that was compiled in until now, values no mask rule had
+  accepted, and masks picked by SELB before use), Devil May Cry 4 131 of 170 (0x45c0 keeps its two real
+  masks, loses the variable).
+- Records start anew in `ps4-spu-spec2.dat`: the first start of each game after the update runs without
+  compiled-in masks and records them; from the second start on they are in. Compare SPU speed only from
+  the second start.
+- Hook `peek-spu`.
+
+Read from the user's own Devil May Cry 4 session (status lines only; base PS4, v02.65, levels of mission 2):
+22-39 fps with ~300 draws a frame, 60 in menus. The PPU main thread limits it: 82-89% busy, `Job Thread`
+30-36%, RSX thread 49-59%, the SPURS kernel 15-20%, all threads together ~300% of 700%. 120 light stack
+samples of the main thread: ~75% in recompiled game code (two hot areas), 12% asleep in `sys_timer_usleep`,
+4% in `sys_event_queue_receive`, 2% in `ppu_ldarx`. `Accurate SPU Reservations` is on for this game (the
+default; Tekken's settings turn it off): every changed SPU atomic store takes the lock that stops the PPU
+threads - 3,500-5,000 a second in levels, 11,000 in a 39 fps scene, 100,000-215,000 in menus and at the
+title (its one SPURS kernel runs three GETLLAR/PUTLLC pairs per scheduling pass, ~50,000 passes a second
+when idle). Not yet measured properly: the one live A/B ran while the user was playing (38-40 fps either
+way, scene not fixed), so it says nothing.
 
 ## Which PS4 (v02.35+)
 

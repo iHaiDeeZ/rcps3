@@ -1699,10 +1699,10 @@ index e694d44e7..1602d89f8 100644
  	{
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..411fef539
+index 000000000..a259da7fb
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,869 @@
+@@ -0,0 +1,1116 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
@@ -2180,10 +2180,19 @@ index 000000000..411fef539
 +// SPU programs load their shuffle masks with LQR from their own data; the translator could only
 +// treat them as unknown, and every SHUFB using one took the slow general path (Dante's Inferno:
 +// ~20% of the translated SPU code). A program's masks are recorded when it is compiled with its
-+// local storage at hand (ps4-spu-spec.dat in the game's SPU cache folder, for the next boots'
++// local storage at hand (ps4-spu-spec2.dat in the game's SPU cache folder, for the next boots'
 +// precompilation), compiled in as constants, and checked at the program's entry: if one ever
-+// differs, the program is marked and compiled again without them. /data/rpcs3/spu-spec-off.txt
++// differs, the program is marked and a build without them takes over. /data/rpcs3/spu-spec-off.txt
 +// turns it off.
++//
++// v02.66: (1) the take-over works (ps4_spu_spec_fail: until then the guard failed again on every
++// entry, for ever); (2) a load counts only if the value it loads reaches a SHUFB as the mask along
++// the program's code - before, any LQR into a register that some SHUFB of the program used as its
++// mask did, and Devil May Cry 4's MultiStream program had a state variable (read 15 times into
++// registers reused for generated masks) compiled in, Tekken 6's 0x10830 a pointer-and-sizes record;
++// (3) nothing the program itself stores to; (4) records start anew in ps4-spu-spec2.dat (the old
++// file's were picked by the loose rule). Tekken 6: 489 of the 541 loads stay (the rest were not
++// masks, or masks picked by SELB before use); Devil May Cry 4: 131 of 170.
 +
 +static thread_local const u8* g_ps4_spu_compile_ls = nullptr;
 +
@@ -2206,12 +2215,11 @@ index 000000000..411fef539
 +		shared_mutex mutex;
 +		std::string path;
 +		std::unordered_map<std::string, spec_record> map;
-+		std::vector<std::string> ids;
 +		u32 deferred = 0, recorded = 0, rejected = 0;
 +
 +		void open(const std::string& cache_path)
 +		{
-+			const std::string p = cache_path + "ps4-spu-spec.dat";
++			const std::string p = cache_path + "ps4-spu-spec2.dat";
 +
 +			if (p == path)
 +			{
@@ -2306,15 +2314,21 @@ index 000000000..411fef539
 +	}
 +}
 +
-+// LQR loads of the program whose register is used as a SHUFB mask: {position, offset from the entry}
++// LQR loads of the program whose register then serves as a SHUFB mask: {position, offset from the entry}
 +std::vector<std::pair<u32, s32>> ps4_spu_spec_candidates(const spu_program& func)
 +{
 +	std::vector<std::pair<u32, s32>> out;
-+	u8 mask_regs[128]{};
++	const u32 count = ::size32(func.data);
++	const auto word = [&](u32 i) -> u32 { return std::bit_cast<be_t<u32>>(func.data[i]); };
 +
-+	for (u32 data : func.data)
++	// Quadwords the program itself stores to by address (STQR, STQA): variables, not constants
++	std::vector<u32> stored;
++	std::vector<u8> seen;
++	std::vector<u32> work;
++
++	for (u32 i = 0; i < count; i++)
 +	{
-+		const u32 w = std::bit_cast<be_t<u32>>(data);
++		const u32 w = word(i);
 +		const u32 op11 = w >> 21;
 +
 +		// Programs that use channels (DMA, mailboxes, events) can have their local storage changed
@@ -2325,19 +2339,137 @@ index 000000000..411fef539
 +			return out;
 +		}
 +
-+		if ((w >> 28) == 0xb)
++		const s32 si16 = static_cast<s16>((w >> 7) & 0xffff);
++
++		if ((w >> 23) == 0x47)
 +		{
-+			mask_regs[w & 0x7f] = 1; // SHUFB rc
++			stored.push_back((func.lower_bound + i * 4 + si16 * 4) & 0x3fff0); // STQR
++		}
++		else if ((w >> 23) == 0x41)
++		{
++			stored.push_back((si16 * 4) & 0x3fff0); // STQA
 +		}
 +	}
 +
-+	for (u32 i = 0; i < func.data.size(); i++)
++	for (u32 i = 0; i < count; i++)
 +	{
-+		const u32 w = std::bit_cast<be_t<u32>>(func.data[i]);
-+		if ((w >> 23) == 0x67 && mask_regs[w & 0x7f]) // LQR rt
++		const u32 w = word(i);
++
++		if ((w >> 23) != 0x67) // LQR rt
 +		{
-+			const u32 pos = func.lower_bound + i * 4;
-+			const s32 si16 = static_cast<s16>((w >> 7) & 0xffff);
++			continue;
++		}
++
++		const u32 rt = w & 0x7f;
++		const u32 pos = func.lower_bound + i * 4;
++		const s32 si16 = static_cast<s16>((w >> 7) & 0xffff);
++
++		if (std::find(stored.begin(), stored.end(), (pos + si16 * 4) & 0x3fff0) != stored.end())
++		{
++			continue;
++		}
++
++		// The loaded value itself must reach a SHUFB as its mask: along the program's code from the
++		// load on - both ways at a conditional branch, on at a jump inside the program, past a call
++		// only in a register the callee keeps ($80-$127) - until the register is written again or the
++		// code leaves (indirect branch, return, stop, a hole in the program, a jump out of it)
++		bool is_mask = false;
++		seen.assign(count, 0);
++		work.assign(1, i + 1);
++
++		while (!work.empty() && !is_mask)
++		{
++			u32 j = work.back();
++			work.pop_back();
++
++			while (j < count && !seen[j])
++			{
++				seen[j] = 1;
++
++				const u32 x = word(j);
++				const u32 op4 = x >> 28, op7 = x >> 25, op8 = x >> 24, op9 = x >> 23, x11 = x >> 21;
++				const s32 rel = static_cast<s16>((x >> 7) & 0xffff);
++
++				if (!x)
++				{
++					break;
++				}
++
++				if (op4 == 0x8 || op4 >= 0xb)
++				{
++					// SELB, SHUFB, MPYA, FNMS, FMA, FMS: rt4 (bits 21-27) written, rc (bits 0-6) the mask
++					if (op4 == 0xb && (x & 0x7f) == rt)
++					{
++						is_mask = true;
++						break;
++					}
++
++					if (((x >> 21) & 0x7f) == rt)
++					{
++						break;
++					}
++
++					j++;
++					continue;
++				}
++
++				if (op9 == 0x64)
++				{
++					j += rel; // BR (out of the program: past the end, or wrapped)
++					continue;
++				}
++
++				if (op9 == 0x60)
++				{
++					const u32 target = (rel * 4) & 0x3fffc; // BRA
++					j = target >= func.lower_bound ? (target - func.lower_bound) / 4 : count;
++					continue;
++				}
++
++				if (op9 == 0x66 || op9 == 0x62 || x11 == 0x1a9 || x11 == 0x1ab)
++				{
++					// BRSL, BRASL, BISL, BISLED: a call (its link register is rt)
++					if ((x & 0x7f) == rt || rt < 80)
++					{
++						break;
++					}
++
++					j++;
++					continue;
++				}
++
++				if (x11 == 0x1a8 || x11 == 0x1aa || x11 == 0x000 || x11 == 0x140)
++				{
++					break; // BI, IRET, STOP, STOPD
++				}
++
++				if (op9 == 0x42 || op9 == 0x40 || op9 == 0x46 || op9 == 0x44)
++				{
++					work.push_back(j + rel); // BRNZ, BRZ, BRHNZ, BRHZ
++					j++;
++					continue;
++				}
++
++				// Bits 0-6 read or no register at all: BIZ, BINZ, BIHZ, BIHNZ, STQR, STQA, STQD, STQX, HBR, NOP,
++				// LNOP, SYNC, DSYNC, FSCRWR, MTSPR, HBRA, HBRR
++				if ((x11 >= 0x128 && x11 <= 0x12b) || op9 == 0x47 || op9 == 0x41 || op8 == 0x24 || x11 == 0x144 || x11 == 0x1ac || x11 == 0x201 ||
++					x11 == 0x001 || x11 == 0x002 || x11 == 0x003 || x11 == 0x3ba || x11 == 0x10c || op7 == 0x08 || op7 == 0x09)
++				{
++					j++;
++					continue;
++				}
++
++				if ((x & 0x7f) == rt)
++				{
++					break; // written again
++				}
++
++				j++;
++			}
++		}
++
++		if (is_mask)
++		{
 +			out.emplace_back(pos, static_cast<s32>(pos - func.entry_point) + si16 * 4);
 +		}
 +	}
@@ -2425,6 +2557,12 @@ index 000000000..411fef539
 +	if (found != s.map.end())
 +	{
 +		out = found->second.consts;
++
++		// Only what this build's rule still takes
++		std::erase_if(out, [&](const auto& c)
++		{
++			return std::none_of(cands.begin(), cands.end(), [&](const auto& k) { return k.second == c.first; }) || !looks_like_mask(c.second.data());
++		});
 +	}
 +
 +	return out;
@@ -2530,36 +2668,145 @@ index 000000000..411fef539
 +	}
 +}
 +
-+u64 ps4_spu_spec_id(const std::string& hash)
++// One per program built with masks (never freed: its address is in that program's code)
++struct ps4_spu_spec_slot
 +{
-+	auto& s = get_spec_store();
-+	std::lock_guard lock(s.mutex);
-+	s.ids.push_back(hash);
-+	return s.ids.size() - 1;
++	std::string hash;
++	spu_program program;
++	atomic_t<spu_function_t> self{nullptr}; // the build with the masks
++	atomic_t<spu_function_t> plain{nullptr}; // the build without, once its guard failed
++	atomic_t<bool> failed{false};
++	shared_mutex mutex;
++};
++
++u64 ps4_spu_spec_id(const std::string& hash, const spu_program& func)
++{
++	auto* slot = new ps4_spu_spec_slot;
++	slot->hash = hash;
++	slot->program = func;
++	return reinterpret_cast<u64>(slot);
 +}
 +
-+// Called by a program whose compiled-in masks differ from local storage: never again for it, and
-+// compiled again without them now (the dispatcher then runs the new one from the same address)
-+void ps4_spu_spec_fail(spu_thread* spu, u8*, u64 id)
++void ps4_spu_spec_self(u64 id, spu_function_t fn)
 +{
-+	auto& s = get_spec_store();
++	reinterpret_cast<ps4_spu_spec_slot*>(id)->self = fn;
++}
++
++// /data/rpcs3/spu-spec-failtest.txt: every guard fails at once (tries the hand-over with any game)
++bool ps4_spu_spec_failtest()
++{
++	static const bool s_on = fs::is_file(fs::get_config_dir() + "spu-spec-failtest.txt");
++	return s_on;
++}
++
++// Called by a program whose compiled-in masks differ from local storage, at its entry, before it
++// changed anything. Hands back the same program built without them, which the caller jumps to.
++// The first time: marks the program (never with masks again, from the next boot on), builds it
++// again from its own code (as the boot's precompilation does: only then is the analysis the
++// recompiler holds this program's) and keeps the result; after that only the lookup.
++// Null: no such build (the caller leaves to the dispatcher).
++u8* ps4_spu_spec_fail(spu_thread* spu, u8*, u64 id)
++{
++	auto* slot = reinterpret_cast<ps4_spu_spec_slot*>(id);
++
++	if (const auto fn = slot->plain.load())
 +	{
-+		std::lock_guard lock(s.mutex);
-+		const std::string hash = s.ids.at(id);
-+		auto& rec = s.map[hash];
++		return reinterpret_cast<u8*>(fn);
++	}
++
++	std::lock_guard lock(slot->mutex);
++
++	if (const auto fn = slot->plain.load())
++	{
++		return reinterpret_cast<u8*>(fn);
++	}
++
++	if (slot->failed)
++	{
++		// Nothing to hand over to: don't spin through the dispatcher at full speed
++		std::this_thread::sleep_for(std::chrono::milliseconds(1));
++		return nullptr;
++	}
++
++	u32 rejected = 0;
++	{
++		auto& s = get_spec_store();
++		std::lock_guard store_lock(s.mutex);
++		auto& rec = s.map[slot->hash];
++
 +		if (!rec.reject)
 +		{
 +			rec.reject = true;
-+			s.append(hash + " reject\n");
++
++			if (!ps4_spu_spec_failtest())
++			{
++				s.append(slot->hash + " reject\n");
++			}
++
 +			s.rejected++;
-+#ifdef __ORBIS__
-+			ps4_trace("SPU spec: %s - masks changed, compiled again without them (%u so far)", hash.c_str(), s.rejected);
-+#endif
++		}
++
++		rejected = s.rejected;
++	}
++
++	const spu_function_t self = slot->self.load();
++	spu_function_t fn = nullptr;
++	u32 words = 0;
++	const char* how = "its own code";
++
++	// 1. From the program as it was compiled (local storage holding nothing else, as at precompilation)
++	{
++		std::vector<be_t<u32>> image(SPU_LS_SIZE / sizeof(be_t<u32>));
++
++		for (u32 i = 0, pos = slot->program.lower_bound; i < slot->program.data.size() && pos < SPU_LS_SIZE; i++, pos += 4)
++		{
++			image[pos / 4] = std::bit_cast<be_t<u32>>(slot->program.data[i]);
++		}
++
++		spu->jit->init();
++		spu_program again = spu->jit->analyse(image.data(), slot->program.entry_point);
++		words = ::size32(again.data);
++
++		if (!again.data.empty())
++		{
++			spu->jit->ps4_force_nospec = true;
++			fn = spu->jit->compile(std::move(again));
++			spu->jit->ps4_force_nospec = false;
 +		}
 +	}
 +
-+	spu->jit->init();
-+	spu->jit->compile(spu->jit->analyse(spu->_ptr<u32>(0), spu->pc));
++	// 2. From the SPU's local storage as it is now
++	if (!fn || fn == self)
++	{
++		how = "local storage";
++		spu->jit->init();
++		spu_program again = spu->jit->analyse(spu->_ptr<u32>(0), spu->pc);
++		words = ::size32(again.data);
++		fn = nullptr;
++
++		if (!again.data.empty())
++		{
++			spu->jit->ps4_force_nospec = true;
++			fn = spu->jit->compile(std::move(again));
++			spu->jit->ps4_force_nospec = false;
++		}
++	}
++
++	if (!fn || fn == self)
++	{
++		slot->failed = true;
++		spu_log.fatal("SPU spec: %s could not be built again without its masks (0x%05x, %u words)", slot->hash, spu->pc, words);
++#ifdef __ORBIS__
++		ps4_trace("SPU spec: %s - masks changed, but it could NOT be built again without them (0x%05x, %u words): this SPU thread is stuck", slot->hash.c_str(), spu->pc, words);
++#endif
++		return nullptr;
++	}
++
++	slot->plain = fn;
++#ifdef __ORBIS__
++	ps4_trace("SPU spec: %s - masks changed, built again without them from %s (%u words; %u so far)", slot->hash.c_str(), how, words, rejected);
++#endif
++	return reinterpret_cast<u8*>(fn);
 +}
 +
 +// The recompiler's name for a program ("__spu-0x%05x-<base57 SHA-1>")
@@ -4086,10 +4333,10 @@ index 000000000..8f90d6634
 +#pragma clang diagnostic pop
 +#endif
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..8cff1fbed 100644
+index c444e5e98..1a752cad5 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-@@ -54,12 +54,22 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
+@@ -54,12 +54,24 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
  #include <llvm/Transforms/Scalar/LICM.h>
  #include <llvm/Transforms/Scalar/LoopPassManager.h>
  #include <llvm/Transforms/Scalar/SimplifyCFG.h>
@@ -4104,15 +4351,17 @@ index c444e5e98..8cff1fbed 100644
 +spu_function_t ps4_spu_hle_find(u32 entry, std::string_view hash); // SPUHLE.cpp
 +std::vector<std::pair<u32, s32>> ps4_spu_spec_candidates(const spu_program& func);
 +std::vector<std::pair<s32, std::array<u8, 16>>> ps4_spu_spec_get(const spu_program& func, const std::string& hash, const std::string& cache_path);
-+u64 ps4_spu_spec_id(const std::string& hash);
-+void ps4_spu_spec_fail(spu_thread* spu, u8* ls, u64 id);
++u64 ps4_spu_spec_id(const std::string& hash, const spu_program& func);
++void ps4_spu_spec_self(u64 id, spu_function_t fn);
++u8* ps4_spu_spec_fail(spu_thread* spu, u8* ls, u64 id);
++bool ps4_spu_spec_failtest();
 +void* ps4_spu_spec_learn_item(const spu_program& func, const std::string& hash, const std::string& cache_path);
 +void ps4_spu_spec_learn(spu_thread* spu, u8* ls, u64 item_ptr);
 +
  #ifdef ARCH_ARM64
  #include "Emu/CPU/Backends/AArch64/AArch64JIT.h"
  
-@@ -224,6 +234,11 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -224,6 +236,11 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	// Function chunk list for processing
  	std::vector<u32> m_function_queue;
  
@@ -4124,12 +4373,23 @@ index c444e5e98..8cff1fbed 100644
  	// Add or get the function chunk
  	function_info* add_function(u32 addr)
  	{
-@@ -1719,6 +1734,54 @@ public:
+@@ -1669,6 +1686,10 @@ public:
+ 		const u32 start0 = _func.entry_point;
+ 		const usz func_size = _func.data.size();
+ 
++		// PS4 (rpcs3, v02.66): built again without its masks (ps4_spu_spec_fail)
++		const bool ps4_forced = std::exchange(ps4_force_nospec, false);
++		u64 ps4_spec_slot = 0;
++
+ 		const auto add_loc = m_spurt->add_empty(std::move(_func));
+ 
+ 		if (!add_loc)
+@@ -1719,6 +1740,54 @@ public:
  			m_hash_start = hash_start;
  		}
  
 +		// PS4 (rpcs3): a known hot SPU program runs as native code instead (SPUHLE.cpp)
-+		if (const spu_function_t hle = ps4_spu_hle_find(func.entry_point, m_hash))
++		if (const spu_function_t hle = ps4_forced ? nullptr : ps4_spu_hle_find(func.entry_point, m_hash))
 +		{
 +			add_loc->compiled = hle;
 +
@@ -4153,7 +4413,7 @@ index c444e5e98..8cff1fbed 100644
 +		m_ps4_spec_pos.clear();
 +		m_ps4_learn = nullptr;
 +
-+		if (!m_interp_magn)
++		if (!m_interp_magn && !ps4_forced)
 +		{
 +			m_ps4_spec = ps4_spu_spec_get(func, m_hash, m_spurt->get_cache_path());
 +
@@ -4179,13 +4439,40 @@ index c444e5e98..8cff1fbed 100644
  #ifdef ARCH_ARM64
  		m_use_tbl2 = !g_spu_llvm_compile_context || g_spu_llvm_compile_context->use_tbl2;
  
-@@ -2466,6 +2529,36 @@ public:
+@@ -1773,8 +1842,12 @@ public:
+ 
+ 		m_engine->clearAllGlobalMappings();
+ 
++		// PS4 (rpcs3, v02.66): a program built again gets a symbol of its own (this thread's JIT may hold the first build)
++		static atomic_t<u32> s_ps4_again{0};
++		const std::string main_name = ps4_forced ? fmt::format("%s-again%u", m_hash, s_ps4_again++) : m_hash;
++
+ 		// Create LLVM module
+-		std::unique_ptr<Module> _module = std::make_unique<Module>(m_hash + ".obj", m_context);
++		std::unique_ptr<Module> _module = std::make_unique<Module>(main_name + ".obj", m_context);
+ 		_module->setTargetTriple(Triple(jit_compiler::triple2()));
+ 		_module->setDataLayout(m_jit.get_engine().getTargetMachine()->createDataLayout());
+ 		m_module = _module.get();
+@@ -1784,7 +1857,7 @@ public:
+ 		m_ir = &irb;
+ 
+ 		// Add entry function (contains only state/code check)
+-		const auto main_func = llvm::cast<llvm::Function>(m_module->getOrInsertFunction(m_hash, get_ftype<void, u8*, u8*, u64>()).getCallee());
++		const auto main_func = llvm::cast<llvm::Function>(m_module->getOrInsertFunction(main_name, get_ftype<void, u8*, u8*, u64>()).getCallee());
+ 		const auto main_arg2 = main_func->getArg(2);
+ 		main_func->setCallingConv(CallingConv::GHC);
+ 		set_function(main_func);
+@@ -2466,6 +2539,57 @@ public:
  
  		// Increase block counter with statistics
  		m_ir->SetInsertPoint(label_body);
 +
-+		// PS4 (rpcs3): compiled-in shuffle masks still what local storage holds? Else compile again
-+		// without them (ps4_spu_spec_fail) and let the dispatcher run that
++		// PS4 (rpcs3): compiled-in shuffle masks still what local storage holds? Else a build without
++		// them takes over (ps4_spu_spec_fail hands back that function: built once, then a jump from here
++		// every time, wherever this one stays linked - the dispatcher's table, patched branches).
++		// Until v02.65 the program was only analysed again and the dispatcher ran this one once more,
++		// for ever: Devil May Cry 4's MultiStream SPU did nothing else from the first changed "mask"
++		// on (no game audio, a core lost, three log lines every 5 ms)
 +		if (m_ps4_learn)
 +		{
 +			call("ps4_spu_spec_learn", &ps4_spu_spec_learn, m_thread, m_lsptr, m_ir->getInt64(reinterpret_cast<u64>(m_ps4_learn)));
@@ -4201,6 +4488,13 @@ index c444e5e98..8cff1fbed 100644
 +				const auto val = m_ir->CreateAlignedLoad(get_type<u128>(), _ptr(m_lsptr, addr), llvm::MaybeAlign{16});
 +				u64 qw[2];
 +				std::memcpy(qw, bytes.data(), 16);
++
++				if (ps4_spu_spec_failtest())
++				{
++					// /data/rpcs3/spu-spec-failtest.txt: every guard fails, to try the hand-over
++					qw[0] ^= 1;
++				}
++
 +				bad = m_ir->CreateOr(bad, m_ir->CreateICmpNE(val, llvm::ConstantInt::get(m_context, llvm::APInt(128, llvm::ArrayRef<u64>(qw, 2)))));
 +			}
 +
@@ -4208,7 +4502,17 @@ index c444e5e98..8cff1fbed 100644
 +			const auto label_spec_ok = BasicBlock::Create(m_context, "", m_function);
 +			m_ir->CreateCondBr(bad, label_spec_fail, label_spec_ok, m_md_unlikely);
 +			m_ir->SetInsertPoint(label_spec_fail);
-+			call("ps4_spu_spec_fail", &ps4_spu_spec_fail, m_thread, m_lsptr, m_ir->getInt64(ps4_spu_spec_id(m_hash)));
++			ps4_spec_slot = ps4_spu_spec_id(m_hash, func);
++			const auto spec_repl = call("ps4_spu_spec_fail", &ps4_spu_spec_fail, m_thread, m_lsptr, m_ir->getInt64(ps4_spec_slot));
++			const auto label_spec_repl = BasicBlock::Create(m_context, "", m_function);
++			const auto label_spec_none = BasicBlock::Create(m_context, "", m_function);
++			m_ir->CreateCondBr(m_ir->CreateIsNotNull(spec_repl), label_spec_repl, label_spec_none);
++			m_ir->SetInsertPoint(label_spec_repl);
++			const auto spec_jump = m_ir->CreateCall(main_func->getFunctionType(), spec_repl, {m_thread, m_lsptr, main_arg2});
++			spec_jump->setCallingConv(main_func->getCallingConv());
++			spec_jump->setTailCall();
++			m_ir->CreateRetVoid();
++			m_ir->SetInsertPoint(label_spec_none);
 +			call("spu_escape", spu_runtime::g_escape, m_thread)->setTailCall();
 +			m_ir->CreateRetVoid();
 +			m_ir->SetInsertPoint(label_spec_ok);
@@ -4216,7 +4520,7 @@ index c444e5e98..8cff1fbed 100644
  		const auto pbcount = spu_ptr(&spu_thread::block_counter);
  		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), pbcount), m_ir->getInt64(check_iterations)), pbcount);
  
-@@ -3863,6 +3956,23 @@ public:
+@@ -3863,6 +3987,23 @@ public:
  		fpm.addPass(DSEPass());
  		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
  		fpm.addPass(ADCEPass());
@@ -4240,7 +4544,20 @@ index c444e5e98..8cff1fbed 100644
  
  		for (auto& f : *m_module)
  		{
-@@ -4593,7 +4703,30 @@ public:
+@@ -4000,6 +4141,12 @@ public:
+ 		// Register function pointer
+ 		const spu_function_t fn = reinterpret_cast<spu_function_t>(m_jit.get_engine().getPointerToFunction(main_func));
+ 
++		if (ps4_spec_slot)
++		{
++			// PS4 (rpcs3): what its guard must not be handed back
++			ps4_spu_spec_self(ps4_spec_slot, fn);
++		}
++
+ 		// Install unconditionally, possibly replacing existing one from spu_fast
+ 		add_loc->compiled = fn;
+ 
+@@ -4593,7 +4740,30 @@ public:
  		if (res > 1500 && g_cfg.core.spu_loop_detection)
  		{
  			_spu->state += cpu_flag::wait;
@@ -4271,7 +4588,7 @@ index c444e5e98..8cff1fbed 100644
  			static_cast<void>(_spu->test_stopped());
  		}
  
-@@ -7542,7 +7675,7 @@ public:
+@@ -7542,7 +7712,7 @@ public:
  					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
  					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
  					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
@@ -4280,7 +4597,7 @@ index c444e5e98..8cff1fbed 100644
  				};
  
  				// Check important constants from CWD-like constant generation instructions
-@@ -8573,7 +8706,7 @@ public:
+@@ -8573,7 +8743,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
  
@@ -4289,7 +4606,7 @@ index c444e5e98..8cff1fbed 100644
  	{
  		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
  
-@@ -8595,6 +8728,23 @@ public:
+@@ -8595,6 +8765,23 @@ public:
  			return eval(fmuladd(a, b, c, true));
  		}
  
@@ -4313,7 +4630,7 @@ index c444e5e98..8cff1fbed 100644
  		// Convert to doubles
  		const auto xa = fpcast<f64[4]>(a);
  		const auto xb = fpcast<f64[4]>(b);
-@@ -8633,7 +8783,7 @@ public:
+@@ -8633,7 +8820,7 @@ public:
  			const auto b_clamp = clamp_smax(b, b_known);
  			
  			a_known.fneg();
@@ -4322,7 +4639,7 @@ index c444e5e98..8cff1fbed 100644
  		});
  
  		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
-@@ -9002,7 +9152,7 @@ public:
+@@ -9002,7 +9189,7 @@ public:
  				const auto a_clamp = clamp_smax(a, a_known);
  				const auto b_clamp = clamp_smax(b, b_known);
  
@@ -4331,7 +4648,7 @@ index c444e5e98..8cff1fbed 100644
  			}
  			else
  			{
-@@ -9531,6 +9681,17 @@ public:
+@@ -9531,6 +9718,17 @@ public:
  
  	void LQR(spu_opcode_t op) //
  	{
@@ -4349,6 +4666,21 @@ index c444e5e98..8cff1fbed 100644
  		value_t<u64> addr;
  		addr.value = m_interp_magn ? m_ir->CreateZExt(m_interp_pc, get_type<u64>()) : get_pc_as_u64(m_pos);
  		addr = eval(((get_imm<u64>(op.i16, false) << 2) + addr) & (m_interp_magn ? 0x3fff0 : ~0xf));
+diff --git a/rpcs3/Emu/Cell/SPURecompiler.h b/rpcs3/Emu/Cell/SPURecompiler.h
+index cc03c8e9a..4a5a64077 100644
+--- a/rpcs3/Emu/Cell/SPURecompiler.h
++++ b/rpcs3/Emu/Cell/SPURecompiler.h
+@@ -869,6 +869,10 @@ public:
+ 	// Compile function
+ 	virtual spu_function_t compile(spu_program&&) = 0;
+ 
++	// PS4 (rpcs3, v02.66): the next compile() builds the program anew without compiled-in shuffle masks,
++	// under a name of its own, although it is compiled already (SPUHLE.cpp, ps4_spu_spec_fail)
++	bool ps4_force_nospec = false;
++
+ 	// Default dispatch function fallback (second arg is unused)
+ 	static void dispatch(spu_thread&, void*, u8* rip);
+ 
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
 index 9c8064979..d4fa58de8 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
@@ -16106,10 +16438,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..edf35ec35
+index 000000000..eb6b17919
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1064 @@
+@@ -0,0 +1,1091 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -16819,6 +17151,7 @@ index 000000000..edf35ec35
 +		"  probe [s] [us] [all]       what the RSX, PPU and SPU threads do at the same moments, sampled here every ~us\n"
 +		"                             (default 10 s, 1000 us; all = every PPU thread) -> /data/rpcs3/probe.txt (tools/probe.py)\n"
 +		"  peek <addr> [bytes]        guest memory as big-endian words (default 256 bytes)\n"
++		"  peek-spu <id> <addr> [bytes]  an SPU thread's local storage as big-endian words (id as spu prints it)\n"
 +		"  stacks [name|all] [n]      host stacks of the threads whose name starts with <name> (_ = space),\n"
 +		"                             n rounds 100 ms apart: e.g. stacks (unnamed) 10 (symbolize with the oelf)\n"
 +		"  allocs on|off | allocs [n] the RSX thread's heap allocations: per second, and the n call sites with the most\n"
@@ -16923,6 +17256,32 @@ index 000000000..edf35ec35
 +				for (u32 w = a; w < a + 16 && w - addr < len; w += 4)
 +				{
 +					out += vm::check_addr(w, vm::page_readable, 4) ? format(" %08x", static_cast<u32>(vm::_ref<be_t<u32>>(w))) : std::string(" --------");
++				}
++				out += "\n";
++			}
++			return out;
++		}
++		if (verb == "peek-spu")
++		{
++			// v02.66: an SPU thread's local storage as big-endian words (id as "spu" prints it): the code it
++			// loops in, its data. "peek" cannot: local storage is not readable guest memory
++			const u32 id = static_cast<u32>(std::strtoul(arg(1).c_str(), nullptr, 0));
++			const u32 addr = static_cast<u32>(std::strtoul(arg(2).c_str(), nullptr, 0)) & 0x3fffc;
++			const u32 len = std::clamp<u32>(words.size() > 3 ? static_cast<u32>(std::strtoul(arg(3).c_str(), nullptr, 0)) : 256u, 4u, 65536u) & ~3u;
++			const auto spu = idm::get_unlocked<named_thread<spu_thread>>(id);
++
++			if (!spu)
++			{
++				return "no such SPU thread (ids: spu)\n";
++			}
++
++			std::string out;
++			for (u32 a = addr; a - addr < len && a < 0x40000; a += 16)
++			{
++				out += format("%05x:", a);
++				for (u32 w = a; w < a + 16 && w - addr < len && w < 0x40000; w += 4)
++				{
++					out += format(" %08x", static_cast<u32>(spu->_ref<be_t<u32>>(w)));
 +				}
 +				out += "\n";
 +			}
