@@ -866,4 +866,19 @@ unconditional store; the writer lock only kept PPU threads from reading the line
 them (`PUTLLUC without the writer lock N/s`) and now counts the setting-on PUTLLC that writes back what was loaded
 ("data unchanged" / "failed").
 
-Not yet run on a console: v02.78.
+**v02.78 on the console** (base PS4):
+
+- Grand Theft Auto IV (boot, 8 minutes): **0 SPU writer locks** (v02.77: 4,200-6,700 a second); `PUTLLUC without the
+  writer lock` 2,200-6,700 a second. The `spu:` line now adds up: PUTLLC 103,900 a second = data unchanged 31,400 +
+  one part 62,400 + several 7,800 + failed 900.
+- **No frame rate to show for it**: the loading screen 23.0-23.6 fps (v02.77: 23.2-23.9; v02.75 with the setting off:
+  23.8-24.8), the cutscene 9.0 8.8 9.0 8.6 8.0 7.8 8.2 8.0 at 451-474 draws and 8.0 7.8 7.8 at 954-1024 (v02.75: 9.2
+  9.0 8.8 8.0 8.0 8.2 8.2 and 8.4 8.2 7.8) - the same within what two boots differ by. The 4% on the loading screen
+  between the setting on and off is somewhere else than in writer locks (not looked for).
+- Sonic's Ultimate Genesis Collection: plays, 60 fps (PUTLLC 12,400 a second, no PUTLLUC). Devil May Cry 4: title,
+  then its demo at 60 fps to the end of the run (PUTLLC 120,000 a second, 79,000 of them one part; failed 19). No
+  `FATAL` / `stall` line in either. Tekken 6 was not run again (its config has the setting off; this change is in the
+  setting-on branch).
+
+Where it stands: with Accurate SPU Reservations on (RPCS3's default, the game's own libsre), no SPU store stops the
+PPU threads any more; `opt spu-putllc-accurate off` brings upstream's writer lock back, live.
