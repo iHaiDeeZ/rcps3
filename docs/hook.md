@@ -321,6 +321,12 @@ v02.63 measured (.90, Tekken 6 fight, Resolution Scale 150, Max SPURS Threads 5;
   the RSX and audio threads, the main thread; the SPURS kernels got the six the RSX Workers gave back).
   v02.64: a private arena for the Pad Thread, 24 arenas.
 
+v02.64 measured: the Pad Thread got its arena (and all six SPURS kernels one), but still used 7.0% of a core at 1 ms
+polling (2 ms: 4.8%, fps +0.5 to +1.4%): the cost is not contention for the main heap's lock but each heap call
+itself, ~1 us in this port (a blocking mutex around every mspace call, the heap check and the leak sampler's lookup
+on every free). v02.65: the pad handler keeps its button map between polls (`ps4_kept_button_values`), so a poll makes
+no heap call.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),

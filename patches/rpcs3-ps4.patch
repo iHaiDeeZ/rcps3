@@ -5635,6 +5635,48 @@ index e65fa1043..8d0cb1a3b 100644
  	}
  
  	return CELL_OK;
+diff --git a/rpcs3/Emu/Io/PadHandler.cpp b/rpcs3/Emu/Io/PadHandler.cpp
+index a711d628e..b8e495d0a 100644
+--- a/rpcs3/Emu/Io/PadHandler.cpp
++++ b/rpcs3/Emu/Io/PadHandler.cpp
+@@ -671,7 +671,20 @@ void PadHandlerBase::get_mapping(const pad_ensemble& binding)
+ 	if (!cfg)
+ 		return;
+ 
++#ifdef __ORBIS__
++	// v02.65: the handler's kept map when it has one - no heap calls per poll
++	std::unordered_map<u32, u16> ps4_values_local;
++	std::unordered_map<u32, u16>* const ps4_values_kept = ps4_kept_button_values(device);
++
++	if (!ps4_values_kept)
++	{
++		ps4_values_local = get_button_values(device);
++	}
++
++	auto& button_values = ps4_values_kept ? *ps4_values_kept : ps4_values_local;
++#else
+ 	auto button_values = get_button_values(device);
++#endif
+ 
+ 	// Find out if special buttons are pressed (introduced by RPCS3).
+ 	// These buttons will have a delay of one cycle, but whatever.
+diff --git a/rpcs3/Emu/Io/PadHandler.h b/rpcs3/Emu/Io/PadHandler.h
+index 5019ebfe0..a2267fbf1 100644
+--- a/rpcs3/Emu/Io/PadHandler.h
++++ b/rpcs3/Emu/Io/PadHandler.h
+@@ -345,6 +345,12 @@ private:
+ 	virtual void get_extended_info(const pad_ensemble& /*binding*/) {}
+ 	virtual void apply_pad_data(const pad_ensemble& /*binding*/) {}
+ 	virtual std::unordered_map<u32, u16> get_button_values(const std::shared_ptr<PadDevice>& /*device*/) { return {}; }
++#ifdef __ORBIS__
++	// PS4 (rpcs3, v02.65): the handler's button values in a map it keeps between polls (null: none, get_button_values
++	// makes a new one). get_mapping ran get_button_values every poll (1 ms): a 24-entry std::unordered_map built and
++	// freed, ~60 heap calls - 7% of a core on the Pad Thread, which runs above the emulation
++	virtual std::unordered_map<u32, u16>* ps4_kept_button_values(const std::shared_ptr<PadDevice>& /*device*/) { return nullptr; }
++#endif
+ 	virtual pad_preview_values get_preview_values(const std::unordered_map<u32, u16>& /*data*/, const std::vector<std::string>& /*buttons*/){ return {}; }
+ 
+ 	void get_orientation(const pad_ensemble& binding) const;
 diff --git a/rpcs3/Emu/Io/pad_config.cpp b/rpcs3/Emu/Io/pad_config.cpp
 index 7d042bddb..e8144550d 100644
 --- a/rpcs3/Emu/Io/pad_config.cpp
@@ -20142,10 +20184,10 @@ index 000000000..481e4c6cb
 +}
 diff --git a/rpcs3/ps4/ps4_pad_handler.cpp b/rpcs3/ps4/ps4_pad_handler.cpp
 new file mode 100644
-index 000000000..5835b1804
+index 000000000..0738023db
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_pad_handler.cpp
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,528 @@
 +#include "stdafx.h"
 +#include "ps4_pad_handler.h"
 +#include "ps4_platform.h"
@@ -20491,10 +20533,42 @@ index 000000000..5835b1804
 +		return keys;
 +	}
 +
-+	OrbisPadData d = dev->data;
-+	const u32 b = d.buttons | (dev->slot == 0 ? g_ps4_remote_buttons.load() : 0u);
++	fill_button_values(*dev, keys);
++	return keys;
++}
 +
-+	if (const u32 s = g_ps4_remote_sticks.load(); dev->slot == 0 && s != 0x80808080)
++// v02.65: the same values in the device's own map, written in place: after the first poll its 24 entries exist
++// and a poll makes no heap call (PadHandlerBase::get_mapping)
++std::unordered_map<u32, u16>* ps4_pad_handler::ps4_kept_button_values(const std::shared_ptr<PadDevice>& device)
++{
++	auto dev = static_cast<ps4_pad_device*>(device.get());
++	if (!dev)
++	{
++		return nullptr;
++	}
++
++	if (!dev->has_data)
++	{
++		// as the empty map get_button_values returns then: nothing pressed
++		for (auto& [key, value] : dev->keys)
++		{
++			value = 0;
++		}
++	}
++	else
++	{
++		fill_button_values(*dev, dev->keys);
++	}
++
++	return &dev->keys;
++}
++
++void ps4_pad_handler::fill_button_values(const ps4_pad_device& dev, std::unordered_map<u32, u16>& keys) const
++{
++	OrbisPadData d = dev.data;
++	const u32 b = d.buttons | (dev.slot == 0 ? g_ps4_remote_buttons.load() : 0u);
++
++	if (const u32 s = g_ps4_remote_sticks.load(); dev.slot == 0 && s != 0x80808080)
 +	{
 +		d.leftStick.x = static_cast<u8>(s >> 24);
 +		d.leftStick.y = static_cast<u8>(s >> 16);
@@ -20532,7 +20606,6 @@ index 000000000..5835b1804
 +	keys[l2] = d.analogButtons.l2;
 +	keys[r2] = d.analogButtons.r2;
 +
-+	return keys;
 +}
 +
 +pad_preview_values ps4_pad_handler::get_preview_values(const std::unordered_map<u32, u16>& data, const std::vector<std::string>& buttons)
@@ -20645,10 +20718,10 @@ index 000000000..5835b1804
 +}
 diff --git a/rpcs3/ps4/ps4_pad_handler.h b/rpcs3/ps4/ps4_pad_handler.h
 new file mode 100644
-index 000000000..1a5546fd1
+index 000000000..218f7bac0
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_pad_handler.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,88 @@
 +#pragma once
 +
 +#include "Emu/Io/PadHandler.h"
@@ -20673,6 +20746,7 @@ index 000000000..1a5546fd1
 +	u8 last_large = 0xff;
 +	u8 last_small = 0xff;
 +	u32 last_color = 0xffffffff;
++	std::unordered_map<u32, u16> keys; // v02.65: the button values, kept between polls (ps4_kept_button_values)
 +};
 +
 +class ps4_pad_handler final : public PadHandlerBase
@@ -20726,6 +20800,8 @@ index 000000000..1a5546fd1
 +	void get_extended_info(const pad_ensemble& binding) override;
 +	void apply_pad_data(const pad_ensemble& binding) override;
 +	std::unordered_map<u32, u16> get_button_values(const std::shared_ptr<PadDevice>& device) override;
++	std::unordered_map<u32, u16>* ps4_kept_button_values(const std::shared_ptr<PadDevice>& device) override; // v02.65
++	void fill_button_values(const ps4_pad_device& dev, std::unordered_map<u32, u16>& keys) const;
 +	pad_preview_values get_preview_values(const std::unordered_map<u32, u16>& data, const std::vector<std::string>& buttons) override;
 +
 +	bool open_pad(ps4_pad_device& dev);
