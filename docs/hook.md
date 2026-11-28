@@ -425,6 +425,40 @@ at 99%, and at its logos the RSX thread is 90% busy doing nothing: `probe` shows
 label 67` - `semaphore_acquire` spins there (no UMWAIT/MWAITX on this CPU). `/data/rpcs3/rsx-idle-sleep.txt` only covers
 the FIFO-empty wait.
 
+## v02.68 verified, and what the frame of Devil May Cry 4 waits on (v02.69)
+
+v02.68 on the base PS4:
+
+- Forced-failure test (`spu-spec-failtest.txt`): six programs `built again without them from its own code` in 3.5 s, the
+  game ran on with sound (1819 audio blocks per 10 s). The hand-over works.
+- Devil May Cry 4 through the mission load and cutscene that crashed v02.66: no overflow heap at all (`heap`: main heap
+  can give 0-4 KiB, `idle compiler arenas: 7, the largest block one can give 16384 KiB`), 612 MiB of direct memory left
+  free instead of 232.
+
+`probe 8 1000 all` in that cutscene (40 fps, 558 draws): the RSX thread is busy 82% of the frame, and the main thread
+is asleep for 24% of it in `sys_timer_usleep(30 us)` from three places, each sleep ~0.8 ms long - the kernel wakes
+sleepers on its 1 ms tick. `precise-sleep on` (the high-resolution timer, until now only for games with a
+`precise-sleep-<title ID>` file), live A/B on a still scene (a tutorial pop-up over the level, 320 draws) with the
+frame cap lifted (`cfg Video/Vblank Rate = 240`, back to 60 afterwards): 62.3 -> 68 fps, +9%; at the cap the scene
+reaches its 60 instead of 59.3. The audio update thread sleeps in `usleep(520)` the same way.
+
+v02.69 (switches in the PS4 Optimizations table, all on):
+
+- `precise-sleep`: for every game; `/data/rpcs3/precise-sleep-off-<title ID>` leaves one out. Tekken 6 was neutral
+  with it (+0.2% in a fight on v02.59, +1% in the menu), Tekken Tag Tournament 2 has used it since v01.54. (v01.52 had
+  found no gain in Devil May Cry 4: the RSX thread was several times slower then, and the waits were long anyway.)
+- `rsx-wait-sleep`: the RSX thread's FIFO-empty wait sleeps 100 us at a time after 200 us for everyone (it was
+  `/data/rpcs3/rsx-idle-sleep.txt`, present on the test console since v01.87), and so does `semaphore_acquire` - the
+  wait Prince of Persia: The Forgotten Sands sits in for 94% of each frame at 90% CPU. Tekken 6's fight has no
+  semaphore waits (`probe`: busy 94.6%, FIFO empty 4.2%, offloader 1.2%).
+- `spu-inbox-wait`: MultiStream's SPU thread is 99% busy also when the game is silent because its main loop polls the
+  inbound mailbox count (`rchcnt $3, RdInMbox; ceqi $2, $3, 1; brz $2, <the rchcnt>`; 11% of the thread's samples in a
+  Devil May Cry 4 level, 47% at Prince of Persia's logos). The analyser's channel-loop pattern gives up on it
+  (`Channel pattern breakage [51c cause=53] (read_pc=0x510)`); the LLVM recompiler now recognises the two plain shapes
+  of such a loop itself and compiles the `rchcnt` as a wait for a message. Decided when a program is compiled.
+
+Not yet run on a console: v02.69's three switches.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
