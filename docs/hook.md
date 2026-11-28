@@ -764,6 +764,30 @@ only Sonic the Hedgehog got into the game itself. Scratch script: survey75.py.
 
 **Sonic's Ultimate Genesis Collection freezes with Accurate SPU Reservations off** - v02.75's new default. Twice
 with the default (with and without button presses); with `Accurate SPU Reservations: true` in its custom config it
-goes on to its menus at 60 fps (6,067 SPU writer locks a second, 1,209 failed PUTLLC a second). So the port's lighter
-store path is not safe for every game. The console's `config_BLUS30259.yml` now has that line (the original two lines
-are kept in the scratchpad as cfg30259.orig). Open: the cause in the light path, and whether the default stays.
+goes on to its menus at 60 fps (6,067 SPU writer locks a second, 1,209 failed PUTLLC a second).
+
+What was found (v02.75, the game's config as it was):
+
+- The freeze (`stall: no frame presented for 10 s`, hang.log): the three `CrCellSpursKernel` SPU threads sit at pc
+  0x11a8 waiting for a change of the SPURS data (`state [w], events 0x0`), `CrSpursHdlr0` in
+  `sys_spu_thread_group_join`, `crTaskQueue` in `sys_semaphore_wait`, the main thread in a `sys_timer_usleep` loop -
+  a wake-up that was written and lost. It starts when the intro film (libsail) does. The `spu:` line then: PUTLLC
+  2,100 a second, 187 of them through the light path.
+- With `opt spu-putllc-light off` sent right after the start: no freeze, but at 36 s `FATAL SIG: PPU[0x1000005]
+  Thread (crTaskQueue) ... vm::writer_lock is being used without cpu_flag::wait set by the caller ... (PPU:
+  cellSpursRemoveWorkload)`, and the app went back to the game list.
+
+Two faults, both fixed in **v02.76**:
+
+1. **The light path lost PPU stores.** It compared the line with what the SPU thread had loaded and then copied all
+   128 bytes. A plain PPU store (no reservation - `cellSpurs`' own atomics on the SPURS data, for one) that fell
+   between the compare and the copy was overwritten with its old value, also in parts the SPU thread had not changed.
+   Upstream's path excludes that with `vm::writer_lock` (every PPU thread stopped). Now only the 16-byte parts that
+   change are written, each with a compare-and-swap against the loaded value: a PPU store to an unchanged part stays,
+   one to a changed part makes the swap fail, the parts already swapped go back and the PUTLLC fails.
+2. **`cellSpursRemoveWorkload` did not set `cpu_flag::wait`** before `vm::reservation_op` (which takes
+   `vm::writer_lock`). Upstream's d7ed328f4 added it to every other `cellSpurs` function that makes that call.
+
+The console's `config_BLUS30259.yml` is back to its two original lines, so v02.76 is tested with the default.
+
+Not yet run on a console: v02.76.

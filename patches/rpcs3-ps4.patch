@@ -1492,6 +1492,23 @@ index 0c023471e..e653e05d3 100644
  		}
  	}
  
+diff --git a/rpcs3/Emu/Cell/Modules/cellSpurs.cpp b/rpcs3/Emu/Cell/Modules/cellSpurs.cpp
+index b31c50fb8..6cfd83308 100644
+--- a/rpcs3/Emu/Cell/Modules/cellSpurs.cpp
++++ b/rpcs3/Emu/Cell/Modules/cellSpurs.cpp
+@@ -2724,6 +2724,12 @@ s32 cellSpursRemoveWorkload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 wid)
+ 		ensure(ppu_execute<&_cellSpursWorkloadFlagReceiver>(ppu, spurs, wid, 0) == 0);
+ 	}
+ 
++	// PS4 (rpcs3, v02.76): vm::reservation_op takes vm::writer_lock, which wants cpu_flag::wait set by the caller - every
++	// other cellSpurs function sets it before the call (upstream d7ed328f4), this one was left out. Sonic's Ultimate
++	// Genesis Collection (v02.75): "vm::writer_lock is being used without cpu_flag::wait set by the caller" here, the
++	// thread died and the app went back to the game list.
++	ppu.state += cpu_flag::wait;
++
+ 	s32 rc;
+ 	vm::reservation_op(ppu, vm::unsafe_ptr_cast<spurs_wkl_state_op>(spurs.ptr(&CellSpurs::wklState1)), [&](spurs_wkl_state_op& op)
+ 	{
 diff --git a/rpcs3/Emu/Cell/Modules/cellVdec.cpp b/rpcs3/Emu/Cell/Modules/cellVdec.cpp
 index d6471ab00..e46564264 100644
 --- a/rpcs3/Emu/Cell/Modules/cellVdec.cpp
@@ -4788,7 +4805,7 @@ index cc03c8e9a..4a5a64077 100644
  	static void dispatch(spu_thread&, void*, u8* rip);
  
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..d4fa58de8 100644
+index 9c8064979..7b1b1b919 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -4970,7 +4987,7 @@ index 9c8064979..d4fa58de8 100644
  				return true;
  			}
  		}
-@@ -3480,9 +3575,37 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3480,9 +3575,77 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  				vm::range_lock<128>(range_lock, addr, 128);
  				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
  				range_lock->release(0);
@@ -4989,12 +5006,52 @@ index 9c8064979..d4fa58de8 100644
 +			// with this path the fight ran +1.1% fps, its menu +2.0% (the PPU main thread, which sets the menu's pace, no longer stopped)
 +			if (!g_cfg.core.spu_accurate_reservations && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 1073741824))
 +			{
++				// v02.76: only the 16-byte parts that change are written, each with a compare-and-swap against the value this
++				// thread loaded. Until v02.75 the whole line was copied after one compare: a plain PPU store (no reservation)
++				// that fell between the compare and the copy was overwritten with its old value - also in parts the SPU did not
++				// change. Sonic's Ultimate Genesis Collection (v02.75, the first run of this path as a default): a PPU store
++				// into the SPURS data was lost that way, three SPURS kernels waited for a change that never came, and the game
++				// stood still 40 s after its start. Now a PPU store to an unchanged part stays, and one to a changed part makes
++				// the swap fail: the parts already swapped go back (if still as written) and the PUTLLC fails, as it should.
 +				vm::range_lock<128>(range_lock, addr, 128);
-+				const bool ok = cmp_rdata(rdata, super_data);
++				bool ok = cmp_rdata(rdata, super_data);
 +
 +				if (ok)
 +				{
-+					mov_rdata(super_data, to_write);
++					u32 written = 0;
++
++					for (usz i = 0; i < 8; i++)
++					{
++						const u128 old_part = *cast_as(rdata, i);
++						const u128 new_part = *cast_as_const(to_write, i);
++
++						if (old_part == new_part)
++						{
++							continue;
++						}
++
++						u128 expected = old_part;
++
++						if (!atomic_storage<u128>::compare_exchange(*cast_as(super_data, i), expected, new_part))
++						{
++							ok = false;
++							break;
++						}
++
++						written |= 1u << i;
++					}
++
++					if (!ok)
++					{
++						for (usz i = 0; i < 8; i++)
++						{
++							if (written & (1u << i))
++							{
++								u128 expected = *cast_as_const(to_write, i);
++								atomic_storage<u128>::compare_exchange(*cast_as(super_data, i), expected, *cast_as(rdata, i));
++							}
++						}
++					}
 +				}
 +
 +				range_lock->release(0);
@@ -5008,7 +5065,7 @@ index 9c8064979..d4fa58de8 100644
  			// Full lock (heavyweight)
  			// TODO: vm::check_addr
  			vm::writer_lock lock(addr, range_lock);
-@@ -4326,7 +4449,16 @@ bool spu_thread::process_mfc_cmd()
+@@ -4326,7 +4489,16 @@ bool spu_thread::process_mfc_cmd()
  						if ([&]() -> bool
  						{
  							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
@@ -5026,7 +5083,7 @@ index 9c8064979..d4fa58de8 100644
  							{
  								// Seemingly not
  								getllar_busy_waiting_switch = umax;
-@@ -4743,6 +4875,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +4915,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -5039,7 +5096,7 @@ index 9c8064979..d4fa58de8 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +5971,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +6011,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
