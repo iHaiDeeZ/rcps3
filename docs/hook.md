@@ -690,7 +690,22 @@ v02.73 on the console (base PS4):
 
 RSX FIFO Fetch Accuracy stays Atomic by default (no gain measured outside Tekken 6's own config).
 
-Not yet run on a console: v02.75.
+v02.75 on the console (base PS4): `defaults v15: Accurate SPU Reservations off` and, for Grand Theft Auto IV,
+`config database: applying the recommended settings for BLUS30127 (its Multithreaded RSX: true left out: slower on
+the PS4)`. Grand Theft Auto IV against v02.74, same run (boot, 8 minutes, nothing pressed):
+
+| part | v02.74 | v02.75 |
+|---|---|---|
+| loading screen (153 draws) | 20.6-21.8 fps | 23.8-24.8 fps (+14%) |
+| cutscene, 440-490 draws | 7.8-9.0 | 8.0-9.2 (the same) |
+| cutscene, ~1000 draws | 6.6-7.0 | 7.8-8.2 |
+| SPU writer locks a second | 35,000-49,000 | 0 (`several parts: writer lock 0, light 5910`) |
+
+The cutscene's start came 10 s earlier (306 s against 316 s). Tekken 6 (its own config, so nothing changed for it):
+the Practice fight at ~1000 draws runs 37.7-39.3 fps, as on v02.74.
+
+The recompiled PPU modules are built for the PS4's CPU: `PPU: LLVM: Loaded module ... -btver2.obj` in RPCS3.log
+(LLVM's name for the Jaguar, MOVBE included; `Use LLVM CPU` is empty, the host is detected).
 
 v02.74 on the console (base PS4): the trace's first lines say `the emulated SPU threads round robin (the default)`.
 Grand Theft Auto IV with the database's settings and nothing else set: logos at 30 fps, the loading screen at 21
