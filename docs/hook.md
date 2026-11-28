@@ -477,6 +477,7 @@ Sound running ahead of the picture in Devil May Cry 4's cutscenes (reported on v
 console's `patch_config.yml` has "Game speed 90% (with real-time speed)" on next to "Real-time game speed", so the game
 runs at 0.90x by design while streamed audio plays at 1.0x. With only the real-time patch the cutscene clock follows real
 time and stays with the sound.
+The 90% patch was switched off on the test console after that (2026-11-28, `Enabled: false` in `patch_config.yml`).
 
 ## The other games on v02.69, and two that did not start (v02.70)
 
@@ -519,7 +520,26 @@ own queue: the call it waited for was queued behind itself. v02.70: a call the m
 RPCS3's Qt front end does); the boot trace says `installing the game's package ...`. The screen stands still while
 the package installs.
 
-Not yet run on a console: v02.70.
+v02.70 on the base PS4, Grand Theft Auto IV 1.00:
+
+- `rsx: command buffer in video memory (system mode 0x210)` in the boot trace, no FIFO error: `cellGcmInit` returns, the
+  game maps its heap at IO offset 0 (`sys_rsx_context_iomap(io=0x0, ea=0x30000000, size=0xb300000)`), sets its display
+  buffers (1280x720 at local 0x400000 and 0x784000) and tiles, and runs.
+- Its own mandatory install ran to the end: the `Installer` thread copied 125 files, 3339 MiB, from the disc to
+  `/data/rpcs3/dev_hdd0/game/BLUS30127/USRDIR` in ~2.5 minutes (30 fps, 276 draws a frame meanwhile), then it went on
+  loading (174 draws a frame, 0.4-7 fps, heap 865 MiB with one overflow heap).
+- **Open: the picture is black** all the way (ten screenshots, brightness 0.0; a screenshot is the image the flip takes
+  from the display buffer, before any output pass). Only three shader programs were compiled. The game also sets the
+  video out gamma to 1.2 at start (`cellVideoOutSetGamma(0, 1.2f)`, logged at trace level only): the flip then goes
+  through `video_out_calibration_pass` instead of the plain blit - a path no other game tested here has used.
+
+**`peek` on video memory killed the app (v02.70).** `peek 0xC0400000` - the display buffer - was a fault in the hook's
+thread: the RSX caches lock the pages of render targets in the normal mapping of guest memory, and only emulated threads
+get such a fault resolved. Fixed in the build tree for the next build: `peek` reads through the second mapping
+(`vm::g_sudo_addr`), which is never protected (what it shows there may be older than what the GPU holds). Until then:
+no `peek` at 0xC0000000-0xCFFFFFFF; `rsx-draw <n>` gives a draw's state.
+
+inFamous and the Devil May Cry 4 patch check: not yet run on v02.70.
 
 ## Which PS4 (v02.35+)
 

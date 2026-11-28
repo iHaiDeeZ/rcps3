@@ -8,7 +8,7 @@ PPU-d7fadf092e22dbcf9fbc30440779a995f80943f6:
     "Devil May Cry 4":
       BLUS30092:
         All:
-          Enabled: true
+          Enabled: false
 PPU-72226efe60453f6289698bf483278d55bc714bc2:
   "Reduce input lag":
     "TEKKEN TAG TOURNAMENT 2":

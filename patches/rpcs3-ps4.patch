@@ -16606,10 +16606,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..44d8e62fb
+index 000000000..6ee15132e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1100 @@
+@@ -0,0 +1,1104 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -17417,6 +17417,10 @@ index 000000000..44d8e62fb
 +		if (verb == "peek")
 +		{
 +			// v02.60: guest memory as big-endian words - the code a thread waits in, the data it polls
++			// v02.71: read through the second mapping of guest memory (vm::g_sudo_addr), which nothing protects. The
++			// RSX caches lock the pages of render targets and cached textures in the normal mapping: reading Grand
++			// Theft Auto IV's display buffer (0xC0400000) from here was a fault outside any emulated thread, and the
++			// app died of it (v02.70). What is read there may be older than what the GPU holds
 +			const u32 addr = static_cast<u32>(std::strtoul(arg(1).c_str(), nullptr, 0)) & ~3u;
 +			const u32 len = std::clamp<u32>(words.size() > 2 ? static_cast<u32>(std::strtoul(arg(2).c_str(), nullptr, 0)) : 256u, 4u, 65536u) & ~3u;
 +			std::string out;
@@ -17425,7 +17429,7 @@ index 000000000..44d8e62fb
 +				out += format("%08x:", a);
 +				for (u32 w = a; w < a + 16 && w - addr < len; w += 4)
 +				{
-+					out += vm::check_addr(w, vm::page_readable, 4) ? format(" %08x", static_cast<u32>(vm::_ref<be_t<u32>>(w))) : std::string(" --------");
++					out += vm::check_addr(w, vm::page_readable, 4) ? format(" %08x", static_cast<u32>(*vm::get_super_ptr<u32>(w))) : std::string(" --------");
 +				}
 +				out += "\n";
 +			}
