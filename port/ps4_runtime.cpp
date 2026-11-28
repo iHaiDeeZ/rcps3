@@ -758,7 +758,10 @@ int g_errors = 0;
 // its arena, so free/realloc from any thread return memory to the right one. A full arena falls
 // back to the main heap.
 constexpr size_t ARENA_SIZE = 10 * MB;
-constexpr int MAX_ARENAS = 20;
+// rpcs3 v02.64: 24 (was 20). Tekken 6's boot took all 20 before the game's threads existed (RSX.W1-7, RSX Worker
+// 1-6, the RSX/audio threads, the main thread); the SPURS kernels got the six the RSX Workers gave back, one
+// kernel and every later thread shared the main heap - and with the pad thread listed below one more would have
+constexpr int MAX_ARENAS = 24;
 __attribute__((tls_model("initial-exec"))) thread_local mspace t_arena = nullptr;
 std::atomic<int> g_arenaCount{0};
 // Arenas of threads that have exited, for the next busy thread (the audio thread is recreated
@@ -1005,8 +1008,11 @@ void ps4_heap_private_arena(const char* name) {
     if (t_arena || !name || !getHeap())
         return;
     // rpcs3: RPCS3's busy threads, by name prefix (PPU[0x...] Thread (...), SPU[0x...] ...)
+    // v02.64: "Pad Thread" - every poll (1 ms) builds a 24-entry std::unordered_map and frees it again, ~60 heap calls
+    // through the locked main heap: 7% of a core at priority 600, above the emulation (hook "stacks": 22 of 30 samples
+    // in malloc/free)
     static const char* const busyPrefixes[] = {"PPU[", "SPU[", "rsx::", "RSX", "cellAudio", "VK ", "PPU Worker",
-                                               "SPU Worker", "Shader", "PS4AudioOut"};
+                                               "SPU Worker", "Shader", "PS4AudioOut", "Pad Thread"};
     // rpcs3: LLVM compiler threads (PPUW.<n>.<m>: one per PPU module; SPRX Worker: firmware modules;
     // SPUW.<n> / SPU Worker <n>: SPU functions) get the big arenas
     static const char* const compilerPrefixes[] = {"PPUW.", "SPRX Worker", "SPUW.", "SPU Worker", "PPU Worker"};

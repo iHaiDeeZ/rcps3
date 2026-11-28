@@ -308,6 +308,19 @@ The same session's survey of the fight (v02.62, Max SPURS Threads 5, 39.4 fps):
 - The build is -O3 -march=btver2 without LTO; the heap and guest memory use 2 MiB pages where aligned, JIT code lives
   in system flexible memory in small pages.
 
+v02.63 measured (.90, Tekken 6 fight, Resolution Scale 150, Max SPURS Threads 5; live A/Bs, 20 s a side):
+
+- `audio-no-aa-filter`: cellAudio thread 5.0% -> 3.1% of a core, fps 39.75 -> 40.05 (+0.8%, 4 rounds); the "audio:"
+  counters unchanged (1573-1607 blocks per 10 s, 0 late blocks).
+- Controller polling (`cfg Input/Output/Pad handler sleep (microseconds) = N`): 1000 -> 2000 us +1.5% fps (5 rounds),
+  1000 -> 4000 us +2.7% (4 rounds, every adjacent pair of rounds in favour), 4000 vs 2000 +0.3% (noise). Pad Thread 6.8%
+  -> 5.0% -> 2.7% of a core. Left at 1000: the cost is not the polling itself but its heap use - every poll builds a
+  24-entry std::unordered_map and frees it (~60 heap calls through the locked main heap; `stacks Pad_Thread 30` with
+  the sleep at 0: 22 of 30 samples in malloc/free). The Pad Thread had no private heap arena: the port hands out 20,
+  and Tekken 6's boot took them all before the game's threads existed (RSX.W1-7 pipeline compilers, RSX Worker 1-6,
+  the RSX and audio threads, the main thread; the SPURS kernels got the six the RSX Workers gave back).
+  v02.64: a private arena for the Pad Thread, 24 arenas.
+
 ## Which PS4 (v02.35+)
 
 RPCS3 identifies the console the way Crema and the recomp ports do: `sceKernelHasNeoMode` (a PS4 Pro),
