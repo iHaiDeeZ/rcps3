@@ -347,7 +347,7 @@ index 962f347bf..9cfe20898 100644
  #if 0
  	static const struct tmp_perf_map
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
-index 322333c11..2626ecc0f 100644
+index 322333c11..94773bc5b 100644
 --- a/Utilities/Thread.cpp
 +++ b/Utilities/Thread.cpp
 @@ -43,8 +43,26 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
@@ -367,7 +367,7 @@ index 322333c11..2626ecc0f 100644
 +using ps4_set_prio_fn = s32 (*)(OrbisPthread, int);
 +using ps4_get_sched_fn = s32 (*)(OrbisPthread, int*, struct sched_param*);
 +using ps4_set_sched_fn = s32 (*)(OrbisPthread, int, const struct sched_param*);
-+bool ps4_sched_rr(); // ps4_main.cpp: /data/rpcs3/sched-rr.txt
++bool ps4_sched_rr(const std::string& name); // ps4_main.cpp: the thread runs round robin ("sched", sched-rr*.txt)
 +// PS4 (rpcs3): this thread produces sound (thread_base::set_name): never below priority 600
 +static thread_local bool ps4_tls_audio_thread = false;
 +static thread_local bool ps4_tls_low_thread = false;
@@ -554,7 +554,7 @@ index 322333c11..2626ecc0f 100644
  #else
  	pthread_t thread_id{};
  	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
-@@ -2846,8 +2945,115 @@ void thread_base::initialize(void (*error_cb)())
+@@ -2846,8 +2945,116 @@ void thread_base::initialize(void (*error_cb)())
  	set_name(thread_ctrl::get_name_cached());
  }
  
@@ -635,10 +635,11 @@ index 322333c11..2626ecc0f 100644
 +		reinterpret_cast<ps4_set_prio_fn>(&scePthreadSetprio)(scePthreadSelf(), 740);
 +	}
 +
-+	// /data/rpcs3/sched-rr.txt (a test): RPCS3's threads take turns with the others at their priority
-+	// (round robin) instead of keeping their core until they block (Tekken 6, v02.20: five spinning
-+	// SPURS threads kept every other thread at their priority off the cores for minutes)
-+	if (ps4_sched_rr())
++	// /data/rpcs3/sched-rr.txt, sched-rr-spu.txt, "sched" (ps4_main.cpp): RPCS3's threads - or only the emulated SPU
++	// threads - take turns with the others at their priority (round robin) instead of keeping their core until they
++	// block (Tekken 6, v02.20: five spinning SPURS threads kept every other thread at their priority off the cores
++	// for minutes; Grand Theft Auto IV, v02.71: for good)
++	if (ps4_sched_rr(name))
 +	{
 +		static constexpr int c_sched_rr = 3; // SCE_KERNEL_SCHED_RR (FIFO is 1)
 +		int policy = 0;
@@ -670,7 +671,7 @@ index 322333c11..2626ecc0f 100644
  #ifdef _WIN32
  	if (SetThreadDescriptionImport)
  	{
-@@ -3267,6 +3473,14 @@ thread_base::~thread_base() noexcept
+@@ -3267,6 +3474,14 @@ thread_base::~thread_base() noexcept
  		pthread_join(reinterpret_cast<pthread_t>(m_thread.load()), nullptr);
  #endif
  	}
@@ -685,7 +686,7 @@ index 322333c11..2626ecc0f 100644
  }
  
  bool thread_base::join(bool dtor) const
-@@ -3429,6 +3643,14 @@ void thread_base::exec()
+@@ -3429,6 +3644,14 @@ void thread_base::exec()
  
  void thread_ctrl::set_name(std::string name)
  {
@@ -700,7 +701,7 @@ index 322333c11..2626ecc0f 100644
  	ensure(g_tls_this_thread);
  	g_tls_this_thread->m_tname.store(make_single<std::string>(name));
  	g_tls_this_thread->set_name(std::move(name));
-@@ -3843,6 +4065,19 @@ void thread_ctrl::set_native_priority(int priority)
+@@ -3843,6 +4066,19 @@ void thread_ctrl::set_native_priority(int priority)
  	{
  		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
  	}
@@ -720,7 +721,7 @@ index 322333c11..2626ecc0f 100644
  #else
  	int policy;
  	struct sched_param param;
-@@ -3874,6 +4109,9 @@ u64 thread_ctrl::get_process_affinity_mask()
+@@ -3874,6 +4110,9 @@ u64 thread_ctrl::get_process_affinity_mask()
  		}
  
  		return res;
@@ -730,7 +731,7 @@ index 322333c11..2626ecc0f 100644
  #else
  		// Assume it's called from the main thread (this is a bit shaky)
  		return thread_ctrl::get_thread_affinity_mask();
-@@ -3900,6 +4138,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
+@@ -3900,6 +4139,17 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
  	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
  	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
  	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
@@ -748,7 +749,7 @@ index 322333c11..2626ecc0f 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	if (!mask)
  	{
-@@ -3952,6 +4201,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
+@@ -3952,6 +4202,15 @@ u64 thread_ctrl::get_thread_affinity_mask()
  
  	sig_log.error("Failed to get thread affinity mask.");
  	return 0;
@@ -764,7 +765,7 @@ index 322333c11..2626ecc0f 100644
  #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
  	cpu_set_t cs;
  	CPU_ZERO(&cs);
-@@ -4005,6 +4263,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
+@@ -4005,6 +4264,12 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
  #elif defined(__APPLE__)
  	saddr = pthread_get_stackaddr_np(pthread_self());
  	ssize = pthread_get_stacksize_np(pthread_self());
@@ -11223,7 +11224,7 @@ index 0f387462b..ee1bc117e 100644
 +	PS4_DRAW_ONLY(ps4_draw_tail);
  }
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..950d2c1a5 100644
+index 929b70d9c..11cd5c7be 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 @@ -26,6 +26,14 @@
@@ -11241,7 +11242,7 @@ index 929b70d9c..950d2c1a5 100644
  namespace vk
  {
  	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
-@@ -790,8 +798,25 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
+@@ -790,8 +798,40 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
  		// I'm avoiding an explicit checkbox for this until I figure out why host labels don't fix all problems with passthrough.
  		backend_config.supports_passthrough_dma = false;
  	}
@@ -11257,6 +11258,21 @@ index 929b70d9c..950d2c1a5 100644
 +	if (vk::emulate_conditional_rendering())
 +	{
 +		create_cond_render_buffer();
++
++		// v02.72: Grand Theft Auto IV stayed black on v02.71: the word filled above still read as 0 in the vertex
++		// shader (the 4-byte vkCmdFillBuffer, or the binding's 4-byte offset - not found out). So the word for "no
++		// conditional rendering in force" comes from a buffer of its own that the CPU writes (load_program_env), and
++		// by default the vertex shader does not look at it at all for such a draw (g_ps4_cr_mode, VKHelpers.cpp);
++		// m_cond_render_buffer is left to the conditional rendering itself
++		if (vk::ps4_cr_mode() != 1)
++		{
++			m_cr_always_buffer = std::make_unique<vk::buffer>(*m_device, 64,
++				m_device->get_memory_mapping().host_visible_coherent, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, VMM_ALLOCATION_POOL_SYSTEM);
++
++			std::memset(m_cr_always_buffer->map(0, 64), 0xff, 64);
++			m_cr_always_buffer->unmap();
++		}
 +	}
  }
  
@@ -11267,7 +11283,7 @@ index 929b70d9c..950d2c1a5 100644
  VKGSRender::~VKGSRender()
  {
  	// Force-release ZCULL-ctrl since it is a pointer to self.
-@@ -866,6 +891,9 @@ VKGSRender::~VKGSRender()
+@@ -866,6 +906,9 @@ VKGSRender::~VKGSRender()
  	m_frame_context_storage.clear();
  
  	// Textures
@@ -11277,7 +11293,15 @@ index 929b70d9c..950d2c1a5 100644
  	m_rtts.destroy();
  	m_texture_cache.destroy();
  
-@@ -1029,6 +1057,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
+@@ -875,6 +918,7 @@ VKGSRender::~VKGSRender()
+ 	// Queries
+ 	m_occlusion_query_manager.reset();
+ 	m_cond_render_buffer.reset();
++	m_cr_always_buffer.reset();
+ 
+ 	// Command buffer
+ 	m_primary_cb_list.destroy();
+@@ -1029,6 +1073,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
  {
  	ensure(!vk::is_uninterruptible() && rsx::get_current_renderer()->is_current_thread());
  
@@ -11290,7 +11314,7 @@ index 929b70d9c..950d2c1a5 100644
  	bool texture_cache_relieved = false;
  	if (severity >= rsx::problem_severity::fatal)
  	{
-@@ -1891,7 +1925,9 @@ bool VKGSRender::load_program()
+@@ -1891,7 +1941,9 @@ bool VKGSRender::load_program()
  	{
  		vk::enter_uninterruptible();
  
@@ -11300,7 +11324,7 @@ index 929b70d9c..950d2c1a5 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
-@@ -2069,6 +2105,8 @@ void VKGSRender::load_program_env()
+@@ -2069,6 +2121,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -11309,7 +11333,7 @@ index 929b70d9c..950d2c1a5 100644
  	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
  	{
  		// Fragment constants
-@@ -2087,6 +2125,8 @@ void VKGSRender::load_program_env()
+@@ -2087,6 +2141,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -11318,7 +11342,7 @@ index 929b70d9c..950d2c1a5 100644
  	if (update_fragment_env)
  	{
  		m_fragment_env_dynamic_offset = m_fragment_env_ring_info.static_alloc<32>();
-@@ -2162,6 +2202,8 @@ void VKGSRender::load_program_env()
+@@ -2162,6 +2218,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -11327,7 +11351,39 @@ index 929b70d9c..950d2c1a5 100644
  	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
  	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
  	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
-@@ -2382,6 +2424,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
+@@ -2185,9 +2243,17 @@ void VKGSRender::load_program_env()
+ 
+ 	if (vk::emulate_conditional_rendering())
+ 	{
+-		const vk::buffer& predicate = m_cond_render_buffer ? *m_cond_render_buffer : *vk::get_scratch_buffer(*m_current_command_buffer, 4, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_ACCESS_NONE);
+-		const u32 offset = cond_render_ctrl.hw_cond_active ? 0 : 4;
+-		m_program->bind_uniform({ predicate, offset, 4 }, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cr_pred_buffer_location);
++		if (!cond_render_ctrl.hw_cond_active && m_cr_always_buffer)
++		{
++			// PS4 port (rpcs3, v02.72): no conditional rendering in force - an all-ones word of the CPU-written buffer
++			m_program->bind_uniform({ *m_cr_always_buffer, vk::ps4_cr_mode() == 3 ? 4u : 0u, 4 }, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cr_pred_buffer_location);
++		}
++		else
++		{
++			const vk::buffer& predicate = m_cond_render_buffer ? *m_cond_render_buffer : *vk::get_scratch_buffer(*m_current_command_buffer, 4, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_ACCESS_NONE);
++			const u32 offset = cond_render_ctrl.hw_cond_active ? 0 : 4;
++			m_program->bind_uniform({ predicate, offset, 4 }, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cr_pred_buffer_location);
++		}
+ 	}
+ 
+ 	if (current_vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS)
+@@ -2292,6 +2358,10 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
+ 	dst->vertex_index_offset = vertex_info.vertex_index_offset;
+ 	dst->draw_id = id;
+ 
++	// PS4 port (rpcs3, v02.72): "this draw is under conditional rendering", for the vertex shader's emulation of it
++	// (g_ps4_cr_mode in VKHelpers.cpp; VKVertexProgram.cpp, insertMainEnd). The field was never written
++	dst->reserved = (cond_render_ctrl.hw_cond_active && vk::emulate_conditional_rendering()) ? 1 : 0;
++
+ 	dst->xform_constants_offset = vs_constant_id_offset;
+ 	dst->vs_context_offset = vertex_context_offset;
+ 
+@@ -2382,6 +2452,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
  	prepare_rtts(context);
  }
  
@@ -11338,7 +11394,7 @@ index 929b70d9c..950d2c1a5 100644
  void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore, VkPipelineStageFlags pipeline_stage_flags)
  {
  	ensure(!m_queue_status.test_and_set(flush_queue_state::flushing));
-@@ -2391,7 +2437,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
+@@ -2391,7 +2465,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
  
  	// Workaround for deadlock occuring during RSX offloader fault
  	// TODO: Restructure command submission infrastructure to avoid this condition
@@ -11356,7 +11412,7 @@ index 929b70d9c..950d2c1a5 100644
  	const VkBool32 force_flush = !sync_success;
  
  	if (vk::test_status_interrupt(vk::heap_dirty))
-@@ -2725,6 +2781,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+@@ -2725,6 +2809,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
  		free(packet);
  		break;
  	}
@@ -11382,7 +11438,7 @@ index 929b70d9c..950d2c1a5 100644
  	default:
  		rsx::thread::renderctl(request_code, args);
  	}
-@@ -2874,6 +2949,32 @@ void VKGSRender::emergency_query_cleanup(vk::command_buffer* commands)
+@@ -2874,10 +2977,47 @@ void VKGSRender::emergency_query_cleanup(vk::command_buffer* commands)
  	}
  }
  
@@ -11415,7 +11471,22 @@ index 929b70d9c..950d2c1a5 100644
  void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occlusion_query_info*>& sources)
  {
  	ensure(!sources.empty());
-@@ -2904,26 +3005,7 @@ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occ
+ 
++#ifdef __ORBIS__
++	if (static bool s_traced = false; !s_traced)
++	{
++		// PS4 port (rpcs3, v02.72): once - tells whether a game gets as far as using it
++		s_traced = true;
++		extern void ps4_trace(const char* fmt, ...);
++		ps4_trace("vulkan: the game draws under conditional rendering (%s)",
++			vk::emulate_conditional_rendering() ? "emulated in the vertex shader" : "not applied: such draws are drawn while their test is pending");
++	}
++#endif
++
+ 	// Flag check whether to calculate all entries or only one
+ 	bool partial_eval;
+ 
+@@ -2904,26 +3044,7 @@ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occ
  	// Time to aggregate
  	if (!m_cond_render_buffer)
  	{
@@ -11444,18 +11515,21 @@ index 929b70d9c..950d2c1a5 100644
  
  	VkPipelineStageFlags dst_stage;
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.h b/rpcs3/Emu/RSX/VK/VKGSRender.h
-index 6b7ea5af1..44fc9ecc6 100644
+index 6b7ea5af1..f1c9b4fed 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.h
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.h
-@@ -71,6 +71,7 @@ private:
+@@ -71,6 +71,10 @@ private:
  
  	std::unique_ptr<vk::buffer> m_cond_render_buffer;
  	u64 m_cond_render_sync_tag = 0;
 +	void create_cond_render_buffer(); // PS4 port (rpcs3, v02.71): also made at start when conditional rendering is emulated
++	// PS4 port (rpcs3, v02.72): all ones, written by the CPU: the vertex shader's predicate while no conditional
++	// rendering is in force (conditional rendering emulated: Relaxed ZCULL Sync without VK_EXT_conditional_rendering)
++	std::unique_ptr<vk::buffer> m_cr_always_buffer;
  
  	shared_mutex m_sampler_mutex;
  	atomic_t<bool> m_samplers_dirty = { true };
-@@ -97,6 +98,15 @@ private:
+@@ -97,6 +101,15 @@ private:
  	std::unique_ptr<vk::swapchain_base> m_swapchain;
  	vk::instance m_instance;
  	vk::render_device *m_device;
@@ -11487,6 +11561,97 @@ index f817fe363..f0a86dcb3 100644
  
  		data_heap_manager::managed_heap_snapshot_t heap_snapshot;
  		u64 last_frame_sync_time = 0;
+diff --git a/rpcs3/Emu/RSX/VK/VKHelpers.cpp b/rpcs3/Emu/RSX/VK/VKHelpers.cpp
+index 4a3bfc1c9..d63a85927 100644
+--- a/rpcs3/Emu/RSX/VK/VKHelpers.cpp
++++ b/rpcs3/Emu/RSX/VK/VKHelpers.cpp
+@@ -12,6 +12,10 @@
+ #include "vkutils/scratch.h"
+ #include "vkutils/device.h"
+ #include <unordered_map>
++#ifdef __ORBIS__
++#include "Utilities/File.h"
++void ps4_trace(const char* fmt, ...); // PS4 port (rpcs3): boot-trace.log
++#endif
+ 
+ namespace vk
+ {
+@@ -29,6 +33,20 @@ namespace vk
+ 	bool g_drv_sanitize_fp_values = false;
+ 	bool g_drv_disable_fence_reset = false;
+ 	bool g_drv_emulate_cond_render = false;
++	// PS4 port (rpcs3, v02.72): conditional rendering emulated in the vertex shader (Relaxed ZCULL Sync on a device without
++	// VK_EXT_conditional_rendering, which the PS4's driver cannot offer: its command processor hangs on SET_PREDICATION).
++	// Every vertex program throws its vertex away when a predicate word reads 0. On v02.70/v02.71 that word read 0 with
++	// no conditional rendering in force at all - Grand Theft Auto IV, for which RPCS3's config database turns the setting
++	// on, had no picture (God of War, v01.28). Which part fails (the GPU-side fill of the word, or the 4-byte binding at
++	// offset 4) is not found out, so:
++	//   4 (default): each draw's parameters say whether the draw is under conditional rendering; the vertex shader only
++	//      looks at the predicate word then. Draws outside conditional rendering do not depend on that word any more
++	//   1: as upstream - the word is always read; "not in force" is word 1 of the result buffer, filled by the GPU
++	//   2: always read; "not in force" is a word of a buffer the CPU wrote, bound at offset 0
++	//   3: as 2, bound at offset 4
++	//   0: no emulation - a draw under conditional rendering is drawn while its test is pending
++	// /data/rpcs3/cr-mode.txt holds the digit (a test switch; read when the renderer starts)
++	int g_ps4_cr_mode = 1;
+ 	bool g_drv_strict_query_scopes = false;
+ 	bool g_drv_force_reuse_query_pools = false;
+ 
+@@ -92,6 +110,29 @@ namespace vk
+ 		g_drv_disable_fence_reset = false;
+ 		g_drv_strict_query_scopes = !!g_cfg.video.strict_rendering_mode;
+ 		g_drv_emulate_cond_render = (g_cfg.video.relaxed_zcull_sync && !g_render_device->get_conditional_render_support());
++#ifdef __ORBIS__
++		g_ps4_cr_mode = 4;
++		if (fs::file f{"/data/rpcs3/cr-mode.txt"})
++		{
++			const std::string text = f.to_string();
++			if (!text.empty() && text[0] >= '0' && text[0] <= '4')
++			{
++				g_ps4_cr_mode = text[0] - '0';
++			}
++		}
++
++		if (g_ps4_cr_mode == 0)
++		{
++			g_drv_emulate_cond_render = false;
++		}
++
++		if (g_cfg.video.relaxed_zcull_sync)
++		{
++			ps4_trace("vulkan: Relaxed ZCULL Sync - conditional rendering %s (mode %d%s)",
++				g_drv_emulate_cond_render ? "is emulated in the vertex shader" : "is not applied: its draws are drawn while their test is pending",
++				g_ps4_cr_mode, g_ps4_cr_mode == 4 ? "" : ", cr-mode.txt");
++		}
++#endif
+ 		g_num_processed_frames = 0;
+ 		g_num_total_frames = 0;
+ 		g_heap_compatible_buffer_types = 0;
+@@ -245,6 +286,11 @@ namespace vk
+ 		return g_drv_emulate_cond_render;
+ 	}
+ 
++	int ps4_cr_mode()
++	{
++		return g_ps4_cr_mode;
++	}
++
+ 	bool use_strict_query_scopes()
+ 	{
+ 		return g_drv_strict_query_scopes;
+diff --git a/rpcs3/Emu/RSX/VK/VKHelpers.h b/rpcs3/Emu/RSX/VK/VKHelpers.h
+index 6cbb33c39..fd32b9ea4 100644
+--- a/rpcs3/Emu/RSX/VK/VKHelpers.h
++++ b/rpcs3/Emu/RSX/VK/VKHelpers.h
+@@ -54,6 +54,8 @@ namespace vk
+ 	bool sanitize_fp_values();
+ 	bool fence_reset_disabled();
+ 	bool emulate_conditional_rendering();
++	// PS4 port (rpcs3, v02.72): how the emulated conditional rendering gets its predicate (VKHelpers.cpp)
++	int ps4_cr_mode();
+ 	bool use_strict_query_scopes();
+ 	bool force_reuse_query_pools();
+ 	VkFlags get_heap_compatible_buffer_types();
 diff --git a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp b/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
 index 5621c6519..ec468c672 100644
 --- a/rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp
@@ -11946,6 +12111,48 @@ index 7910f8f23..ecb83e0e6 100644
  	//Write all the data once if possible
  	if (required.first && required.second && volatile_offset > persistent_offset)
  	{
+diff --git a/rpcs3/Emu/RSX/VK/VKVertexProgram.cpp b/rpcs3/Emu/RSX/VK/VKVertexProgram.cpp
+index fef536e61..958687813 100644
+--- a/rpcs3/Emu/RSX/VK/VKVertexProgram.cpp
++++ b/rpcs3/Emu/RSX/VK/VKVertexProgram.cpp
+@@ -428,7 +428,16 @@ void VKVertexDecompilerThread::insertMainEnd(std::stringstream& OS)
+ 
+ 	if (m_device_props.emulate_conditional_rendering)
+ 	{
+-		OS << "	if (cr_predicate_value == 0)\n";
++		if (m_device_props.cr_flag_in_draw_params)
++		{
++			// PS4 port (rpcs3, v02.72): only a draw under conditional rendering looks at the predicate word - the draw's
++			// parameters say so (VKGSRender::update_vertex_env writes the field; it was "reserved")
++			OS << "	if (get_draw_params().reserved != 0 && cr_predicate_value == 0)\n";
++		}
++		else
++		{
++			OS << "	if (cr_predicate_value == 0)\n";
++		}
+ 		OS << "	{\n";
+ 		OS << "		gl_Position = vec4(0., 0., 0., -1.);\n";
+ 		OS << "		return;\n";
+@@ -485,6 +494,7 @@ void VKVertexDecompilerThread::insertMainEnd(std::stringstream& OS)
+ void VKVertexDecompilerThread::Task()
+ {
+ 	m_device_props.emulate_conditional_rendering = vk::emulate_conditional_rendering();
++	m_device_props.cr_flag_in_draw_params = vk::ps4_cr_mode() == 4;
+ 	m_shader = Decompile();
+ 	vk_prog->SetInputs(inputs);
+ }
+diff --git a/rpcs3/Emu/RSX/VK/VKVertexProgram.h b/rpcs3/Emu/RSX/VK/VKVertexProgram.h
+index d6ef36cdf..e307e11ec 100644
+--- a/rpcs3/Emu/RSX/VK/VKVertexProgram.h
++++ b/rpcs3/Emu/RSX/VK/VKVertexProgram.h
+@@ -19,6 +19,7 @@ struct VKVertexDecompilerThread : public VertexProgramDecompiler
+ 	struct
+ 	{
+ 		bool emulate_conditional_rendering{false};
++		bool cr_flag_in_draw_params{false}; // PS4 port (rpcs3, v02.72): see g_ps4_cr_mode (VKHelpers.cpp)
+ 	}
+ 	m_device_props;
+ 
 diff --git a/rpcs3/Emu/RSX/VK/vkutils/descriptors.h b/rpcs3/Emu/RSX/VK/vkutils/descriptors.h
 index e169caaa4..fdeae0d86 100644
 --- a/rpcs3/Emu/RSX/VK/vkutils/descriptors.h
@@ -16728,10 +16935,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..6ee15132e
+index 000000000..1089362bc
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1104 @@
+@@ -0,0 +1,1107 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -17457,7 +17664,10 @@ index 000000000..6ee15132e
 +		"                             buttons: cross circle square triangle up down left right l1 r1 l2 r2 l3 r3 start select\n"
 +		"  screenshot [n] [ms]        -> /data/rpcs3/screenshots\n"
 +		"  boot <path> | boot-direct <path> | quit | savestate | wait <ms>\n"
-+		"  rsx-opt, rsx-skip, rsx-draw, capture   as in remote.txt\n";
++		"  rsx-opt, rsx-skip, rsx-draw, capture   as in remote.txt\n"
++		"  prio <name> <256..767>     running threads whose name starts with <name> (_ = space) to a priority (700 = the emulation)\n"
++		"  sched fifo|rr|spu|test     scheduling: FIFO (a thread keeps its core until it blocks), round robin (threads of one\n"
++		"                             priority take turns), round robin for the emulated SPU threads only; test: the slice length\n";
 +
 +	std::string run(const std::string& command)
 +	{
@@ -17838,10 +18048,10 @@ index 000000000..6ee15132e
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..bd25de7ff
+index 000000000..0a700817f
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3033 @@
+@@ -0,0 +1,3171 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -18693,11 +18903,121 @@ index 000000000..bd25de7ff
 +	return s_high_prio.matches(name);
 +}
 +
-+// /data/rpcs3/sched-rr.txt (a test): RPCS3's threads round robin (Utilities/Thread.cpp, set_name)
-+bool ps4_sched_rr()
++// The scheduling policy of RPCS3's threads (Utilities/Thread.cpp, set_name): the PS4's default, FIFO - a thread keeps
++// its core until it blocks or a higher priority comes - or round robin, where the threads of one priority take turns.
++// Under FIFO seven threads that never block (spinning SPURS kernels and polling PPU threads: Grand Theft Auto IV's
++// loading, v02.71) hold all seven cores, and every other thread at their priority that ever waits for anything never
++// gets a core again: no frame for 20 minutes, the perf monitor silent, and not even the restart for another game ran.
++// Modes (v02.73): 0 FIFO for all; 1 round robin for all; 2 round robin for the emulated SPU threads only - they are
++// the ones that spin for work, and at the end of a slice such a thread hands its core to whoever waits at its priority,
++// while PPU, RSX and the other threads keep their cores until they block, as under FIFO.
++// /data/rpcs3/sched-rr.txt picks 1 at start, sched-rr-spu.txt 2; "sched fifo|rr|spu" (remote.txt, the hook) changes it
++// live for the running threads too. -1: not read yet
++std::atomic<int> g_ps4_sched_mode{-1};
++
++static int ps4_sched_mode()
 +{
-+	static const bool s_rr = fs::is_file(ps4::c_data_root + "/sched-rr.txt");
-+	return s_rr;
++	int mode = g_ps4_sched_mode.load(std::memory_order_relaxed);
++
++	if (mode < 0)
++	{
++		mode = fs::is_file(ps4::c_data_root + "/sched-rr.txt") ? 1 : fs::is_file(ps4::c_data_root + "/sched-rr-spu.txt") ? 2 : 0;
++		g_ps4_sched_mode = mode;
++	}
++
++	return mode;
++}
++
++bool ps4_sched_rr(const std::string& name)
++{
++	const int mode = ps4_sched_mode();
++	return mode == 1 || (mode == 2 && name.starts_with("SPU["));
++}
++
++// "sched test" (v02.73): how long a round robin thread keeps its core while another of its priority wants it, and
++// the same for FIFO. Two threads on one core, each watching the clock for gaps in its own running, 2 s per policy.
++// Meant for the game list (in a game the core may be held by an emulation thread)
++static void ps4_sched_slice_test()
++{
++	std::thread([]()
++	{
++		ps4_watch_thread("SchedTest");
++		using clock = std::chrono::steady_clock;
++		const auto set_affinity = reinterpret_cast<s32 (*)(OrbisPthread, u64)>(&scePthreadSetaffinity);
++		const auto set_sched = reinterpret_cast<s32 (*)(OrbisPthread, int, const struct sched_param*)>(&scePthreadSetschedparam);
++
++		for (const int policy : {3, 1})
++		{
++			struct result
++			{
++				u32 runs = 0;
++				u64 run_us = 0, longest_us = 0, first_start_us = 0;
++			};
++
++			std::array<result, 2> res{};
++			std::atomic<bool> go{false};
++			const auto t0 = clock::now();
++			const auto us = [&]() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t0).count()); };
++
++			auto body = [&](u32 index)
++			{
++				ps4_watch_thread(index ? "SchedTest B" : "SchedTest A");
++				struct sched_param param{};
++				param.sched_priority = 700;
++				set_sched(scePthreadSelf(), policy, &param);
++				set_affinity(scePthreadSelf(), 1ull << 5);
++
++				while (!go)
++				{
++					std::this_thread::sleep_for(std::chrono::milliseconds(1));
++				}
++
++				result& r = res[index];
++				u64 last = us(), start = last;
++				r.first_start_us = start;
++				const u64 end = last + 2'000'000;
++
++				for (u64 now = last; now < end; last = now)
++				{
++					now = us();
++
++					if (now - last > 300)
++					{
++						// off the core meanwhile: the run before it ended at "last"
++						r.runs++;
++						r.run_us += last - start;
++						r.longest_us = std::max(r.longest_us, last - start);
++						start = now;
++					}
++				}
++
++				r.runs++;
++				r.run_us += last - start;
++				r.longest_us = std::max(r.longest_us, last - start);
++			};
++
++			std::thread a(body, 0), b(body, 1);
++			std::this_thread::sleep_for(std::chrono::milliseconds(50));
++			go = true;
++			a.join();
++			b.join();
++
++			for (u32 i = 0; i < 2; i++)
++			{
++				ps4_trace("sched test: %s, thread %c: %u runs on the core, %llu us each on average, longest %llu us, first at %llu us",
++					policy == 3 ? "round robin" : "FIFO", 'A' + i, res[i].runs, res[i].runs ? res[i].run_us / res[i].runs : 0, res[i].longest_us, res[i].first_start_us);
++			}
++		}
++	}).detach();
++}
++
++// The emulated CPU threads below everything else in the app (v02.73): before a restart or a shutdown, which need
++// threads of the app and of the system's libraries at the default priority to run
++static void ps4_emulation_out_of_the_way()
++{
++	const int spu = ps4_watched_set_prio("SPU", 767);
++	const int ppu = ps4_watched_set_prio("PPU", 767);
++	ps4_trace("threads: %d SPU and %d PPU threads at the lowest priority (a restart or shutdown follows)", spu, ppu);
 +}
 +
 +namespace
@@ -19762,15 +20082,40 @@ index 000000000..bd25de7ff
 +			const std::string path = line.substr(line.find(' ') + 1);
 +			if (fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + (cmd == "boot-direct" ? "\ndirect\n" : "\n")))
 +			{
++				// v02.73: with every core held by spinning emulation threads the restart never happened - neither the
++				// log sync's thread nor the system service's got a core (Grand Theft Auto IV's loading, v02.71: the app
++				// and the hook stayed stuck until "prio SPU 750" came over remote.txt)
++				ps4_emulation_out_of_the_way();
 +				ps4_sync_logs(2000);
 +				const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
 +				ps4_trace("remote: sceSystemServiceLoadExec failed: 0x%x", r);
 +				fs::remove_file(ps4::c_data_root + "/launch.txt");
++				ps4_watched_set_prio("SPU", 700);
++				ps4_watched_set_prio("PPU", 700);
 +			}
 +		}
 +		else if (cmd == "quit")
 +		{
++			ps4_emulation_out_of_the_way();
 +			Emu.CallFromMainThread([]() { Emu.GracefulShutdown(false); });
++		}
++		else if (cmd == "sched" && t.size() >= 2 && (t[1] == "rr" || t[1] == "fifo" || t[1] == "spu"))
++		{
++			// v02.73: the running threads to the mode's policy; new threads follow (Thread.cpp, set_name)
++			const int mode = t[1] == "rr" ? 1 : t[1] == "spu" ? 2 : 0;
++			g_ps4_sched_mode = mode;
++			int changed = ps4_watched_set_policy("", mode == 1 ? 3 : 1);
++
++			if (mode == 2)
++			{
++				changed += ps4_watched_set_policy("SPU[", 3);
++			}
++
++			ps4_trace("sched: %s - %d threads changed", mode == 1 ? "round robin" : mode == 2 ? "round robin for the emulated SPU threads, FIFO for the others" : "FIFO", changed);
++		}
++		else if (cmd == "sched" && t.size() >= 2 && t[1] == "test")
++		{
++			ps4_sched_slice_test();
 +		}
 +		else if (cmd == "savestate")
 +		{
@@ -20122,6 +20467,9 @@ index 000000000..bd25de7ff
 +			extern s32 ps4_available_direct(off_t start, off_t end, usz align, off_t* start_out, usz* size_out) __asm__("sceKernelAvailableDirectMemorySize");
 +			extern usz ps4_direct_size() __asm__("sceKernelGetDirectMemorySize");
 +			ps4_watch_thread("PerfMonitor");
++			// v02.73: above the emulation (700). At 700 it got no core for 20 minutes behind Grand Theft Auto IV's
++			// spinning threads - no perf line, no thread report, exactly when they were wanted. One short round per 5 s
++			scePthreadSetprio(scePthreadSelf(), 600);
 +			u64 last_frames = ps4::frames_presented();
 +			auto last = std::chrono::steady_clock::now();
 +
@@ -20649,7 +20997,7 @@ index 000000000..bd25de7ff
 +	{
 +		const auto [policy, priority] = ps4_thread_sched();
 +		ps4_trace("threads: the main thread has scheduling policy %d (1 FIFO, 3 round robin), priority %d%s", policy, priority,
-+			ps4_sched_rr() ? " | sched-rr.txt: RPCS3's threads round robin" : "");
++			ps4_sched_mode() == 1 ? " | sched-rr.txt: RPCS3's threads round robin" : ps4_sched_mode() == 2 ? " | sched-rr-spu.txt: the emulated SPU threads round robin" : "");
 +	}
 +	load_system_modules();
 +	sceUserServiceInitialize(nullptr);
@@ -21505,10 +21853,10 @@ index 000000000..218f7bac0
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..6312a569b
+index 000000000..b806257b8
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,70 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -21578,6 +21926,7 @@ index 000000000..6312a569b
 +extern "C" size_t ps4_heap_in_use_mib(int* overflow_heaps); // port/ps4_runtime.cpp
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 +extern "C" int ps4_watched_set_prio(const char* prefix, int priority); // port/ps4_sampler.cpp
++extern "C" int ps4_watched_set_policy(const char* prefix, int policy); // port/ps4_sampler.cpp: 1 FIFO, 3 round robin
 diff --git a/rpcs3/ps4/ps4_repeat.h b/rpcs3/ps4/ps4_repeat.h
 new file mode 100644
 index 000000000..69aab00c3
