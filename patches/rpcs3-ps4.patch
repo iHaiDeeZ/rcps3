@@ -18048,10 +18048,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..64faf5199
+index 000000000..796e75e53
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3173 @@
+@@ -0,0 +1,3212 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -19642,8 +19642,28 @@ index 000000000..64faf5199
 +				return {};
 +			}
 +
-+			ps4_trace("config database: applying the recommended settings for %s", title_id.c_str());
-+			return found->second;
++			// v02.75: the database's "Multithreaded RSX: true" (168 games) is left out on the PS4. Measured in Grand Theft
++			// Auto IV (v02.71): 7.72 frames/s with it, 10.21 without - the RSX thread spins in rsx::dma_manager::sync()
++			// until the offloader thread has had a core. The global setting (off by default: defaults v5) decides, and a
++			// game's custom config can still switch it on.
++			std::string config;
++			bool dropped = false;
++
++			for (const std::string& line : fmt::split(found->second, {"\n"}, false))
++			{
++				if (line.find("Multithreaded RSX: true") != umax)
++				{
++					dropped = true;
++					continue;
++				}
++
++				config += line;
++				config += '\n';
++			}
++
++			ps4_trace("config database: applying the recommended settings for %s%s", title_id.c_str(),
++				dropped ? " (its Multithreaded RSX: true left out: slower on the PS4)" : "");
++			return config;
 +		};
 +
 +		g_emu_callbacks.get_image_info = [](const std::string&, std::string& sub_type, s32& width, s32& height, s32& orientation) -> bool
@@ -19771,6 +19791,24 @@ index 000000000..64faf5199
 +		Emulator::SaveSettings(g_cfg.to_string(), "");
 +		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v14 written\n"));
 +		ps4_trace("defaults v14: time stretching on, Disable Sampling Skip off");
++	}
++
++	// v02.75: Accurate SPU Reservations off. With it on (RPCS3's default) every SPU atomic store that changes data takes
++	// vm::writer_lock, which stops every running PPU thread: 44,000-66,000 times a second in Grand Theft Auto IV
++	// (v02.71; about +11% frames/s without). The port's lighter store paths ("spu-putllc-light") only run with it
++	// off; Tekken 6 has played that way since v02.5x. A game that needs it gets it back in its custom config.
++	void apply_defaults_v15()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v15";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.core.spu_accurate_reservations.set(false);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v15 written\n"));
++		ps4_trace("defaults v15: Accurate SPU Reservations off");
 +	}
 +
 +	void apply_defaults_v4()
@@ -21070,6 +21108,7 @@ index 000000000..64faf5199
 +	apply_defaults_v12();
 +	apply_defaults_v13();
 +	apply_defaults_v14();
++	apply_defaults_v15();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +

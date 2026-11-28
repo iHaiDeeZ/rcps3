@@ -679,7 +679,18 @@ v02.73 on the console (base PS4):
 `sched fifo|rr|spu` still switches live. The start of the trace says which:
 `threads: the main thread has scheduling policy 1 ... | the emulated SPU threads round robin (the default)`.
 
-Open (the user's decision): the three settings above as defaults.
+**v02.75** (the user's decision): two of the three settings as defaults.
+
+- Accurate SPU Reservations off, once, in the global config (`defaults v15: Accurate SPU Reservations off`, marker
+  `/data/rpcs3/.defaults-v15`). A game that needs it gets it back in its custom config. Run so far only in Tekken 6
+  and Grand Theft Auto IV.
+- The config database's `Multithreaded RSX: true` (168 games) is left out on the PS4: `config database: applying the
+  recommended settings for <ID> (its Multithreaded RSX: true left out: slower on the PS4)`. The global setting (off)
+  decides; a custom config can still switch it on.
+
+RSX FIFO Fetch Accuracy stays Atomic by default (no gain measured outside Tekken 6's own config).
+
+Not yet run on a console: v02.75.
 
 v02.74 on the console (base PS4): the trace's first lines say `the emulated SPU threads round robin (the default)`.
 Grand Theft Auto IV with the database's settings and nothing else set: logos at 30 fps, the loading screen at 21
