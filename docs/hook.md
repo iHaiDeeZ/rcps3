@@ -762,32 +762,69 @@ only Sonic the Hedgehog got into the game itself. Scratch script: survey75.py.
 | Prince of Persia: The Forgotten Sands | "Corrupt Game Data" screen (the same on v02.69) | 30 | 10 | 8% | | does not start |
 | Sonic's Ultimate Genesis Collection | **freezes 40 s after the start** (0 frames/s, 252 draws, black) | | | | | see below |
 
-**Sonic's Ultimate Genesis Collection freezes with Accurate SPU Reservations off** - v02.75's new default. Twice
-with the default (with and without button presses); with `Accurate SPU Reservations: true` in its custom config it
-goes on to its menus at 60 fps (6,067 SPU writer locks a second, 1,209 failed PUTLLC a second).
+**Sonic's Ultimate Genesis Collection freezes with Accurate SPU Reservations off** - v02.75's new default.
 
-What was found (v02.75, the game's config as it was):
+Runs (base PS4, the game's own config = `Max LLVM Compile Threads: 3` only, nothing pressed unless said):
 
-- The freeze (`stall: no frame presented for 10 s`, hang.log): the three `CrCellSpursKernel` SPU threads sit at pc
-  0x11a8 waiting for a change of the SPURS data (`state [w], events 0x0`), `CrSpursHdlr0` in
-  `sys_spu_thread_group_join`, `crTaskQueue` in `sys_semaphore_wait`, the main thread in a `sys_timer_usleep` loop -
-  a wake-up that was written and lost. It starts when the intro film (libsail) does. The `spu:` line then: PUTLLC
-  2,100 a second, 187 of them through the light path.
-- With `opt spu-putllc-light off` sent right after the start: no freeze, but at 36 s `FATAL SIG: PPU[0x1000005]
-  Thread (crTaskQueue) ... vm::writer_lock is being used without cpu_flag::wait set by the caller ... (PPU:
-  cellSpursRemoveWorkload)`, and the app went back to the game list.
+| build | setting | `spu-putllc-light` | result |
+|---|---|---|---|
+| v02.75 | off (default) | on | stands still about 30 s after the start, 4 runs of 4 (one with button presses) |
+| v02.75 | off | off | frame rate gone at 30 s too; at 36 s `FATAL ... vm::writer_lock is being used without cpu_flag::wait set by the caller ... (PPU: cellSpursRemoveWorkload)`, app back at the game list |
+| v02.75 | **on** (custom config) | - | plays: menus at 60 fps (6,067 SPU writer locks a second) |
+| v02.76 | off | on | stands still, 2 runs of 2 |
+| v02.76 | off | off | stands still, 2 runs of 2 |
 
-Two faults, both fixed in **v02.76**:
+So it is the setting, with the port's light store path or without it. **What v02.76 changed did not cure it** (see
+below what it was), and the first write-up of this section, which blamed the light path, was wrong.
 
-1. **The light path lost PPU stores.** It compared the line with what the SPU thread had loaded and then copied all
-   128 bytes. A plain PPU store (no reservation - `cellSpurs`' own atomics on the SPURS data, for one) that fell
-   between the compare and the copy was overwritten with its old value, also in parts the SPU thread had not changed.
-   Upstream's path excludes that with `vm::writer_lock` (every PPU thread stopped). Now only the 16-byte parts that
-   change are written, each with a compare-and-swap against the loaded value: a PPU store to an unchanged part stays,
-   one to a changed part makes the swap fail, the parts already swapped go back and the PUTLLC fails.
-2. **`cellSpursRemoveWorkload` did not set `cpu_flag::wait`** before `vm::reservation_op` (which takes
-   `vm::writer_lock`). Upstream's d7ed328f4 added it to every other `cellSpurs` function that makes that call.
+**The frozen state** (v02.76, hook `peek` / `peek-spu`; hang.log): the game's SPURS instance is at 0x30016e80, three
+SPU threads (`CrCellSpursKernel0..2`), two workloads: 0 (only SPU 2 has a priority for it) and 1, a job chain
+(`cellSpursCreateJobChainWithAttribute`; policy module 0x47a180, priorities {1, 1, 0, ...}: SPUs 0 and 1 only).
 
-The console's `config_BLUS30259.yml` is back to its two original lines, so v02.76 is tested with the default.
+- `wklSignal1` = 0x4000: workload 1 is signalled. `spuIdling` = 07: all three SPUs idle, at pc 0x11a8 (the system
+  service's wait for a change of the SPURS data). Nothing runs workload 1.
+- `sysSrvMsgUpdateWorkload` = 0xfb, `sysSrvMessage` = 0xf8: SPUs 0 and 1 still owe the "update workload" message,
+  but their message bits are gone - they will not look again. `wklStatus1[1]` = 04: only SPU 2 has taken workload 1 up.
+- The kernel contexts (SPU local storage 0x100): SPUs 0 and 1 have `wklRunnable1` = 0x8000 (workload 0 only),
+  SPU 2 0xc000 - but SPU 2's priority for workload 1 is 0.
+- PPU side: `crTaskQueue` waits in `sys_semaphore_wait` (the job chain's shutdown, `wklF1[1].x28` = 2,
+  `wklEvent1[1]` = 0x10), the main thread polls with `sys_timer_usleep`. MultiStream's audio workload keeps running
+  (2,100 PUTLLC a second = 22 per audio period), so it is not a dead emulator - one workload is lost.
 
-Not yet run on a console: v02.76.
+**What "Accurate SPU Reservations: false" is** (upstream code, not the port's):
+
+- `cellSpurs.cpp`, the module's init function: `MFF_FORCED_HLE` instead of `MFF_PERFECT` for `cellSpursSetPriorities`,
+  `AddWorkload`, `AddWorkloadWithAttribute`, `ShutdownWorkload`, `ReadyCountStore`, `SetPriority`, `TraceInitialize`,
+  `WaitForWorkloadShutdown`, `RequestIdleSpu`, `RemoveWorkload`. A game that loads its own libsre (this one does:
+  `ppu_loader: ** Exported module 'cellSpurs'` at 24.8 s) gets RPCS3's versions of these ten in the place of libsre's,
+  the rest of libsre stays.
+- `SPUThread.cpp`: a PUTLLC that writes back what was loaded succeeds without a look at the line; the SPURS data's two
+  lines are stored without a compare; one changed 16-byte part is a compare-and-swap of that part; an idle SPURS
+  kernel waits up to 200 ms for a notification. The recompiler takes every PUTLLC0 / PUTLLC16 pattern it finds
+  (`SPUCommonRecompiler.cpp`), and a PUTLLC0 whose line changed still reports success (`SPULLVMRecompiler.cpp`).
+
+Which of these loses the two SPUs' message is not found. RPCS3's own log was no help: `Log: cellSpurs: Trace` in the
+game's custom config (it shows in "Used configuration") gave not one cellSpurs line.
+
+**v02.76** (did not cure the freeze): the light path wrote only the changed 16-byte parts, by compare-and-swap, instead
+of copying the line after one compare (a plain store in between was overwritten - a real hazard, not this bug); and
+`cellSpursRemoveWorkload` sets `cpu_flag::wait` before `vm::reservation_op` (the FATAL above; that function only runs
+with the setting off).
+
+**v02.77**: the setting is on again (`defaults v16: Accurate SPU Reservations on again`, marker `.defaults-v16`), and
+the speed is meant to come from the store itself: `spu-putllc-accurate` (switch bit 38, on). With the setting on,
+every PUTLLC that changes data took `vm::writer_lock`, which stops every running PPU thread (44,000-66,000 a second in
+Grand Theft Auto IV, 6,067 here). Now `ps4_putllc_parts()` (SPUThread.cpp) does it under the reservation's unique
+lock and the thread's range lock: the line must be as loaded; each changed 16-byte part is swapped against the loaded
+value; then the unchanged parts must still be as loaded (a plain store that came in meanwhile fails the store - a PPU
+thread that wrote "there is work" and read "the SPU is not idle" must not get "idle" stored behind it); on a failure
+the swapped parts go back, byte for byte where still as written. Unlike the writer lock, a PPU thread can read one
+part of a store before the others are there. `opt spu-putllc-accurate off` = upstream's writer lock, live. The same
+function now serves `spu-putllc-light` (setting off, several parts: Tekken 6's config). The `spu:` line counts these
+stores under "one 16-byte part" and "light"; "writer lock" should read 0.
+
+To test on v02.77: the Genesis Collection (default config) past the intro film; Grand Theft Auto IV's loading and
+cutscene against v02.75 (23.8-24.8 and 8.0-9.2 fps) with `opt spu-putllc-accurate` on and off; Tekken 6 (its own
+config, setting off); Devil May Cry 4 and Tekken Tag Tournament 2 (setting on by default).
+
+Not yet run on a console: v02.77.

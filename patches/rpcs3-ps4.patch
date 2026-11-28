@@ -4805,7 +4805,7 @@ index cc03c8e9a..4a5a64077 100644
  	static void dispatch(spu_thread&, void*, u8* rip);
  
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..7b1b1b919 100644
+index 9c8064979..baa376066 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -4814,7 +4814,7 @@ index 9c8064979..7b1b1b919 100644
  #include "Utilities/JIT.h"
  #include "Utilities/date_time.h"
  #include "Emu/Memory/vm.h"
-@@ -335,6 +336,37 @@ static FORCE_INLINE void mov_rdata_avx(__m256i* dst, const __m256i* src)
+@@ -335,6 +336,38 @@ static FORCE_INLINE void mov_rdata_avx(__m256i* dst, const __m256i* src)
  
  // Check if only a single 16-bytes block has changed
  // Returning its position, or -1 if that is not the situation
@@ -4825,6 +4825,7 @@ index 9c8064979..7b1b1b919 100644
 +// range locks ("spu-putllc-light"), [6] failed. Counted per thread, added up every 64
 +std::atomic<u64> g_ps4_putllc[7]{};
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: the PS4 optimizations switched off
++extern std::atomic<u32> g_ps4_rsx_off2; // the same, switches 32-63
 +
 +static thread_local u64 t_ps4_putllc[7]{};
 +static thread_local u32 t_ps4_putllc_n = 0;
@@ -4852,7 +4853,117 @@ index 9c8064979..7b1b1b919 100644
  static inline usz scan16_rdata(const decltype(spu_thread::rdata)& _lhs, const decltype(spu_thread::rdata)& _rhs)
  {
  	const auto lhs = reinterpret_cast<const v128*>(_lhs);
-@@ -1471,6 +1503,16 @@ extern thread_local std::string(*g_tls_log_prefix)();
+@@ -360,6 +393,109 @@ static inline usz scan16_rdata(const decltype(spu_thread::rdata)& _lhs, const de
+ 	return umax;
+ }
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3, v02.77): an SPU atomic store (PUTLLC) that changes data, done without vm::writer_lock (which stops every
++// running PPU thread first: 44,000-66,000 times a second in Grand Theft Auto IV). The caller holds the reservation's
++// unique lock - no other reservation operation (another PUTLLC, a PPU stwcx, the HLE functions' reservation
++// operations) touches the line meanwhile - and its range lock. What is left are plain stores, which take no lock (PPU
++// store instructions, larger DMA writes):
++//  - the line must still be what this thread loaded (as under the writer lock);
++//  - each 16-byte part that changes is written with a compare-and-swap against the loaded value: a plain store that got
++//    into such a part first makes it fail;
++//  - then the parts that do not change must still be as loaded: a plain store that got into one of them while the
++//    others were being swapped fails the store too (a PPU thread that wrote "there is work" and then read "the SPU is
++//    not idle" must not get the SPU's "idle" stored behind its back - the wake-up would be lost);
++//  - on a failure the parts already swapped go back: bytes still as this store wrote them to what they were, bytes
++//    another store wrote since stay as they are.
++// A plain store after that point simply comes after this store. What this does not give, unlike the writer lock: a PPU
++// thread can read one part of this store while the others are not written yet, or a part that is then taken back.
++static bool ps4_putllc_parts(spu_rdata_t& mem, const spu_rdata_t& loaded, const spu_rdata_t& store)
++{
++	if (!cmp_rdata(loaded, mem))
++	{
++		return false;
++	}
++
++	const auto mem_part = [&](usz i) { return reinterpret_cast<u128*>(&mem) + i; };
++	const auto part = [](const spu_rdata_t& data, usz i)
++	{
++		u128 r;
++		std::memcpy(&r, reinterpret_cast<const u8*>(&data) + i * 16, 16);
++		return r;
++	};
++
++	u32 changed = 0;
++	u32 written = 0;
++	bool ok = true;
++
++	for (usz i = 0; i < 8; i++)
++	{
++		const u128 old_part = part(loaded, i);
++		const u128 new_part = part(store, i);
++
++		if (old_part == new_part)
++		{
++			continue;
++		}
++
++		changed |= 1u << i;
++
++		u128 expected = old_part;
++
++		if (!atomic_storage<u128>::compare_exchange(*mem_part(i), expected, new_part))
++		{
++			ok = false;
++			break;
++		}
++
++		written |= 1u << i;
++	}
++
++	if (ok)
++	{
++		for (usz i = 0; i < 8; i++)
++		{
++			if (!(changed & (1u << i)) && part(mem, i) != part(loaded, i))
++			{
++				ok = false;
++				break;
++			}
++		}
++	}
++
++	if (!ok)
++	{
++		for (usz i = 0; i < 8; i++)
++		{
++			if (!(written & (1u << i)))
++			{
++				continue;
++			}
++
++			const __m128i old_part = _mm_loadu_si128(reinterpret_cast<const __m128i*>(reinterpret_cast<const u8*>(&loaded) + i * 16));
++			const __m128i new_part = _mm_loadu_si128(reinterpret_cast<const __m128i*>(reinterpret_cast<const u8*>(&store) + i * 16));
++
++			for (u32 attempt = 0; attempt < 8; attempt++)
++			{
++				u128 current = part(mem, i);
++				const __m128i now = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&current));
++				const __m128i same = _mm_cmpeq_epi8(now, new_part);
++				const __m128i back = _mm_or_si128(_mm_and_si128(same, old_part), _mm_andnot_si128(same, now));
++				u128 restored;
++				_mm_storeu_si128(reinterpret_cast<__m128i*>(&restored), back);
++
++				if (atomic_storage<u128>::compare_exchange(*mem_part(i), current, restored))
++				{
++					break;
++				}
++			}
++		}
++	}
++
++	return ok;
++}
++#endif
++
+ #ifdef _MSC_VER
+ __forceinline
+ #endif
+@@ -1471,6 +1607,16 @@ extern thread_local std::string(*g_tls_log_prefix)();
  
  void spu_thread::cpu_task()
  {
@@ -4869,7 +4980,7 @@ index 9c8064979..7b1b1b919 100644
  #ifdef __APPLE__
  	pthread_jit_write_protect_np(true);
  #endif
-@@ -1999,6 +2041,11 @@ void spu_thread::save(utils::serial& ar)
+@@ -1999,6 +2145,11 @@ void spu_thread::save(utils::serial& ar)
  	ar(!!(state & cpu_flag::stop));
  }
  
@@ -4881,7 +4992,7 @@ index 9c8064979..7b1b1b919 100644
  void spu_thread::push_snr(u32 number, u32 value)
  {
  	// Get channel
-@@ -2015,11 +2062,37 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -2015,11 +2166,37 @@ void spu_thread::push_snr(u32 number, u32 value)
  	});
  
  	// Check corresponding SNR register settings
@@ -4919,7 +5030,7 @@ index 9c8064979..7b1b1b919 100644
  	}
  	else if (!push_state.op_done)
  	{
-@@ -2035,6 +2108,10 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -2035,6 +2212,10 @@ void spu_thread::push_snr(u32 number, u32 value)
  	{
  		ev.locks--;
  	});
@@ -4930,7 +5041,7 @@ index 9c8064979..7b1b1b919 100644
  }
  
  void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
-@@ -3385,6 +3462,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
+@@ -3385,6 +3566,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
  
  bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  {
@@ -4940,7 +5051,7 @@ index 9c8064979..7b1b1b919 100644
  	perf_meter<"PUTLLC-"_u64> perf0;
  	perf_meter<"PUTLLC+"_u64> perf1 = perf0;
  
-@@ -3410,10 +3490,16 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3410,10 +3594,16 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  		{
  			if (!g_cfg.core.spu_accurate_reservations && cmp_rdata(to_write, rdata))
  			{
@@ -4957,7 +5068,7 @@ index 9c8064979..7b1b1b919 100644
  			return false;
  		}
  
-@@ -3421,6 +3507,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3421,6 +3611,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  		{
  			if (!g_cfg.core.spu_accurate_reservations)
  			{
@@ -4967,7 +5078,7 @@ index 9c8064979..7b1b1b919 100644
  				raddr = 0;
  				return true;
  			}
-@@ -3455,6 +3544,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3455,6 +3648,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  		if (!_ok)
  		{
  			// Already locked or updated: give up
@@ -4977,7 +5088,7 @@ index 9c8064979..7b1b1b919 100644
  			return false;
  		}
  
-@@ -3464,6 +3556,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3464,6 +3660,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  			{
  				mov_rdata(*vm::_ptr<spu_rdata_t>(addr), to_write);
  				res += 64;
@@ -4987,16 +5098,16 @@ index 9c8064979..7b1b1b919 100644
  				return true;
  			}
  		}
-@@ -3480,9 +3575,77 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3480,9 +3679,38 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  				vm::range_lock<128>(range_lock, addr, 128);
  				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
  				range_lock->release(0);
 +#ifdef __ORBIS__
 +				ps4_putllc_count(ok ? 3 : 6);
 +#endif
-+				return ok;
-+			}
-+
+ 				return ok;
+ 			}
+ 
 +#ifdef __ORBIS__
 +			// PS4 (rpcs3, v02.55, "spu-putllc-light", bit 1073741824; on by default from v02.56): several 16-byte parts changed and
 +			// reservations not accurate - the line written under this thread's range lock while the reservation's unique lock
@@ -5004,68 +5115,29 @@ index 9c8064979..7b1b1b919 100644
 +			// every running PPU thread until all have (a PPU plain store to the line in that moment is not excluded, as with one
 +			// changed part above). Tekken 6 (base PS4, v02.55): ~5600 writer locks a second in a fight, ~5 us each to get;
 +			// with this path the fight ran +1.1% fps, its menu +2.0% (the PPU main thread, which sets the menu's pace, no longer stopped)
-+			if (!g_cfg.core.spu_accurate_reservations && !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 1073741824))
++			// v02.77: both cases through ps4_putllc_parts() (above), which also checks the unchanged parts after the swaps
++			// and so notices a plain store that came in meanwhile (v02.76's loop did not; v02.75 copied the whole line after
++			// one compare and could overwrite such a store).
++			// "spu-putllc-accurate" (v02.77, switch bit 38): the same with Accurate SPU Reservations ON, for every store that
++			// changes data (one part or several, the SPURS data too), instead of vm::writer_lock. With the setting on, the
++			// game's own libsre runs (off, RPCS3 puts its own versions of ten cellSpurs functions in its place - which is
++			// what froze Sonic's Ultimate Genesis Collection on v02.75/76, with this path and without it).
++			if (g_cfg.core.spu_accurate_reservations ? !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 64u) : !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 1073741824))
 +			{
-+				// v02.76: only the 16-byte parts that change are written, each with a compare-and-swap against the value this
-+				// thread loaded. Until v02.75 the whole line was copied after one compare: a plain PPU store (no reservation)
-+				// that fell between the compare and the copy was overwritten with its old value - also in parts the SPU did not
-+				// change. Sonic's Ultimate Genesis Collection (v02.75, the first run of this path as a default): a PPU store
-+				// into the SPURS data was lost that way, three SPURS kernels waited for a change that never came, and the game
-+				// stood still 40 s after its start. Now a PPU store to an unchanged part stays, and one to a changed part makes
-+				// the swap fail: the parts already swapped go back (if still as written) and the PUTLLC fails, as it should.
 +				vm::range_lock<128>(range_lock, addr, 128);
-+				bool ok = cmp_rdata(rdata, super_data);
-+
-+				if (ok)
-+				{
-+					u32 written = 0;
-+
-+					for (usz i = 0; i < 8; i++)
-+					{
-+						const u128 old_part = *cast_as(rdata, i);
-+						const u128 new_part = *cast_as_const(to_write, i);
-+
-+						if (old_part == new_part)
-+						{
-+							continue;
-+						}
-+
-+						u128 expected = old_part;
-+
-+						if (!atomic_storage<u128>::compare_exchange(*cast_as(super_data, i), expected, new_part))
-+						{
-+							ok = false;
-+							break;
-+						}
-+
-+						written |= 1u << i;
-+					}
-+
-+					if (!ok)
-+					{
-+						for (usz i = 0; i < 8; i++)
-+						{
-+							if (written & (1u << i))
-+							{
-+								u128 expected = *cast_as_const(to_write, i);
-+								atomic_storage<u128>::compare_exchange(*cast_as(super_data, i), expected, *cast_as(rdata, i));
-+							}
-+						}
-+					}
-+				}
-+
++				const bool ok = ps4_putllc_parts(super_data, rdata, to_write);
 +				range_lock->release(0);
-+				ps4_putllc_count(ok ? 5 : 6);
- 				return ok;
- 			}
- 
++				ps4_putllc_count(ok ? (diff16_pos != umax ? 3 : 5) : 6);
++				return ok;
++			}
++
 +			ps4_putllc_count(4);
 +#endif
 +
  			// Full lock (heavyweight)
  			// TODO: vm::check_addr
  			vm::writer_lock lock(addr, range_lock);
-@@ -4326,7 +4489,16 @@ bool spu_thread::process_mfc_cmd()
+@@ -4326,7 +4554,16 @@ bool spu_thread::process_mfc_cmd()
  						if ([&]() -> bool
  						{
  							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
@@ -5083,7 +5155,7 @@ index 9c8064979..7b1b1b919 100644
  							{
  								// Seemingly not
  								getllar_busy_waiting_switch = umax;
-@@ -4743,6 +4915,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +4980,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -5096,7 +5168,7 @@ index 9c8064979..7b1b1b919 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +6011,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +6076,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -18105,10 +18177,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..796e75e53
+index 000000000..c70f38c56
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3212 @@
+@@ -0,0 +1,3234 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -18577,6 +18649,7 @@ index 000000000..796e75e53
 +	{"offload-ring", 67108864, "RSX offloader jobs through a ring of preallocated slots instead of a queue that allocated a node per job (RSXOffload.cpp)"},
 +	{"vp-write-range", 134217728, "a transform program write away from the current vertex program's instructions doesn't mark it changed (nv4097.cpp, RSXThread.cpp)"},
 +	{"spu-putllc-light", 1073741824, "SPU atomic stores changing several 16-byte parts: under the reservation and range locks instead of the writer lock that stops every running PPU thread (on by default from v02.56) (SPUThread.cpp)"},
++	{"spu-putllc-accurate", 274877906944ull, "SPU atomic stores with Accurate SPU Reservations on: each changed 16-byte part swapped under the reservation and range locks and the rest checked after, instead of the writer lock that stops every running PPU thread (SPUThread.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
@@ -19866,6 +19939,26 @@ index 000000000..796e75e53
 +		Emulator::SaveSettings(g_cfg.to_string(), "");
 +		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v15 written\n"));
 +		ps4_trace("defaults v15: Accurate SPU Reservations off");
++	}
++
++	// v02.77: Accurate SPU Reservations on again (RPCS3's default). Off is more than faster stores: RPCS3 then puts its
++	// own versions of ten cellSpurs functions in the place of the game's libsre (cellSpurs.cpp, MFF_FORCED_HLE) and lets
++	// SPU stores skip checks. Sonic's Ultimate Genesis Collection stood still with it 40 s after its start (v02.75 and
++	// v02.76, eight runs of eight; with the setting on it plays): its job chain was never taken up by the two SPU
++	// threads allowed to run it. The speed comes from "spu-putllc-accurate" instead (SPUThread.cpp): no writer lock
++	// with the setting on. A game known to run well with it off keeps that in its custom config (Tekken 6).
++	void apply_defaults_v16()
++	{
++		const std::string marker = ps4::c_data_root + "/.defaults-v16";
++		if (fs::is_file(marker))
++		{
++			return;
++		}
++
++		g_cfg.core.spu_accurate_reservations.set(true);
++		Emulator::SaveSettings(g_cfg.to_string(), "");
++		fs::write_file(marker, fs::rewrite, std::string("rpcs3 defaults v16 written\n"));
++		ps4_trace("defaults v16: Accurate SPU Reservations on again");
 +	}
 +
 +	void apply_defaults_v4()
@@ -21166,6 +21259,7 @@ index 000000000..796e75e53
 +	apply_defaults_v13();
 +	apply_defaults_v14();
 +	apply_defaults_v15();
++	apply_defaults_v16();
 +
 +	ps4_trace("config: %s, firmware '%s'", fs::get_config_dir(true).c_str(), utils::get_firmware_version().c_str());
 +
