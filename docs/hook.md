@@ -40,7 +40,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
 | `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
 | `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest (v02.37+). Measured on v02.60 (hang.log): the PPU, SPU, RSX and offloader threads run at 700 (the system's application priority, not 650), RSX Recorder 650, audio/input 600, RSX Flip 450. Never put the SPU threads above the PPU threads: Tekken 6's SPURS kernels then starve the main thread (fight 38 -> 29 fps at 650, 6 fps at 640) |
-| `sched fifo\|rr\|spu\|test` | the scheduling policy of the running threads, live (v02.73+; new threads follow): FIFO (the PS4's default: a thread keeps its core until it blocks or a higher priority comes), round robin for every thread (threads of one priority take turns), round robin for the emulated SPU threads only; `test` measures how long a round robin slice is (two threads on one core, 2 s per policy, `sched test:` lines in the trace; at the game list). At start: `/data/rpcs3/sched-rr.txt`, `sched-rr-spu.txt` |
+| `sched fifo\|rr\|spu\|test` | the scheduling policy of the running threads, live (v02.73+; new threads follow): FIFO (the PS4's default: a thread keeps its core until it blocks or a higher priority comes), round robin for every thread (threads of one priority take turns), round robin for the emulated SPU threads only; `test` measures how long a round robin slice is (two threads on one core, 2 s per policy, `sched test:` lines in the trace; at the game list). At start: SPU threads round robin from v02.74 (`/data/rpcs3/sched-fifo.txt`: FIFO, `sched-rr.txt`: all round robin) |
 | `precise-sleep on\|off` | the running game's short usleeps on the high-resolution timer or the kernel's 1 ms tick, live (v02.44+; at start: `/data/rpcs3/precise-sleep-<title ID>`) |
 | `rsx-skip <first> <last>`, `rsx-skip off` | leave those draws (numbered from 0 in each frame) out of every frame: `rsx-skip 0 99999` = the frame rate with no RSX draw work at all, i.e. the most any RSX speed-up can give |
 | `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
@@ -674,7 +674,14 @@ v02.73 on the console (base PS4):
 - `quit` in the Tekken 6 fight: `threads: 8 SPU and 27 PPU threads at the lowest priority (a restart or shutdown
   follows)`, and the app was back at the game list. A restart out of a standstill itself was not tried.
 
-Open (the user's decision): round robin for the SPU threads as the default; the three settings above as defaults.
+**v02.74**: round robin for the emulated SPU threads is the default (the user's decision after the numbers above).
+`/data/rpcs3/sched-fifo.txt` starts with FIFO for every thread, `sched-rr.txt` with round robin for every thread;
+`sched fifo|rr|spu` still switches live. The start of the trace says which:
+`threads: the main thread has scheduling policy 1 ... | the emulated SPU threads round robin (the default)`.
+
+Open (the user's decision): the three settings above as defaults.
+
+Not yet run on a console: v02.74.
 
 ## Which PS4 (v02.35+)
 

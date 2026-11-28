@@ -18048,10 +18048,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..0a700817f
+index 000000000..64faf5199
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3171 @@
+@@ -0,0 +1,3173 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -18911,7 +18911,7 @@ index 000000000..0a700817f
 +// Modes (v02.73): 0 FIFO for all; 1 round robin for all; 2 round robin for the emulated SPU threads only - they are
 +// the ones that spin for work, and at the end of a slice such a thread hands its core to whoever waits at its priority,
 +// while PPU, RSX and the other threads keep their cores until they block, as under FIFO.
-+// /data/rpcs3/sched-rr.txt picks 1 at start, sched-rr-spu.txt 2; "sched fifo|rr|spu" (remote.txt, the hook) changes it
++// 2 is the default from v02.74; /data/rpcs3/sched-rr.txt picks 1 at start, sched-fifo.txt 0; "sched fifo|rr|spu" (remote.txt, the hook) changes it
 +// live for the running threads too. -1: not read yet
 +std::atomic<int> g_ps4_sched_mode{-1};
 +
@@ -18921,7 +18921,9 @@ index 000000000..0a700817f
 +
 +	if (mode < 0)
 +	{
-+		mode = fs::is_file(ps4::c_data_root + "/sched-rr.txt") ? 1 : fs::is_file(ps4::c_data_root + "/sched-rr-spu.txt") ? 2 : 0;
++		// v02.74: 2 is the default (measured on v02.73: Tekken 6 fight +3.2%, menu the same, Grand Theft Auto IV loads
++		// instead of standing still); sched-fifo.txt brings the PS4's own FIFO back
++		mode = fs::is_file(ps4::c_data_root + "/sched-rr.txt") ? 1 : fs::is_file(ps4::c_data_root + "/sched-fifo.txt") ? 0 : 2;
 +		g_ps4_sched_mode = mode;
 +	}
 +
@@ -20997,7 +20999,7 @@ index 000000000..0a700817f
 +	{
 +		const auto [policy, priority] = ps4_thread_sched();
 +		ps4_trace("threads: the main thread has scheduling policy %d (1 FIFO, 3 round robin), priority %d%s", policy, priority,
-+			ps4_sched_mode() == 1 ? " | sched-rr.txt: RPCS3's threads round robin" : ps4_sched_mode() == 2 ? " | sched-rr-spu.txt: the emulated SPU threads round robin" : "");
++			ps4_sched_mode() == 1 ? " | sched-rr.txt: RPCS3's threads round robin" : ps4_sched_mode() == 2 ? " | the emulated SPU threads round robin (the default)" : " | sched-fifo.txt: every thread FIFO");
 +	}
 +	load_system_modules();
 +	sceUserServiceInitialize(nullptr);
