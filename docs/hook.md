@@ -44,7 +44,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `rsx-skip <first> <last>`, `rsx-skip off` | leave those draws (numbered from 0 in each frame) out of every frame: `rsx-skip 0 99999` = the frame rate with no RSX draw work at all, i.e. the most any RSX speed-up can give |
 | `stacks [name\|all] [n]` | host stacks of the threads whose name starts with `<name>` (`_` = space), n rounds 100 ms apart (v02.42+): which code a thread the profiler doesn't sample is in. Frames are relative to `.text`: name them with the build's ELF (`ps4hook.Symbols`) |
 | `probe [s] [us] [all]` | what the RSX thread, the PPU threads and the SPU threads do at the same moments, sampled on the console at a high priority every ~us (default 10 s, 1000 us, jittered; `all` = every PPU thread, else the ones a frame may wait on) -> `/data/rpcs3/probe.txt`; read it with `tools/probe.py` (v02.59+). From v02.60 it also logs every PPU thread lv2 wakes: who woke it and from which object |
-| `peek <addr> [bytes]` | guest memory as big-endian words (default 256 bytes), e.g. the code a thread waits in (v02.60+) |
+| `peek <addr> [bytes]` | guest memory as big-endian words (default 256 bytes), e.g. the code a thread waits in (v02.60+). Before v02.71 never on video memory (0xC0000000-0xCFFFFFFF): pages the RSX caches have locked kill the app |
 | `peek-spu <id> <addr> [bytes]` | an SPU thread's local storage as big-endian words (id as `spu` prints it; v02.66+): the code an SPU loops in. `peek` cannot show it, local storage is not readable guest memory |
 | `heap` | every heap now (v02.67+): bytes in use, the largest block the main heap and each overflow heap can still give (found by trying), the thread arenas and compiler arenas carved out of the main heap, the largest free direct block; v02.68 adds what the idle compiler arenas can give |
 | `repeat on\|off` | draw-stream repeat statistics, an "rsx repeat:" line every 5 s while on (v02.62+): per draw, whether its register writes, its vertex and index data and its fragment program's code are the same as the same draw of the frame before. Costs fps while on (it hashes all vertex data on the RSX thread) |
@@ -528,18 +528,54 @@ v02.70 on the base PS4, Grand Theft Auto IV 1.00:
 - Its own mandatory install ran to the end: the `Installer` thread copied 125 files, 3339 MiB, from the disc to
   `/data/rpcs3/dev_hdd0/game/BLUS30127/USRDIR` in ~2.5 minutes (30 fps, 276 draws a frame meanwhile), then it went on
   loading (174 draws a frame, 0.4-7 fps, heap 865 MiB with one overflow heap).
-- **Open: the picture is black** all the way (ten screenshots, brightness 0.0; a screenshot is the image the flip takes
-  from the display buffer, before any output pass). Only three shader programs were compiled. The game also sets the
-  video out gamma to 1.2 at start (`cellVideoOutSetGamma(0, 1.2f)`, logged at trace level only): the flip then goes
-  through `video_out_calibration_pass` instead of the plain blit - a path no other game tested here has used.
+- The picture was black all the way (screenshots with brightness 0.0; a screenshot is the image the flip takes from the
+  display buffer). **Cause: "Relaxed ZCULL Sync: true"**, which RPCS3's config database sets for this game (found by
+  giving the game a custom config - that replaces the database's settings - with one setting at a time: Write Color
+  Buffers, Multithreaded RSX, Shader Precision Low, MSAA Disabled, Asynchronous Texture Streaming, SPU XFloat Accurate,
+  Sleep Timers As Host and Accurate ZCULL stats false each left the picture alone; changing settings with `cfg` in the
+  running game told nothing, the choice is made when the renderer starts).
+  With that setting and no `VK_EXT_conditional_rendering` (the PS4's GPU) conditional rendering is emulated in the vertex
+  shader: every vertex program reads a predicate word and throws its vertex away when it is 0. With no conditional
+  rendering in force the word bound is "CR + 4" of `m_cond_render_buffer`, all ones - but that buffer was only made when
+  a game first used conditional rendering. Until then `load_program_env` bound a scratch buffer and read 4 bytes past
+  what it had asked for: zeros here, so every draw was thrown away. God of War ran "without showing the game" for the
+  same reason (v01.28; why the PS4 defaults have the setting off). The database turns it on for 272 games.
+  v02.71: the buffer is made when the renderer starts.
+- What the frame really was came from an RSX capture (`capture`, then `tools/rrcdump.py`): 276 draws, all inline vertex
+  arrays (Tekken 6 has none) into an A8B8G8R8 surface shown as X8B8G8R8 - three full-screen artwork quads, a dimming
+  quad and ~270 text glyphs, with valid textures (DXT1/DXT5 in local memory), fragment programs in a ring at local
+  0x300000-0x400000 and the orthographic matrix at vertex constants 256-259. Nothing wrong in what the game sent.
+  A capture pauses the emulation ("Press and hold the START button to resume"): `hold start`, 2 s, `release`.
+- With default settings the game shows its install screen, the loading artwork, "Starting a new game..." and reaches the
+  opening cutscene (533 draws a frame), slowly: ~5 minutes of loading and under 1 fps in the cutscene's first seconds,
+  with the freeze watch firing (`the perf monitor has not finished a round for 25 s`). hang.log: the six SPU threads
+  (five SPURS kernels and one more) at priority 700, two of them in `vm::writer_lock` under `spu_thread::do_putllc`
+  (PUTLLC ~20,000/s, 8,300 of them with the writer lock that stops every PPU thread), two SPU compiler threads, and the
+  game's main, render, audio and path threads: more runnable threads than cores under FIFO scheduling. The busy
+  percentages of `threads` are not to be trusted in such a phase (7180% for one SPU thread: the monitor's own round was
+  late). Open: `sched-rr.txt` and Max SPURS Threads for this game.
+- **It installed its 3.3 GB again at every start.** After copying a file the game calls `sys_fs_utime` with the disc
+  file's time and compares sizes and times at the next start. `fs::utime` ended in a C library call the PS4's kernel does
+  not have (ENOSYS) and reported success. v02.71: libkernel's `utimes`, found with `sceKernelDlsym(0x2001, "utimes")`
+  (a plain call reaches the C library's function of that name); `file times: libkernel utimes found` in the boot trace.
 
 **`peek` on video memory killed the app (v02.70).** `peek 0xC0400000` - the display buffer - was a fault in the hook's
 thread: the RSX caches lock the pages of render targets in the normal mapping of guest memory, and only emulated threads
-get such a fault resolved. Fixed in the build tree for the next build: `peek` reads through the second mapping
-(`vm::g_sudo_addr`), which is never protected (what it shows there may be older than what the GPU holds). Until then:
-no `peek` at 0xC0000000-0xCFFFFFFF; `rsx-draw <n>` gives a draw's state.
+get such a fault resolved. v02.71: `peek` reads through the second mapping (`vm::g_sudo_addr`), which is never protected
+(what it shows there may be older than what the GPU holds).
 
-inFamous and the Devil May Cry 4 patch check: not yet run on v02.70.
+v02.70, the rest:
+
+- inFamous: `installing the game's package .../PKGDIR/PKG00/INSTALL.PKG (7 MiB) before it starts`, `installed` 0.33 s
+  later (its digital manual, NPUO70223), then the first PPU compile (~7 minutes) and the title screen ("Press the Start
+  Button" over the city) - with ~10,200 draws a frame at 1-2.4 fps while the SPU compilers were still at work, and the
+  same stalls as above. Not yet measured after the compile.
+- Devil May Cry 4 with the 90% speed patch switched off in `patch_config.yml`: `PAT: Applied patch` only for "Real-time
+  game speed"; first screen at 60 fps.
+- The hook client's `cmd` sends a command again when the connection drops before the reply: `boot-direct` booted twice
+  (harmless; the test scripts now send it over a plain socket).
+
+Not yet run on a console: v02.71.
 
 ## Which PS4 (v02.35+)
 

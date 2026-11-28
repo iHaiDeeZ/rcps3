@@ -133,21 +133,25 @@ index a30eef496..8b64be499 100644
  
  include(CheckCXXCompilerFlag)
 diff --git a/Utilities/File.cpp b/Utilities/File.cpp
-index e8c7ab6e9..b49fbf9b1 100644
+index e8c7ab6e9..2660ebedb 100644
 --- a/Utilities/File.cpp
 +++ b/Utilities/File.cpp
-@@ -168,6 +168,10 @@ static fs::error to_error(DWORD e)
+@@ -168,6 +168,14 @@ static fs::error to_error(DWORD e)
  #include <sys/syscall.h>
  #include <sys/sysmacros.h>
  #include <linux/fs.h>
 +#elif defined(__ORBIS__)
 +// PS4: FreeBSD kernel, no FreeBSD disk ioctls
 +#include <fstream>
++#include <atomic>
 +#include <sys/param.h>
++// libkernel (fs::utime); rpcs3/ps4/ps4_main.cpp
++extern "C" int sceKernelDlsym(int handle, const char* symbol, void** address);
++void ps4_trace(const char* fmt, ...);
  #else
  #include <fstream>
  #include <sys/disk.h>
-@@ -264,7 +268,7 @@ static u64 get_raw_device_size(int fd)
+@@ -264,7 +272,7 @@ static u64 get_raw_device_size(int fd)
  
  		return block_count * block_size;
  	}
@@ -156,7 +160,7 @@ index e8c7ab6e9..b49fbf9b1 100644
  	if (off_t media_size = 0; ::ioctl(fd, DIOCGMEDIASIZE, &media_size) == 0)
  	{
  		return static_cast<u64>(media_size);
-@@ -1351,7 +1355,7 @@ bool fs::get_optical_raw_device(const std::string& path, std::string* raw_device
+@@ -1351,7 +1359,7 @@ bool fs::get_optical_raw_device(const std::string& path, std::string* raw_device
  	}
  
  	return true;
@@ -165,21 +169,55 @@ index e8c7ab6e9..b49fbf9b1 100644
  	// Here the path points to a mounted optical disc or to a mounted disc image (e.g. attached with "hdiutil"/"mdconfig"),
  	// so retrieve the device backing the filesystem it belongs to
  	struct ::stat file_info;
-@@ -1884,6 +1888,13 @@ bool fs::utime(const std::string& path, s64 atime, s64 mtime)
+@@ -1884,6 +1892,47 @@ bool fs::utime(const std::string& path, s64 atime, s64 mtime)
  
  	if (::utime(path.c_str(), &buf) != 0)
  	{
 +#ifdef __ORBIS__
-+		// PS4: no utime system call for applications (ENOSYS); timestamps are only kept for show
++		// PS4: the C library's utime ends in a system call this kernel does not have (ENOSYS). libkernel has utimes
++		// (v02.71): found by name, because a plain call reaches the C library's function of that name - the same dead
++		// end. Grand Theft Auto IV stamps every file it installs with the disc file's time and compares them at the
++		// next start: with the times never set it installed its 3.3 GB again at every start (v02.70)
 +		if (errno == ENOSYS)
 +		{
++			struct ps4_timeval
++			{
++				s64 sec;
++				s64 usec;
++			};
++
++			using utimes_t = int (*)(const char*, const ps4_timeval*);
++
++			static const utimes_t s_utimes = []() -> utimes_t
++			{
++				void* address = nullptr;
++				const int error = sceKernelDlsym(0x2001, "utimes", &address); // 0x2001: libkernel
++				ps4_trace("file times: libkernel utimes %s (0x%x)", !error && address ? "found" : "not found", error);
++				return !error ? reinterpret_cast<utimes_t>(address) : nullptr;
++			}();
++
++			if (s_utimes)
++			{
++				const ps4_timeval times[2]{{atime, 0}, {mtime, 0}};
++
++				if (s_utimes(path.c_str(), times) != 0)
++				{
++					static std::atomic<bool> s_said{false};
++					if (!s_said.exchange(true))
++					{
++						ps4_trace("file times: utimes failed for %s (said once; times stay as they are)", path.c_str());
++					}
++				}
++			}
++
++			// as before: the caller is not told when a time could not be set
 +			return true;
 +		}
 +#endif
  		g_tls_error = to_error(errno);
  		return false;
  	}
-@@ -2372,10 +2383,12 @@ bool fs::dir::open(const std::string& path)
+@@ -2372,10 +2421,12 @@ bool fs::dir::open(const std::string& path)
  	class unix_dir final : public dir_base
  	{
  		::DIR* m_dd;
@@ -193,7 +231,7 @@ index e8c7ab6e9..b49fbf9b1 100644
  		{
  		}
  
-@@ -2398,7 +2411,12 @@ bool fs::dir::open(const std::string& path)
+@@ -2398,7 +2449,12 @@ bool fs::dir::open(const std::string& path)
  
  			struct ::stat file_info;
  
@@ -206,7 +244,7 @@ index e8c7ab6e9..b49fbf9b1 100644
  			{
  				//failed metadata (broken symlink?), ignore and skip to next file
  				return read(info);
-@@ -2424,7 +2442,7 @@ bool fs::dir::open(const std::string& path)
+@@ -2424,7 +2480,7 @@ bool fs::dir::open(const std::string& path)
  		}
  	};
  
@@ -215,7 +253,7 @@ index e8c7ab6e9..b49fbf9b1 100644
  #endif
  
  	return true;
-@@ -2445,6 +2463,9 @@ std::string fs::get_executable_path()
+@@ -2445,6 +2501,9 @@ std::string fs::get_executable_path()
  {
  #ifdef ANDROID
  	return g_android_executable_dir + "/dummy-rpcs3.apk";
@@ -225,7 +263,7 @@ index e8c7ab6e9..b49fbf9b1 100644
  #else
  	// Use magic static
  	static const std::string s_exe_path = []
-@@ -2519,6 +2540,15 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
+@@ -2519,6 +2578,15 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
  {
  #ifdef ANDROID
  	return g_android_config_dir;
@@ -241,7 +279,7 @@ index e8c7ab6e9..b49fbf9b1 100644
  #else
  	// Use magic static
  	static const std::string s_dir = []
-@@ -2617,6 +2647,14 @@ const std::string& fs::get_cache_dir()
+@@ -2617,6 +2685,14 @@ const std::string& fs::get_cache_dir()
  {
  #ifdef ANDROID
  	return g_android_cache_dir;
@@ -11185,7 +11223,7 @@ index 0f387462b..ee1bc117e 100644
 +	PS4_DRAW_ONLY(ps4_draw_tail);
  }
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..70d6fa02e 100644
+index 929b70d9c..950d2c1a5 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 @@ -26,6 +26,14 @@
@@ -11203,8 +11241,23 @@ index 929b70d9c..70d6fa02e 100644
  namespace vk
  {
  	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
-@@ -792,6 +800,10 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
+@@ -790,8 +798,25 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
+ 		// I'm avoiding an explicit checkbox for this until I figure out why host labels don't fix all problems with passthrough.
+ 		backend_config.supports_passthrough_dma = false;
  	}
++
++	// PS4 port (rpcs3, v02.71): conditional rendering emulated in the vertex shader ("Relaxed ZCULL Sync" on a device
++	// without VK_EXT_conditional_rendering - the PS4's GPU). Every vertex program then reads a predicate word and
++	// throws its vertex away when the word is 0; with no conditional rendering in force the word bound is CR+4 of
++	// m_cond_render_buffer, all ones. That buffer was only made when a game first used conditional rendering: until
++	// then load_program_env bound a scratch buffer and read 4 bytes past what it had asked for - zeros here, so every
++	// draw was thrown away. Grand Theft Auto IV (the config database turns the setting on for it, v02.70) and God of
++	// War (v01.28: why the PS4 defaults turned the setting off) ran without a picture. Made here, in the first
++	// command buffer, outside any render pass
++	if (vk::emulate_conditional_rendering())
++	{
++		create_cond_render_buffer();
++	}
  }
  
 +#ifdef __ORBIS__
@@ -11214,7 +11267,7 @@ index 929b70d9c..70d6fa02e 100644
  VKGSRender::~VKGSRender()
  {
  	// Force-release ZCULL-ctrl since it is a pointer to self.
-@@ -866,6 +878,9 @@ VKGSRender::~VKGSRender()
+@@ -866,6 +891,9 @@ VKGSRender::~VKGSRender()
  	m_frame_context_storage.clear();
  
  	// Textures
@@ -11224,7 +11277,7 @@ index 929b70d9c..70d6fa02e 100644
  	m_rtts.destroy();
  	m_texture_cache.destroy();
  
-@@ -1029,6 +1044,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
+@@ -1029,6 +1057,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
  {
  	ensure(!vk::is_uninterruptible() && rsx::get_current_renderer()->is_current_thread());
  
@@ -11237,7 +11290,7 @@ index 929b70d9c..70d6fa02e 100644
  	bool texture_cache_relieved = false;
  	if (severity >= rsx::problem_severity::fatal)
  	{
-@@ -1891,7 +1912,9 @@ bool VKGSRender::load_program()
+@@ -1891,7 +1925,9 @@ bool VKGSRender::load_program()
  	{
  		vk::enter_uninterruptible();
  
@@ -11247,7 +11300,7 @@ index 929b70d9c..70d6fa02e 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
-@@ -2069,6 +2092,8 @@ void VKGSRender::load_program_env()
+@@ -2069,6 +2105,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -11256,7 +11309,7 @@ index 929b70d9c..70d6fa02e 100644
  	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
  	{
  		// Fragment constants
-@@ -2087,6 +2112,8 @@ void VKGSRender::load_program_env()
+@@ -2087,6 +2125,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -11265,7 +11318,7 @@ index 929b70d9c..70d6fa02e 100644
  	if (update_fragment_env)
  	{
  		m_fragment_env_dynamic_offset = m_fragment_env_ring_info.static_alloc<32>();
-@@ -2162,6 +2189,8 @@ void VKGSRender::load_program_env()
+@@ -2162,6 +2202,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -11274,7 +11327,7 @@ index 929b70d9c..70d6fa02e 100644
  	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
  	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
  	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
-@@ -2382,6 +2411,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
+@@ -2382,6 +2424,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
  	prepare_rtts(context);
  }
  
@@ -11285,7 +11338,7 @@ index 929b70d9c..70d6fa02e 100644
  void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore, VkPipelineStageFlags pipeline_stage_flags)
  {
  	ensure(!m_queue_status.test_and_set(flush_queue_state::flushing));
-@@ -2391,7 +2424,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
+@@ -2391,7 +2437,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
  
  	// Workaround for deadlock occuring during RSX offloader fault
  	// TODO: Restructure command submission infrastructure to avoid this condition
@@ -11303,7 +11356,7 @@ index 929b70d9c..70d6fa02e 100644
  	const VkBool32 force_flush = !sync_success;
  
  	if (vk::test_status_interrupt(vk::heap_dirty))
-@@ -2725,6 +2768,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+@@ -2725,6 +2781,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
  		free(packet);
  		break;
  	}
@@ -11329,11 +11382,80 @@ index 929b70d9c..70d6fa02e 100644
  	default:
  		rsx::thread::renderctl(request_code, args);
  	}
+@@ -2874,6 +2949,32 @@ void VKGSRender::emergency_query_cleanup(vk::command_buffer* commands)
+ 	}
+ }
+ 
++// PS4 port (rpcs3, v02.71): the buffer's making, out of begin_conditional_rendering - it is also needed before any game
++// uses conditional rendering (see the end of the constructor)
++void VKGSRender::create_cond_render_buffer()
++{
++	auto& memory_props = m_device->get_memory_mapping();
++	auto usage_flags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++
++	if (m_device->get_conditional_render_support())
++	{
++		usage_flags |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
++	}
++
++	m_cond_render_buffer = std::make_unique<vk::buffer>(
++		*m_device, 8,
++		memory_props.device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++		usage_flags, 0, VMM_ALLOCATION_POOL_UNDEFINED);
++
++	// Fill CR+4 with all-ones. Instead of dynamic flags, just bind the all-ones word to disable CR
++	vkCmdFillBuffer(*m_current_command_buffer, m_cond_render_buffer->value, 4, 4, 0xFFFFFFFFu);
++
++	// Ensure the all-ones mask is written before next VS invocation
++	vk::insert_buffer_memory_barrier(*m_current_command_buffer, m_cond_render_buffer->value, 4, 4,
++		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
++		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++}
++
+ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occlusion_query_info*>& sources)
+ {
+ 	ensure(!sources.empty());
+@@ -2904,26 +3005,7 @@ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occ
+ 	// Time to aggregate
+ 	if (!m_cond_render_buffer)
+ 	{
+-		auto& memory_props = m_device->get_memory_mapping();
+-		auto usage_flags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+-
+-		if (m_device->get_conditional_render_support())
+-		{
+-			usage_flags |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+-		}
+-
+-		m_cond_render_buffer = std::make_unique<vk::buffer>(
+-			*m_device, 8,
+-			memory_props.device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+-			usage_flags, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+-
+-		// Fill CR+4 with all-ones. Instead of dynamic flags, just bind the all-ones word to disable CR
+-		vkCmdFillBuffer(*m_current_command_buffer, m_cond_render_buffer->value, 4, 4, 0xFFFFFFFFu);
+-
+-		// Ensure the all-ones mask is written before next VS invocation
+-		vk::insert_buffer_memory_barrier(*m_current_command_buffer, m_cond_render_buffer->value, 4, 4,
+-			VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+-			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++		create_cond_render_buffer();
+ 	}
+ 
+ 	VkPipelineStageFlags dst_stage;
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.h b/rpcs3/Emu/RSX/VK/VKGSRender.h
-index 6b7ea5af1..52d093a01 100644
+index 6b7ea5af1..44fc9ecc6 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.h
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.h
-@@ -97,6 +97,15 @@ private:
+@@ -71,6 +71,7 @@ private:
+ 
+ 	std::unique_ptr<vk::buffer> m_cond_render_buffer;
+ 	u64 m_cond_render_sync_tag = 0;
++	void create_cond_render_buffer(); // PS4 port (rpcs3, v02.71): also made at start when conditional rendering is emulated
+ 
+ 	shared_mutex m_sampler_mutex;
+ 	atomic_t<bool> m_samplers_dirty = { true };
+@@ -97,6 +98,15 @@ private:
  	std::unique_ptr<vk::swapchain_base> m_swapchain;
  	vk::instance m_instance;
  	vk::render_device *m_device;
