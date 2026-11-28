@@ -744,3 +744,26 @@ and v02.74). RPCS3.log: `The game did not react to the exit request in time. Ter
 threads have been stopped`, and 270 ms later `Segfault reading location 0` at elf 0xf1aa8d =
 `radv_amdgpu_cs_finalize` <- `radv_amdgpu_cs_grow` <- `radv_CmdDraw` (a draw while the emulation is being torn
 down). Not reproduced, cause not found; whether the threads' demotion before `quit` (v02.73) plays a part is open.
+
+## Survey of the games on the console (v02.75, base PS4, 2026-11-29)
+
+Automatic: each game booted, six minutes, Start and Cross pressed in turn from 80 s on, a sample every 10 s (frame
+rate, draws a frame, GPU busy, SPU writer locks, the busiest threads). Blind presses reach a game's menus at best -
+only Sonic the Hedgehog got into the game itself. Scratch script: survey75.py.
+
+| game | where it got | frames/s | draws | GPU | what is busy | limit |
+|---|---|---|---|---|---|---|
+| Sonic the Hedgehog (BLUS30008) | in the game (town, pause menu) | 28 | 1065 | 33% | rsx::thread 92%, main 27-66% | the RSX thread |
+| Tekken Tag Tournament 2 | attract fights and menus | 35-41 in a fight (112-459 draws), 50-54 in the menu (352) | | 16-20% | main thread 80%, five SPURS kernels 61-63%, rsx 5x% | the game's main thread |
+| Dante's Inferno | the story text screens | 60 | 260 | 25% | four `ears_job` SPU threads 81%, rsx 73% | none there (full speed) |
+| inFamous | black screen with the title's scene behind it | 2.2-3.8 | 10,200 | 3-5% | main thread 67-76%, six SPURS kernels 50% (73-80% at the heaviest) | not found: neither the RSX thread nor the GPU is full |
+| Devil May Cry 4 | logos, title (60 fps, 2-3 draws); at 190 s the process started again and compiled PPU modules to the end | | | | | not reached |
+| Metal Gear Solid 4 | "NOW LOADING", PPU modules compiling all six minutes; `vm: reserved 768 MiB` again and again | 38 | 22 -> 4 | 2% | `MGS4_MAIN` SPU 99%, seven compile workers | not reached |
+| Prince of Persia: The Forgotten Sands | "Corrupt Game Data" screen (the same on v02.69) | 30 | 10 | 8% | | does not start |
+| Sonic's Ultimate Genesis Collection | **freezes 40 s after the start** (0 frames/s, 252 draws, black) | | | | | see below |
+
+**Sonic's Ultimate Genesis Collection freezes with Accurate SPU Reservations off** - v02.75's new default. Twice
+with the default (with and without button presses); with `Accurate SPU Reservations: true` in its custom config it
+goes on to its menus at 60 fps (6,067 SPU writer locks a second, 1,209 failed PUTLLC a second). So the port's lighter
+store path is not safe for every game. The console's `config_BLUS30259.yml` now has that line (the original two lines
+are kept in the scratchpad as cfg30259.orig). Open: the cause in the light path, and whether the default stays.
