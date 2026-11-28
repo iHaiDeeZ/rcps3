@@ -46,6 +46,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `probe [s] [us] [all]` | what the RSX thread, the PPU threads and the SPU threads do at the same moments, sampled on the console at a high priority every ~us (default 10 s, 1000 us, jittered; `all` = every PPU thread, else the ones a frame may wait on) -> `/data/rpcs3/probe.txt`; read it with `tools/probe.py` (v02.59+). From v02.60 it also logs every PPU thread lv2 wakes: who woke it and from which object |
 | `peek <addr> [bytes]` | guest memory as big-endian words (default 256 bytes), e.g. the code a thread waits in (v02.60+) |
 | `peek-spu <id> <addr> [bytes]` | an SPU thread's local storage as big-endian words (id as `spu` prints it; v02.66+): the code an SPU loops in. `peek` cannot show it, local storage is not readable guest memory |
+| `heap` | every heap now (v02.67+): bytes in use, the largest block the main heap and each overflow heap can still give (found by trying), the thread arenas and compiler arenas carved out of the main heap, the largest free direct block; v02.68 adds what the idle compiler arenas can give |
 | `repeat on\|off` | draw-stream repeat statistics, an "rsx repeat:" line every 5 s while on (v02.62+): per draw, whether its register writes, its vertex and index data and its fragment program's code are the same as the same draw of the frame before. Costs fps while on (it hashes all vertex data on the RSX thread) |
 
 PS4 optimization switches added in v02.37 (`opt <name> on|off`, `ab <name>`): `fifo-fast-read` (a
@@ -382,6 +383,47 @@ threads - 3,500-5,000 a second in levels, 11,000 in a 39 fps scene, 100,000-215,
 title (its one SPURS kernel runs three GETLLAR/PUTLLC pairs per scheduling pass, ~50,000 passes a second
 when idle). Not yet measured properly: the one live A/B ran while the user was playing (38-40 fps either
 way, scene not fixed), so it says nothing.
+
+## Devil May Cry 4, continued: the heap, and why the mask fallback never worked (v02.67, v02.68)
+
+v02.66 crashed 20 s into Mission 2's opening cutscene: `heaps full: overflow heap 1 ... 512 MiB`, 8 ms later `no direct
+memory to spare for another overflow heap`, then `malloc(50008) failed` in the main thread's log call. v02.67 added the
+means to see why (the overflow and failure lines name the thread, the request and its caller and say what every heap can
+still give; a failed allocation also prints the live allocation sites; `logStack` covers the whole text, not its first
+16 MiB; hook `heap`). What it showed on the same path:
+
+- No memory hog. The 1 GiB main heap can give no block larger than 4 MiB from the game's first screen on, 4 KiB in the
+  level, at 574-634 MiB "in use": the 24 thread arenas (10 MiB each) and the 7 compiler arenas (32 MiB each, idle once the
+  boot's SPU compile is done) are carved out of it. Overflow heaps were mapped for a 235 KB request of the video decoder
+  and a 26 KB one of the RSX thread and held 20 MiB.
+- So in the crash the main thread's own 50 KB request mapped overflow heap 1 and that new heap could not serve it.
+  dlmalloc's `create_mspace_with_base` ignores a failed lock creation, after which every allocation from the mspace fails
+  silently; whether that is what happened is not proven (the run with diagnostics got a working 384 MiB heap).
+
+v02.68: a request the main heap can't serve goes to an idle compiler arena before an overflow heap is mapped; a new
+overflow heap or arena must pass a first allocation (its lock is tested and made again, a heap that still fails is given
+back); the first overflow heap is 256 MiB (the 512 left the game ~200 MiB of direct memory).
+
+The forced-failure test (`/data/rpcs3/spu-spec-failtest.txt`, v02.67) showed the v02.66 hand-over fail for every program:
+`could NOT be built again`. Cause: an SPU thread's recompiler (`spu->jit`) is the quick one, `spu_fast`, and its
+`compile()` returns the function a program already has - the LLVM builds are made by the background `SPUW.` workers. That
+is also why the old fallback only ever analysed. v02.68 builds the plain version with an LLVM recompiler made for it.
+
+Measured on v02.67 (base PS4):
+
+- `Accurate SPU Reservations` off vs on in the paused level (100,000 SPU writer locks a second): main thread 28.5% vs
+  28.6% busy, the SPURS kernel 73.5% both. Not a lever; the status line's "each stops every running PPU thread"
+  overstates what a writer lock costs them.
+- Mission 2 plaza, ~240-300 draws: 46-50 fps, main thread 79-80% busy and the limit. Its profile is flat: 46% recompiled
+  game code with no function above 0.7%, 28% waiting, ~5% emulation (`ppu_lwarx`, `ppu_stwcx`, event queues).
+- Audio: with the masks compiled in the `_Multistream SPU` thread keeps real time in menus (1875 blocks per 10 s) but
+  not in levels (1623-1627; cellAudio slows the sound to 0.80x). The thread is 99% busy with real work: 85.7% recompiled
+  SPU code (0x000f8 14.5%, 0x091e0 13.0%, 0x004f0 11.1%, 0x07b48 8.6%), `do_dma_transfer` 11.8%.
+
+Prince of Persia: The Forgotten Sands (first start: ~10 minutes of PPU compiling) has the same `_Multistream SPU` thread
+at 99%, and at its logos the RSX thread is 90% busy doing nothing: `probe` shows 94% of each frame in `wait semaphore
+label 67` - `semaphore_acquire` spins there (no UMWAIT/MWAITX on this CPU). `/data/rpcs3/rsx-idle-sleep.txt` only covers
+the FIFO-empty wait.
 
 ## Which PS4 (v02.35+)
 
