@@ -1530,14 +1530,44 @@ at the position in brackets).
   there (the sound's SPU thread is 8% less busy with it at equal work) but its size is not pinned down by one Safe
   start.
 
-**v02.89** (built 2026-11-30, on both consoles, not yet run): the reader's history at the jump itself. A jump to
+**v02.89** (built 2026-11-30; on the console the same day, below): the reader's history at the jump itself. A jump to
 below 0x1000 - commands begin at 0x1000, libgcm keeps the first 4 KiB for itself - prints before it is taken (six
 times a run at most): `rsx fifo jump: at 0x.. the word 0x.. sends the reader to 0x.., below the first command | GET,
 PUT now, PUT when the copy was made N us ago | copy 0x.. + n (the position is / is not in it), N of its M words
 differ from memory now (the first at 0x..) | return address, mode, the fast path's last stop`, then 24 words before
 the jump and 7 after it twice - `the copy from 0x..:` as the atomic fetch has them and `memory from 0x..:` as they
-are now, the jump's word in brackets - and the last 100 records of the history, which holds 1,024 now. To do: the
-same path with `opt fifo-fast-atomic on` once more.
+are now, the jump's word in brackets - and the last 100 records of the history, which holds 1,024 now.
+
+**v02.89 on the console: the cause** (2026-11-30, the same path, `opt fifo-fast-atomic on`; the jump 20 s into the
+game scene this time, and the game went on after the one error):
+
+    rsx fifo jump: at 0x1b8034 the word 0x00000001 sends the reader to 0x0, below the first command | GET 0x1b8400,
+      PUT 0x20e738 now, 0x20e738 when the copy was made 24 us ago | copy 0x1b8000 + 1024 (the position is in it), 0 of
+      its 256 words differ from memory now | return address 0x3, mode 1, the fast path's last stop 8
+    the copy from 0x1b7fd4: ... 00082184 66626660 feed0001 0020230c 00000020 000d4490 00000000 00000000 00000800
+      00000001 00000101 00000000 0004e944 [00000001] 00040060 56616661 00040064 00000030 0004006c 00000000 ...
+    history: ... f1b7fac:00041d70 J1b7fb4:201b8000>1b8000 f1b8000:00082184 f1b800c:0020230c f1b8030:0004e944
+
+Not a stale copy (it is word for word what memory holds), not behind PUT's back (the reader was 350 KiB behind it):
+the word at 0x1b8034 is the **argument** of the packet at 0x1b8030, `0004e944` - the GCM driver's flip queue
+(0xE944, `gcm::queue_flip`, one argument: the display buffer), which the history shows the fast path took (`f`).
+That handler ends the frame; `flattening_helper::evaluate_performance` turns RPCS3's FIFO flattener on after a frame
+of more than 2,000 draws; and the fast path, finding the flattener on after a handler, stopped to let the normal
+path go on - **with the FIFO position still on the packet's last argument**. The normal path steps past an argument
+only when more are to come (`read_unsafe`); with none left it read a command at that position: the flip's buffer
+number. Buffer 0 is a NOP and nobody noticed; buffer 1 is a jump to offset 0, through libgcm's init routine to its
+RET with no call made. Hence every time the draws crossed 2,000 (the world streaming in, a cutscene's heavier shot,
+the overlays' forced flips with the home menu up), on roughly every other such frame, and never without the fast
+path. The fault has been in the fast path since v02.42 (Fast mode as well; Tekken 6 stays under 2,000 draws); v02.84
+put that path into every Atomic game.
+
+**v02.90** (built 2026-11-30, on both consoles, not yet run): **`fifo-fast-end`** (switch bit 48, on;
+`/data/rpcs3/no-fifo-fast-end.txt` is v02.89's way) - the fast path puts the position past the packet's last
+argument before it stops for the flattener or a frame capture, and the trace counts the case (`rsx fifo: the
+flattener (or a frame capture) came on in the handler of a packet's last argument (0x.., command 0x.., argument 0x..):
+the fast path ends the packet before the normal path takes over - N times so far`). `fifo-fast-atomic` is on by
+default again; the base PS4 still has my `/data/rpcs3/no-fifo-fast-atomic.txt` until two starts of the path above
+with `opt fifo-fast-atomic on` have shown that line and no error.
 
 **SPU Block Size Mega is the base PS4's default** (the user's decision, 2026-11-29): `cfg Core/SPU Block Size = Mega`
 and `cfg-save` at the game list. It holds for every game whose database entry or own config names no block size - of

@@ -9878,7 +9878,7 @@ index c33f73b7a..f18fafd1e 100644
  	{
  		glslang::InitializeProcess();
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..0de33c164 100644
+index bc04cb611..a27ca662f 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -10778,7 +10778,7 @@ index bc04cb611..0de33c164 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1515,1211 @@ namespace rsx
+@@ -930,6 +1515,1237 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -11097,6 +11097,32 @@ index bc04cb611..0de33c164 100644
 +
 +					if (capture_current_frame || m_flattener.is_enabled()) [[unlikely]]
 +					{
++						// v02.90 ("fifo-fast-end", switch bit 48): the normal path takes over from here. With arguments left
++						// it goes on with them - read_unsafe() steps to the next one. With none left the packet is done,
++						// and the position has to stand past its last argument, as read_unsafe() leaves it; it stood on
++						// that argument (v02.42 to v02.89), and the next read took the argument for a command.
++						// Grand Theft Auto IV, caught by v02.89's history: `f 1b8030:0004e944` - the flip (GCM driver
++						// queue, one argument: the display buffer) by the fast path; its handler ends the frame, a frame
++						// of more than 2,000 draws turns the FIFO flattener on, and then `at 0x1b8034 the word 0x00000001
++						// sends the reader to 0x0`: buffer 1 read as a jump to offset 0 (buffer 0 is a NOP and nobody
++						// noticed), into libgcm's init routine and its RET with no call made - "RET found without
++						// corresponding CALL", and a dead FIFO when RPCS3's recovery did not take. With the fast path
++						// for Atomic on by default (v02.84) every game above 2,000 draws a frame could meet it
++						if (i >= count && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 65536u))
++						{
++							f.m_fifo_pos = pos + bytes;
++							f.m_remaining_commands = 0;
++
++							static u32 s_times = 0;
++
++							if (const u32 times = ++s_times; !(times & (times - 1)))
++							{
++								// (the 1st, 2nd, 4th, 8th ... time)
++								ps4_trace("rsx fifo: the flattener (or a frame capture) came on in the handler of a packet's last argument (0x%x, command 0x%08x, argument 0x%x): "
++									"the fast path ends the packet before the normal path takes over - %u times so far", pos, cmd, value, times);
++							}
++						}
++
 +						stop = true;
 +						break;
 +					}
@@ -20887,10 +20913,10 @@ index 000000000..80c8374bf
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..58ffac77e
+index 000000000..fb3723bc0
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3324 @@
+@@ -0,0 +1,3323 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21364,7 +21390,8 @@ index 000000000..58ffac77e
 +	{"fifo-fast-call", 1099511627776ull, "RSX FIFO fast path inside a subroutine (CALL ... RETURN): stops only where the position is PUT, as the normal path does, instead of at every packet (inFamous keeps a frame in call lists). The fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"spu-obj-cache", 2199023255552ull, "the machine code LLVM makes for an SPU program is kept on disk under the hash of the program's IR and loaded at the next start instead of generated again: the 20-200 s of SPU compiling at every game start are mostly that. spu-obj-<block size>-ps4-v1.pack next to the game's SPU cache (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
-+	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. inFamous +2.4%, Tekken 6 +1.5 to +2.5% with Atomic; on by default from v02.84 to v02.87, STARTS OFF again from v02.88 (/data/rpcs3/yes-fifo-fast-atomic.txt or opt fifo-fast-atomic on): with it Grand Theft Auto IV's reader ends up in libgcm's init routine with no call made (RET found without corresponding CALL), cause not found yet (RSXFIFO.cpp)"},
++	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. inFamous +2.4%, Tekken 6 +1.5 to +2.5% with Atomic; on by default from v02.84 (it started off in v02.88 and v02.89, while the fault that fifo-fast-end mends was looked for) (RSXFIFO.cpp)"},
++	{"fifo-fast-end", 281474976710656ull, "RSX FIFO fast path: when a handler turns the FIFO flattener on or starts a frame capture at a packet's last argument, the position is put past that argument before the normal path takes over. Off = v02.42 to v02.89: it stayed on the argument and the next read took it for a command - Grand Theft Auto IV's flip (one argument, the display buffer) ends a frame of more than 2,000 draws, the flattener comes on, and buffer 1 was read as a jump to offset 0 (RET found without corresponding CALL, Dead FIFO commands queue state). The trace counts the case: \"rsx fifo: the flattener (or a frame capture) came on ...\" (RSXFIFO.cpp)"},
 +	{"fifo-arg-wait", 140737488355328ull, "RSX FIFO, RSX FIFO Fetch Accuracy: Atomic (the default): a packet whose first argument is not written yet (the game's PUT right after its header) waits for it with the position and the register one step before it, as the reader's next step expects. Off = upstream: the argument is skipped and one word too many is taken, after which arguments are read as commands (Grand Theft Auto IV: \"RET found without corresponding CALL\" and \"Dead FIFO commands queue state\" every ten minutes or so on v02.84-v02.86). The trace counts it: \"rsx fifo: PUT right after a packet's header\" (RSXFIFO.cpp)"},
 +	{"jit-free-objects", 70368744177664ull, "the file image of an object the JIT loaded from a cache (a game's PPU modules, stored SPU programs) is freed once it is linked: MCJIT keeps every image for the life of its engine though its sections were copied out at load - hundreds of MiB of heap in a game with much code (Sonic the Hedgehog ~470 MiB, Tekken 6 ~180 MiB). On from v02.86 (v02.85 with the yes- file: Sonic the Hedgehog got through the scene it died in with 382 MiB of direct memory left; Tekken 6 433 against 616 MiB of heap) (Utilities/JITLLVM.cpp)"},
 +	{"spu-obj-early", 35184372088832ull, "spu-obj-cache finds a program's stored object before LLVM's passes run, by the hash of the IR as translated (and of this build and its passes); which IR that becomes in the passes is remembered in spu-obj-<block size>-ps4-v1.alias. No passes, no verification and no second hash for a program whose object is on disk: they were most of what a start with every object on disk still took (Tekken 6, v02.81: 26 s of 45 s thread time) (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
@@ -23952,12 +23979,10 @@ index 000000000..58ffac77e
 +	// the start or the hook's "opt <name> on"
 +	for (const auto& opt : c_ps4_rsx_opts)
 +	{
-+		// v02.88: fifo-fast-atomic again (on by default from v02.84 to v02.87). With it Grand Theft Auto IV's reader ends
-+		// up in libgcm's init routine at the start of the command buffer with no call made ("RET found without
-+		// corresponding CALL", at the same second of the same path on v02.86 and v02.87: dead FIFO on the one, a
-+		// recovery on the other) and without it it does not; where it goes wrong is not found yet (the reader's
-+		// history, RSXFIFO.cpp, is there to show it)
-+		if (std::string_view(opt.name) == "fifo-fast-atomic" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
++		// (v02.88 and v02.89: fifo-fast-atomic started off again - Grand Theft Auto IV's dead FIFO came with it. The
++		// fault was the fast path's own, in either mode, since v02.42; v02.90's fifo-fast-end puts it right, and the
++		// path for Atomic is on by default again)
++		if (std::string_view(opt.name) == "(none at present)" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
 +		{
 +			s_ps4_opt_user_off |= opt.bit;
 +			ps4_trace("opt: %s off (new, starts off: yes-%s.txt or \"opt %s on\" switches it on)", opt.name, opt.name, opt.name);
