@@ -20446,10 +20446,10 @@ index 000000000..80c8374bf
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..736f4a94f
+index 000000000..0b7639354
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3308 @@
+@@ -0,0 +1,3302 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -20924,7 +20924,7 @@ index 000000000..736f4a94f
 +	{"spu-obj-cache", 2199023255552ull, "the machine code LLVM makes for an SPU program is kept on disk under the hash of the program's IR and loaded at the next start instead of generated again: the 20-200 s of SPU compiling at every game start are mostly that. spu-obj-<block size>-ps4-v1.pack next to the game's SPU cache (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. On from v02.84 (inFamous +2.4%, Tekken 6 +1.5 to +2.5% with Atomic) (RSXFIFO.cpp)"},
-+	{"jit-free-objects", 70368744177664ull, "the file image of an object the JIT loaded from a cache (a game's PPU modules, stored SPU programs) is freed once it is linked: MCJIT keeps every image for the life of its engine though its sections were copied out at load - hundreds of MiB of heap in a game with much code (Sonic the Hedgehog ~470 MiB, Tekken 6 ~180 MiB). STARTS OFF until it has been run on a console: /data/rpcs3/yes-jit-free-objects.txt at the start (Utilities/JITLLVM.cpp)"},
++	{"jit-free-objects", 70368744177664ull, "the file image of an object the JIT loaded from a cache (a game's PPU modules, stored SPU programs) is freed once it is linked: MCJIT keeps every image for the life of its engine though its sections were copied out at load - hundreds of MiB of heap in a game with much code (Sonic the Hedgehog ~470 MiB, Tekken 6 ~180 MiB). On from v02.86 (v02.85 with the yes- file: Sonic the Hedgehog got through the scene it died in with 382 MiB of direct memory left; Tekken 6 433 against 616 MiB of heap) (Utilities/JITLLVM.cpp)"},
 +	{"spu-obj-early", 35184372088832ull, "spu-obj-cache finds a program's stored object before LLVM's passes run, by the hash of the IR as translated (and of this build and its passes); which IR that becomes in the passes is remembered in spu-obj-<block size>-ps4-v1.alias. No passes, no verification and no second hash for a program whose object is on disk: they were most of what a start with every object on disk still took (Tekken 6, v02.81: 26 s of 45 s thread time) (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"spv-cache", 17592186044416ull, "the SPIR-V glslang makes from a shader's GLSL text is kept on disk per game under the hash of the text and read back at the next start instead of compiled again: most of \"Preloading cached shaders\" is that compile (Tekken 6, v02.81: 16.6 s with seven threads for 1,682 pipelines). <cache>/vulkan/<title ID>-spv-v1.pack (Emu/RSX/Program/SPIRVCommon.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
@@ -23494,7 +23494,7 @@ index 000000000..736f4a94f
 +	// the start or the hook's "opt <name> on"
 +	for (const auto& opt : c_ps4_rsx_opts)
 +	{
-+		if (std::string_view(opt.name) == "jit-free-objects" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
++		if (std::string_view(opt.name) == "(none at present)" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
 +		{
 +			s_ps4_opt_user_off |= opt.bit;
 +			ps4_trace("opt: %s off (new, starts off: yes-%s.txt or \"opt %s on\" switches it on)", opt.name, opt.name, opt.name);
@@ -23503,15 +23503,9 @@ index 000000000..736f4a94f
 +
 +	ps4_opts_apply();
 +
-+	// v02.85: may the app use the eighth core? One "cores:" line a second after the start (a thread of its own counts
-+	// for 150 ms on core 5 and, if it is let, on core 7)
-+	std::thread([]
-+	{
-+		std::this_thread::sleep_for(std::chrono::seconds(1));
-+		char line[640];
-+		ps4_core7_probe(line, sizeof(line));
-+		ps4_trace("%s", line);
-+	}).detach();
++	// (v02.85 asked here whether the app may use the eighth core: no - scePthreadSetaffinity 0x80020001 and the
++	// kernel's cpuset_setaffinity errno 1, operation not permitted, for mask 80 and ff alike. The hook's "cores test"
++	// still asks)
 +
 +	// /data/rpcs3/mesa-env.txt: "NAME=value" lines put in the environment before Vulkan starts - Mesa/RADV
 +	// options (RADV_DEBUG=nofastclears: no fast-clear eliminate passes recorded when render targets are

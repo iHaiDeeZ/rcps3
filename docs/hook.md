@@ -1310,7 +1310,7 @@ compiles the shaders once (`spv-cache` is new) and runs LLVM's passes once (the 
     the `yes-` file, then Tekken 6, inFamous and Sonic the Hedgehog - `heap` at 90 s, the picture, a few minutes of
     play; then on by default.
 
-**v02.85** (built 2026-11-29, on both consoles, not yet run; it carries v02.84, which was never installed):
+**v02.85** (built 2026-11-29; it carries v02.84, which was never installed; on the console the same day, below):
 
 - **The eighth core - a probe.** The app's threads run on cores 0-6 (`kAppCores` 0x7f in `port/ps4_runtime.cpp`: six
   of the app's own and the seventh, which it shares with the system); the eighth is the system's. Every game here is
@@ -1330,6 +1330,44 @@ compiles the shaders once (`spv-cache` is new) and runs LLVM's passes once (the 
   the affinity files' `& 0x7f`. What it may cost: the system's own threads live on that core (Share recording, the
   network, the shell) - which of the emulator's threads go there, and at which priority, is to be decided by
   measurement.
+
+**v02.85 on the console** (base PS4, 2026-11-29):
+
+- **The eighth core is not to be had.** `cores: the eighth core (mask 80) - scePthreadSetaffinity 0x80020001, the
+  kernel's cpuset_setaffinity 1; it did not get there | all eight (mask ff): 0x80020001, 1 | the thread's mask before
+  0x7f, after 0x20`: both calls answer "operation not permitted" for the core alone and for all eight. The system
+  keeps that core to itself; the app stays on its seven. Not pursued further.
+- **`jit-free-objects`** switched on with `/data/rpcs3/yes-jit-free-objects.txt` (a test file, removed again):
+
+| game | heap in use | largest free block of direct memory | images freed |
+|---|---|---|---|
+| Tekken 6, 70-85 s after the start | 433 MiB (v02.83: 616) | 1,316 MiB (1,318) | 84 MiB, 71 files, at 12 s |
+| Tekken 6, a Practice fight | 449-457 MiB (565-640) | 960-1,042 MiB | |
+| inFamous, its title | 375 MiB | 712 MiB | 64 MiB and more (434 files at 11.6 s) |
+| Sonic the Hedgehog, 85-90 s | 714-778 MiB (1,073); one overflow heap of 256 MiB (two: 256 + 512) | 736 MiB (308) | 263 MiB, 200 files, at 29 s |
+| Sonic the Hedgehog, the town (1,065 draws) | 733 MiB | 382 MiB (v02.81: 4 MiB, and the crash) | |
+
+  - Sonic the Hedgehog gets through the scene it died in: the town at 21-28 fps (RSX thread 92-93%), the picture
+    right, for 90 s and more.
+  - Tekken 6: menus and a Practice fight (40.6-42.0 fps at 837-871 draws) right; inFamous: its title right, 7.38 fps
+    (8 reports; `fifo-fast-atomic` is on by default now: 7.08 on v02.83).
+  - Five more games started with it, no fatal line in any trace: Tekken Tag Tournament 2 (209 MiB freed by 27.6 s),
+    Grand Theft Auto IV (192 MiB, 2,718 files with its SPU programs), Devil May Cry 4 (133 MiB), Dante's Inferno
+    (141 MiB), Sonic's Ultimate Genesis Collection.
+  - `quit` out of Sonic's town: `emulation stopped`, the app back at its list (the JIT's engines and their emptied
+    buffers torn down); a game started after it runs.
+  - The heap's `largest block it can give` in Tekken 6 is 64 MiB now (64 KiB before): the main heap is no longer
+    full, and that shows in the compile threads' allocations - inFamous's second start: `building the IR 24.5 s`
+    of thread time (v02.83: 40.9), `keys 10.3` (15.1).
+- **The store's reads without the writer's lock** (with the above): inFamous `loading stored objects 18.1 s` of thread
+  time (27.2), Tekken 6 2.7 (6.4).
+- Second starts on v02.85: **inFamous's SPU step 8.5 s** (v02.83: 13.5; v02.81: 23.9; without stored code: 133.5), its
+  first SPU thread 20.4 s after the process start (26.3); **Tekken 6's first SPU thread at 17.8 s** (20.3; v02.79:
+  67.3), SPU step 3.4 s.
+
+**v02.86** (built 2026-11-29, on both consoles, not yet run): `jit-free-objects` is on (`/data/rpcs3/
+no-jit-free-objects.txt` is v02.83's way again). The eighth-core question is no longer asked at the start (the
+hook's `cores test` still asks).
 
 **Tekken 6 as the user plays it** (2026-11-29). On v02.79, a fight on the rain stage: "almost 50 FPS"; the hook's
 status in that session (read-only): 53.6 fps at 419 draws a frame (main thread 82%, RSX thread 80%, six SPU threads
