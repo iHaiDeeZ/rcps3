@@ -1494,7 +1494,7 @@ at the position in brackets).
   what it changes about the timing; where, is not found. `/data/rpcs3/no-fifo-fast-atomic.txt` is on the base PS4
   since (put there by me; to go once the fault is fixed).
 
-**v02.88** (built 2026-11-29, build tree c9409a9ad, on both consoles, not yet run):
+**v02.88** (built 2026-11-29, build tree c9409a9ad; on the console the day after, below):
 
 - **The reader's history.** The last 256 things the FIFO reader took - the packets of the Atomic fast path (`f`) and
   of the normal path (`n`), NOPs (`z`, a run of them as one), a packet gone on with after a wait (`r`), a word that
@@ -1508,6 +1508,36 @@ at the position in brackets).
 - The hook's `cfg-save` (below).
 - To do on the console: the same path with `opt fifo-fast-atomic on` sent after the start (gta_watch.py): the error
   about 93 s into the game scene, and the history in the trace.
+
+**v02.88 on the console** (2026-11-30):
+
+- With `opt fifo-fast-atomic on`: the error 40 s into the game scene this time (264.9 s), the FIFO dead after it
+  (the recovery's restore point lay in the middle of a packet's floats: `possible desync event (last cmd =
+  0x3f800000)`, a 1.0 taken for an old-style jump to 0x1f800000). The history's header line says where it began:
+  **`the last jump was taken at 0xf2034, to 0x0`**, PUT at 0xf2210 - a word of the game's own stream, a few hundred
+  bytes behind where the game was writing, taken as a jump to offset 0 (a word 1 is exactly that). The 120 records
+  printed were all of libgcm's init routine, 0x560 to its RET at 0x98c, every packet by the normal path: the routine
+  is ~300 packets long and the history held 256, so what led up to the jump was gone.
+- **Two more starts without the Atomic fast path, 2.7 minutes in the game scene each: no error.** 0 of 3 without it,
+  3 of 3 with it (v02.86, v02.87, v02.88, all within 95 s of the game scene). It is that path - or how close to the
+  game's write pointer it brings the reader: every one of these jumps was taken right behind PUT. What it reads
+  there (a jump whose target the game has not filled in yet? a word left from the buffer's last lap?) is the open
+  question.
+- A new version's first start of a game takes ~25 s longer (`SPU Worker` threads until 60 s): the keys
+  `spu-obj-early` finds stored SPU code by hold the build, so that start goes the longer way once.
+- The frame rate of the game scene with Mega, first minute of five starts: 6.7, 7.2, 7.3, 6.9 and 5.5 (that one with
+  two compile threads still at work); with Safe, the one start: 6.2. Starts differ by a tenth; the gain from Mega is
+  there (the sound's SPU thread is 8% less busy with it at equal work) but its size is not pinned down by one Safe
+  start.
+
+**v02.89** (built 2026-11-30, on both consoles, not yet run): the reader's history at the jump itself. A jump to
+below 0x1000 - commands begin at 0x1000, libgcm keeps the first 4 KiB for itself - prints before it is taken (six
+times a run at most): `rsx fifo jump: at 0x.. the word 0x.. sends the reader to 0x.., below the first command | GET,
+PUT now, PUT when the copy was made N us ago | copy 0x.. + n (the position is / is not in it), N of its M words
+differ from memory now (the first at 0x..) | return address, mode, the fast path's last stop`, then 24 words before
+the jump and 7 after it twice - `the copy from 0x..:` as the atomic fetch has them and `memory from 0x..:` as they
+are now, the jump's word in brackets - and the last 100 records of the history, which holds 1,024 now. To do: the
+same path with `opt fifo-fast-atomic on` once more.
 
 **SPU Block Size Mega is the base PS4's default** (the user's decision, 2026-11-29): `cfg Core/SPU Block Size = Mega`
 and `cfg-save` at the game list. It holds for every game whose database entry or own config names no block size - of
