@@ -826,6 +826,144 @@ extern "C" int ps4_watched_set_policy(const char* prefix, int policy) {
     return changed;
 }
 
+// rpcs3 (v02.85): the eighth core.
+// The app's threads run on cores 0-6 (kAppCores in ps4_runtime.cpp: six of the app's own and the seventh, which it
+// shares with the system); the eighth is the system's. Every game is bound by the whole CPU here (a Tekken 6 fight
+// keeps 6.5 of the 7 cores busy), so one more core would be worth up to a seventh more of everything - if the kernel
+// lets a thread of this process onto it. Two ways to ask: Sony's scePthreadSetaffinity, and the kernel's own
+// cpuset_setaffinity (libkernel exports the FreeBSD call) for one thread id.
+extern "C" int32_t sceKernelGetCurrentCpu(void);
+extern "C" int sceKernelDlsym(int handle, const char* symbol, void** address);
+extern "C" int32_t scePthreadSetaffinity(pthread_t thread, uint64_t mask);
+extern "C" int32_t scePthreadGetaffinity(pthread_t thread, uint64_t* mask);
+
+namespace {
+using KernelSetAffinity = int (*)(int level, int which, int64_t id, size_t size, const void* mask);
+
+KernelSetAffinity kernelSetAffinity() {
+    static const KernelSetAffinity fn = [] {
+        void* address = nullptr;
+        sceKernelDlsym(0x2001, "cpuset_setaffinity", &address);  // 0x2001: libkernel
+        return reinterpret_cast<KernelSetAffinity>(address);
+    }();
+    return fn;
+}
+
+// cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, thread id): 0, the errno, or -2 when libkernel has no such call
+int kernelSetCores(int tid, uint64_t mask) {
+    const KernelSetAffinity fn = kernelSetAffinity();
+    if (!fn)
+        return -2;
+    const uint64_t set[2] = {mask, 0};
+    errno = 0;
+    if (fn(3, 1, tid, sizeof(set), set) == 0)
+        return 0;
+    const int first = errno;
+    errno = 0;
+    if (fn(3, 1, tid, sizeof(uint64_t), set) == 0)  // (a kernel whose core set is 64 bits wide)
+        return 0;
+    return errno ? errno : first ? first : -1;
+}
+
+// The calling thread counts for `ms`: how far it gets and how much of the time it had a core
+void countFor(int ms, uint64_t* rounds, double* share) {
+    timespec wall0{}, wall{}, cpu0{}, cpu{};
+    clock_gettime(CLOCK_MONOTONIC, &wall0);
+    clock_gettime(14, &cpu0);  // FreeBSD CLOCK_THREAD_CPUTIME_ID
+    const auto since = [](const timespec& a, const timespec& b) {
+        return static_cast<double>(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+    };
+    volatile uint64_t n = 0;
+    do {
+        for (int i = 0; i < 20000; i++)
+            n = n + 1;
+        clock_gettime(CLOCK_MONOTONIC, &wall);
+    } while (since(wall0, wall) * 1000 < ms);
+    clock_gettime(14, &cpu);
+    *rounds = n;
+    *share = since(cpu0, cpu) / since(wall0, wall);
+}
+
+struct Core7Result {
+    uint64_t before = 0, after = 0;
+    int sony80 = -1, kernel80 = -1, sonyFF = -1, kernelFF = -1;
+    int cpu5 = -1, cpu7 = -1;
+    uint64_t rounds5 = 0, rounds7 = 0;
+    double share5 = 0, share7 = 0;
+    bool ran7 = false;
+};
+
+void* core7Body(void* raw) {
+    Core7Result& r = *static_cast<Core7Result*>(raw);
+    const pthread_t self = pthread_self();
+    const int tid = pthread_getthreadid_np();
+    scePthreadGetaffinity(self, &r.before);
+    // what a core of the app's own gives this loop
+    scePthreadSetaffinity(self, 1ull << 5);
+    usleep(1000);
+    countFor(150, &r.rounds5, &r.share5);
+    r.cpu5 = sceKernelGetCurrentCpu();
+    // the eighth core alone
+    r.sony80 = scePthreadSetaffinity(self, 0x80);
+    if (r.sony80 != 0)
+        r.kernel80 = kernelSetCores(tid, 0x80);
+    if (r.sony80 == 0 || r.kernel80 == 0) {
+        usleep(1000);
+        countFor(150, &r.rounds7, &r.share7);
+        r.cpu7 = sceKernelGetCurrentCpu();
+        r.ran7 = true;
+    }
+    // all eight
+    r.sonyFF = scePthreadSetaffinity(self, 0xff);
+    if (r.sonyFF != 0)
+        r.kernelFF = kernelSetCores(tid, 0xff);
+    scePthreadGetaffinity(self, &r.after);
+    return nullptr;
+}
+}  // namespace
+
+// A thread of its own asks for the eighth core both ways and says what came back, where it then ran and how much
+// of that core it got (a counting loop, against the same loop on core 5). One line into `out`.
+extern "C" void ps4_core7_probe(char* out, size_t size) {
+    Core7Result r;
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, core7Body, &r) != 0) {
+        snprintf(out, size, "cores: the probe thread could not be started");
+        return;
+    }
+    pthread_join(thread, nullptr);
+    char ran[160] = "it did not get there";
+    if (r.ran7)
+        snprintf(ran, sizeof(ran), "ran on core %d with %.0f%% of it, %llu counts in 150 ms (core %d: %.0f%%, %llu)", r.cpu7,
+                 r.share7 * 100, static_cast<unsigned long long>(r.rounds7), r.cpu5, r.share5 * 100,
+                 static_cast<unsigned long long>(r.rounds5));
+    snprintf(out, size,
+             "cores: the eighth core (mask 80) - scePthreadSetaffinity 0x%x, the kernel's cpuset_setaffinity %d; %s | all "
+             "eight (mask ff): 0x%x, %d | the thread's mask before %#llx, after %#llx (kernel call: -1 not tried, -2 not in "
+             "libkernel, else errno)",
+             r.sony80, r.kernel80, ran, r.sonyFF, r.kernelFF, static_cast<unsigned long long>(r.before),
+             static_cast<unsigned long long>(r.after));
+}
+
+// The watched threads whose name starts with `prefix` ("" = all) to a core mask, by Sony's call or (kernel != 0) the
+// kernel's own: to try the eighth core in a running game. Returns how many took it; *error: the first refusal.
+extern "C" int ps4_watched_set_cores(const char* prefix, uint64_t mask, int kernel, int* error) {
+    const size_t length = strlen(prefix);
+    const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    int changed = 0;
+    for (int i = 0; i < count; i++) {
+        const pthread_t thread = g_watched[i].thread.load();
+        if (thread == pthread_t{} || strncmp(g_watched[i].name, prefix, length) != 0)
+            continue;
+        const int e = kernel ? kernelSetCores(g_watched[i].tid, mask) : scePthreadSetaffinity(thread, mask);
+        if (e == 0)
+            changed++;
+        else if (error && !*error)
+            *error = e;
+    }
+    return changed;
+}
+
 // Per-thread CPU time for the monitor: busy threads (CPU thread 0, video thread 1) read their own
 // CPU clock now and then; the monitor divides the growth by wall time. Shows how close a thread
 // is to its limit and whether something else shares its core (the sampler can't see that).

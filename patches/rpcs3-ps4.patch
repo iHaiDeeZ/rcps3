@@ -19330,10 +19330,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..1089362bc
+index 000000000..80c8374bf
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1107 @@
+@@ -0,0 +1,1110 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -20061,6 +20061,9 @@ index 000000000..1089362bc
 +		"  boot <path> | boot-direct <path> | quit | savestate | wait <ms>\n"
 +		"  rsx-opt, rsx-skip, rsx-draw, capture   as in remote.txt\n"
 +		"  prio <name> <256..767>     running threads whose name starts with <name> (_ = space) to a priority (700 = the emulation)\n"
++		"  cores test                 the eighth core: may a thread of the app run on it, and how much of it does it get (trace)\n"
++		"  cores <name|all> <mask> [kernel]  running threads whose name starts with <name> to a core mask (hex: 7f the app's\n"
++		"                             seven, ff with the eighth), by Sony's call or the kernel's own\n"
 +		"  sched fifo|rr|spu|test     scheduling: FIFO (a thread keeps its core until it blocks), round robin (threads of one\n"
 +		"                             priority take turns), round robin for the emulated SPU threads only; test: the slice length\n";
 +
@@ -20443,10 +20446,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..a39710369
+index 000000000..736f4a94f
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3277 @@
+@@ -0,0 +1,3308 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -22738,6 +22741,27 @@ index 000000000..a39710369
 +			// the PS4 Pro Boost Mode tip, now, on any console (to look at it)
 +			ps4::show_boost_tip_in_background(true);
 +		}
++		else if (cmd == "cores" && t.size() >= 2 && t[1] == "test")
++		{
++			// v02.85: the eighth core (port/ps4_sampler.cpp)
++			char line[640];
++			ps4_core7_probe(line, sizeof(line));
++			ps4_trace("%s", line);
++		}
++		else if (cmd == "cores" && t.size() >= 3)
++		{
++			// v02.85: running threads whose name starts with t[1] ("all": every one; "_" = a space) to the core mask
++			// t[2] (hex: 7f = the app's seven cores, ff = with the eighth) - by Sony's call, or with "kernel" as a
++			// fourth word by the kernel's cpuset_setaffinity. Threads started later get the app's seven again
++			std::string prefix = t[1] == "all" ? std::string{} : t[1];
++			std::replace(prefix.begin(), prefix.end(), '_', ' ');
++			const u64 mask = std::strtoull(t[2].c_str(), nullptr, 16) & 0xff;
++			const bool kernel = t.size() >= 4 && t[3] == "kernel";
++			int error = 0;
++			const int changed = mask ? ps4_watched_set_cores(prefix.c_str(), mask, kernel, &error) : 0;
++			ps4_trace("cores: %d threads named %s* on mask %llx by %s%s", changed, prefix.c_str(), static_cast<unsigned long long>(mask),
++				kernel ? "the kernel's call" : "scePthreadSetaffinity", error ? fmt::format(" (first refusal: 0x%x)", error).c_str() : "");
++		}
 +		else if (cmd == "prio" && t.size() >= 3)
 +		{
 +			// v02.37: running threads whose name starts with t[1] to priority t[2] (256 highest .. 767 lowest;
@@ -23478,6 +23502,16 @@ index 000000000..a39710369
 +	}
 +
 +	ps4_opts_apply();
++
++	// v02.85: may the app use the eighth core? One "cores:" line a second after the start (a thread of its own counts
++	// for 150 ms on core 5 and, if it is let, on core 7)
++	std::thread([]
++	{
++		std::this_thread::sleep_for(std::chrono::seconds(1));
++		char line[640];
++		ps4_core7_probe(line, sizeof(line));
++		ps4_trace("%s", line);
++	}).detach();
 +
 +	// /data/rpcs3/mesa-env.txt: "NAME=value" lines put in the environment before Vulkan starts - Mesa/RADV
 +	// options (RADV_DEBUG=nofastclears: no fast-clear eliminate passes recorded when render targets are
@@ -24354,10 +24388,10 @@ index 000000000..218f7bac0
 +};
 diff --git a/rpcs3/ps4/ps4_platform.h b/rpcs3/ps4/ps4_platform.h
 new file mode 100644
-index 000000000..b806257b8
+index 000000000..acdc1cbfd
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_platform.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,74 @@
 +#pragma once
 +
 +// rpcs3: RPCS3's PS4 frontend - shared definitions.
@@ -24428,6 +24462,10 @@ index 000000000..b806257b8
 +extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason); // port/ps4_sampler.cpp
 +extern "C" int ps4_watched_set_prio(const char* prefix, int priority); // port/ps4_sampler.cpp
 +extern "C" int ps4_watched_set_policy(const char* prefix, int policy); // port/ps4_sampler.cpp: 1 FIFO, 3 round robin
++// v02.85 (port/ps4_sampler.cpp): the eighth core - one line on whether a thread of the app may run there, and the
++// running threads whose name starts with prefix to a core mask (kernel: by cpuset_setaffinity instead of Sony's call)
++extern "C" void ps4_core7_probe(char* out, size_t size);
++extern "C" int ps4_watched_set_cores(const char* prefix, u64 mask, int kernel, int* error);
 diff --git a/rpcs3/ps4/ps4_repeat.h b/rpcs3/ps4/ps4_repeat.h
 new file mode 100644
 index 000000000..69aab00c3

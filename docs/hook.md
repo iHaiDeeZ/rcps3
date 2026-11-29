@@ -1310,6 +1310,27 @@ compiles the shaders once (`spv-cache` is new) and runs LLVM's passes once (the 
     the `yes-` file, then Tekken 6, inFamous and Sonic the Hedgehog - `heap` at 90 s, the picture, a few minutes of
     play; then on by default.
 
+**v02.85** (built 2026-11-29, on both consoles, not yet run; it carries v02.84, which was never installed):
+
+- **The eighth core - a probe.** The app's threads run on cores 0-6 (`kAppCores` 0x7f in `port/ps4_runtime.cpp`: six
+  of the app's own and the seventh, which it shares with the system); the eighth is the system's. Every game here is
+  bound by the whole CPU, so one more core would be worth up to a seventh more of everything - if the kernel lets a
+  thread of this process onto it. Nothing was known about that. v02.85 asks, one second after the start, in a thread
+  of its own: Sony's `scePthreadSetaffinity` with mask 0x80 and 0xff, and - where that is refused - the kernel's own
+  `cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, thread id)` (found in libkernel with `sceKernelDlsym`). If the
+  thread gets there it counts for 150 ms and says how much of the core it was given, against the same loop on core 5.
+  One trace line: `cores: the eighth core (mask 80) - scePthreadSetaffinity 0x.., the kernel's cpuset_setaffinity ..;
+  ran on core 7 with ..% of it, .. counts in 150 ms (core 5: ..%, ..) | all eight (mask ff): 0x.., .. | the thread's
+  mask before 0x7f, after ..` (`port/ps4_sampler.cpp`, `ps4_core7_probe`).
+- Hook: `cores test` runs the probe again (in a game: how much of the eighth core is left with the system busy), and
+  `cores <name|all> <mask> [kernel]` puts the running threads whose name starts with `<name>` on a core mask (hex: 7f
+  the app's seven, ff with the eighth; `kernel` = by the kernel's call) - for a live comparison in a game if the
+  probe says yes. Threads started later get the app's seven cores again.
+- What it would take from there: `kAppCores` (new threads), `thread_ctrl::process_affinity_mask` in Thread.cpp and
+  the affinity files' `& 0x7f`. What it may cost: the system's own threads live on that core (Share recording, the
+  network, the shell) - which of the emulator's threads go there, and at which priority, is to be decided by
+  measurement.
+
 **Tekken 6 as the user plays it** (2026-11-29). On v02.79, a fight on the rain stage: "almost 50 FPS"; the hook's
 status in that session (read-only): 53.6 fps at 419 draws a frame (main thread 82%, RSX thread 80%, six SPU threads
 56-60%), 55.6 at 236, the Offline Mode menu 51-52 at 610. On v02.81 the user's Share clip (11.5 minutes, RPCS3's own
