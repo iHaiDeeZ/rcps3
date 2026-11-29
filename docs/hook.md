@@ -1463,28 +1463,76 @@ minute). What it was not:
 - `jit-free-objects`: two runs with `/data/rpcs3/no-jit-free-objects.txt` went through, and so did two without it;
 - the intro being skipped, or the block size.
 
-The cause, found by reading the reader (not yet confirmed on the console): RPCS3's FIFO reader for RSX FIFO Fetch
-Accuracy: Atomic, the default - `FIFO_control::read()`. When a packet's first argument is not written yet (the
-game's PUT stands right after the packet's header) it notes that all the arguments are still to come, but leaves its
-position on that argument and its register at the packet's first one. `read_unsafe()`, which goes on from there once
-PUT has moved, steps both before it reads: the first argument is never read, and one word too many is - the next
-packet's header, as an argument. From then on arguments are read as commands. A 1 is a jump to offset 0: the reader
-walks the empty start of the buffer into libgcm's own routines there and meets their RET with no CALL made - GET at
-0xc00, all three times. Fast mode waits for the argument as it should; the port's fast path takes only packets that
-lie whole in the atomic fetch's copy and gives this one to the normal path. Upstream has the same lines (the port's
-base, 304d544b); it takes a game that moves PUT in the middle of a packet and a reader that stands at PUT just then.
-Grand Theft Auto IV moves PUT about 4,500 times a frame, and with `fifo-fast-atomic` (on since v02.84) the RSX
-thread is idle a third of the time there, waiting at PUT. It did not show in the runs on v02.71-v02.78.
+**The explanation v02.87 was built on turned out wrong.** RPCS3's FIFO reader for RSX FIFO Fetch Accuracy: Atomic,
+`FIFO_control::read()`, does mishandle a packet whose first argument is not written yet (the game's PUT right after
+the packet's header): it notes that all the arguments are still to come but leaves its position on that argument and
+its register at the packet's first, and `read_unsafe()`, which goes on from there, steps both before it reads - the
+argument is skipped and one word too many is taken (the same lines in the port's base, 304d544b). **v02.87's
+`fifo-arg-wait`** (switch bit 47, on; `/data/rpcs3/no-fifo-arg-wait.txt` is upstream's way) puts that right and
+counts the case in the trace (`rsx fifo: PUT right after a packet's header (0x.., command 0x..): its first argument
+is waited for - N times so far`). The count stayed 0 while the error came again: a real fault in upstream's reader,
+and not this one. v02.87 also begins every burst of FIFO errors with one line of context (`rsx fifo error: <what> at
+0x.. | GET, PUT, return address | command, arguments left | copy, mode | ... | memory from 0x..:` eight words, the one
+at the position in brackets).
 
-**v02.87: `fifo-arg-wait`** (switch bit 47, on): position and register are left one step before the first argument,
-as `read_unsafe()` expects them, with all of the packet's arguments still to come. The trace counts the event - `rsx
-fifo: PUT right after a packet's header (0x.., command 0x..): its first argument is waited for - N times so far`, at
-the 1st, 2nd, 4th, 8th ... time - and every burst of FIFO errors now begins with one line of context: `rsx fifo
-error: <what> at 0x.. | GET, PUT, return address | command, arguments left | copy, mode | PUT right after a header N
-times so far | memory from 0x..:` eight words, the one at the position in brackets. `opt fifo-arg-wait off` or
-`/data/rpcs3/no-fifo-arg-wait.txt` is upstream's way again (it still counts). To check on the console: Grand Theft
-Auto IV for fifteen minutes, the count rising and no FIFO error. Built 2026-11-29 (build tree 5acf46b46), the
-package on both consoles, not yet run.
+**v02.87 on the console** (2026-11-29; the same path, SPU Block Size Mega being the console's default by then):
+
+- **The error again at 319.4 s; on v02.86 the Mega run had it at 319.3 s.** The same second of the same path: not a
+  matter of chance, but of what the game sends at that moment - 93 s into its first scene, as the world finishes
+  streaming in (the draws go from 1,730 to 2,470 a frame in those seconds).
+- The context line: `rsx fifo error: RET without CALL at 0x98c | GET 0xc00, PUT 0x5e170, return address 0x3 | command
+  0x20000, 0 arguments left | copy 0x800 + 1024, mode 1 | PUT right after a header 0 times so far | memory from 0x97c:
+  0004c000 3137af00 0004c180 66604200 [00020000] 00000000 00000000 00000000`. Those words are the end of libgcm's own
+  init routine at the start of the command buffer (NV3089_SET_OBJECT 0x3137af00, NV3089_SET_CONTEXT_DMA_NOTIFIES
+  0x66604200, RET; the game's commands begin at 0x1000): the reader walked into it with no call made. How it got
+  there the line does not say.
+- **The game went on.** One error, RPCS3's recovery took, and Grand Theft Auto IV ran for minutes after it (on
+  v02.86 the recovery met rubbish at its restore point three times out of three and the FIFO was dead).
+- **With `opt fifo-fast-atomic off`, sent right after the start, the same path ran through that moment and 45 s past
+  it without an error**: 2 of 2 with the Atomic fast path (v02.81, on by default from v02.84), 0 of 1 without. The
+  frame rate is the same either way (7.2 fps): the path gives this game nothing. So the fault is in that path, or in
+  what it changes about the timing; where, is not found. `/data/rpcs3/no-fifo-fast-atomic.txt` is on the base PS4
+  since (put there by me; to go once the fault is fixed).
+
+**v02.88** (built 2026-11-29, build tree c9409a9ad, on both consoles, not yet run):
+
+- **The reader's history.** The last 256 things the FIFO reader took - the packets of the Atomic fast path (`f`) and
+  of the normal path (`n`), NOPs (`z`, a run of them as one), a packet gone on with after a wait (`r`), a word that
+  is no command (`E`), jumps, calls and returns (`J`, `C`, `R`; `O` a return straight into the next call), a handler
+  that moved the FIFO (`M`), a recovery (`X`), the game moving the FIFO (`D`) - each with its position and its word.
+  At a FIFO error the trace gets the context line, then `rsx fifo history: N records ... the last jump was taken at
+  0x.., to 0x..`, the last 120 records ten to a line (`rsx fifo history 1/12: f2b0a00:00040310 ...
+  J2b0a40:00000001>0`), and the memory around the last flow command as it is then.
+- **`fifo-fast-atomic` starts off again** (`/data/rpcs3/yes-fifo-fast-atomic.txt` or `opt fifo-fast-atomic on`
+  switches it on).
+- The hook's `cfg-save` (below).
+- To do on the console: the same path with `opt fifo-fast-atomic on` sent after the start (gta_watch.py): the error
+  about 93 s into the game scene, and the history in the trace.
+
+**SPU Block Size Mega is the base PS4's default** (the user's decision, 2026-11-29): `cfg Core/SPU Block Size = Mega`
+and `cfg-save` at the game list. It holds for every game whose database entry or own config names no block size - of
+the games on the console Grand Theft Auto IV, Tekken Tag Tournament 2, Sonic the Hedgehog, the Genesis Collection,
+Dante's Inferno, Metal Gear Solid 4, Prince of Persia and Asura's Wrath (Tekken 6, Devil May Cry 4 and inFamous had
+it already); none of them is among the database's twelve games with Safe. A game's first start with it compiles its
+SPU programs anew: seven `SPU Worker` threads for 20-40 s, then two `SPUW` threads while the game runs.
+
+| game, with Mega (v02.87) | what was looked at | |
+|---|---|---|
+| Grand Theft Auto IV | the game scene, three starts | 7.0-7.4 fps (the start on v02.86: 6.6-6.8; Safe: 6.2) |
+| Tekken Tag Tournament 2 | notice, film, menu, the title's demo fight | 35-38 fps at 300-320 draws once compiled (v02.75, Safe: 35-41) |
+| Sonic the Hedgehog | title, menus, the loading screen into the town | the picture right, no error |
+| Sonic's Ultimate Genesis Collection | start, film, menu | 60 fps, no error |
+| Dante's Inferno | start to its main menu | 60 fps, no error |
+
+Grand Theft Auto IV's game scene differs by several percent from one start to the next (6.7 and 7.2 fps with Mega):
+"+8%" above stands on one start a side. What three Mega starts and one Safe start say together is +8 to +15%.
+
+**`cfg-save` at the game list wrote `Disable On-Disk Shader Cache: true`** into config.yml along with the block size.
+Big Picture mode turns that cache off in memory while no game runs; the menus' own save has allowed for that since
+v02.15, the hook's did not. Put right by hand at once (config.yml against the copy from before: the block size line
+differs and nothing else). From v02.88 `cfg-save` writes the setting as on, as the menus' save does, and with a game
+running it does not save at all (`cfg: not saved - <title> is running ...`): the settings in memory are then that
+game's, the global ones with its database entry or its own config over them.
 
 Where a run went wrong while nobody watched: the process before the current one leaves `/data/rpcs3/
 boot-trace-prev.log` and `/data/rpcs3/cache/RPCS3-prev.log` (its `Input:` lines say when the home menu was opened;

@@ -9878,7 +9878,7 @@ index c33f73b7a..f18fafd1e 100644
  	{
  		glslang::InitializeProcess();
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..5d6f49c5c 100644
+index bc04cb611..7e84d2a07 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -9890,7 +9890,7 @@ index bc04cb611..5d6f49c5c 100644
  #include <thread>
  
  using spu_rdata_t = std::byte[128];
-@@ -18,16 +20,107 @@ using spu_rdata_t = std::byte[128];
+@@ -18,16 +20,224 @@ using spu_rdata_t = std::byte[128];
  extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
  extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
  
@@ -9913,6 +9913,63 @@ index bc04cb611..5d6f49c5c 100644
 +void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 +// v02.87 ("fifo-arg-wait"): how often PUT stood right after a packet's header when its first argument was wanted
 +static std::atomic<u32> s_ps4_arg_waits{0};
++
++// v02.88: what the reader took last - the packets of the Atomic fast path and of the normal path, NOPs, jumps, calls,
++// returns, recoveries - for the trace when the FIFO goes wrong (ps4_error_context). v02.87's context line showed
++// where Grand Theft Auto IV's reader stood (in libgcm's init routine at the start of the buffer, no call made) but
++// not how it got there. Written by the RSX thread only; a store or two per packet
++struct ps4_fifo_rec
++{
++	u32 pos;  // FIFO position of the word
++	u32 cmd;  // the word
++	u32 aux;  // f, n: the start of the atomic fetch's copy; z: NOPs after the first; J, C, R, O, M, X, D: where to
++	u32 kind; // f fast path packet, n normal path packet, z NOP, r a packet gone on with after a wait, E no command,
++	          // J jump, C call, R return, O return straight into the next call, M moved by a handler, X recovery,
++	          // D the game moved the FIFO
++};
++
++static ps4_fifo_rec s_ps4_hist[256]{};
++static u32 s_ps4_hist_n = 0;
++
++static inline void ps4_hist(u32 kind, u32 pos, u32 cmd, u32 aux)
++{
++	constexpr u32 size = static_cast<u32>(std::size(s_ps4_hist));
++
++	if (s_ps4_hist_n)
++	{
++		auto& last = s_ps4_hist[(s_ps4_hist_n - 1) % size];
++
++		if (kind == 'z' && last.kind == 'z' && last.pos + 4 * (last.aux + 1) == pos)
++		{
++			// a run of NOPs is one record
++			last.aux++;
++			return;
++		}
++
++		// a loop (a NOP and a jump back, a wait gone on with again and again) is written once
++		if (last.kind == kind && last.pos == pos && last.cmd == cmd)
++		{
++			return;
++		}
++
++		if (s_ps4_hist_n > 1)
++		{
++			const auto& last2 = s_ps4_hist[(s_ps4_hist_n - 2) % size];
++
++			if (last2.kind == kind && last2.pos == pos && last2.cmd == cmd)
++			{
++				return;
++			}
++		}
++	}
++
++	s_ps4_hist[s_ps4_hist_n++ % size] = {pos, cmd, aux, kind};
++}
++
++void ps4_fifo_hist_note(u32 kind, u32 pos, u32 cmd, u32 aux)
++{
++	ps4_hist(kind, pos, cmd, aux);
++}
 +extern std::atomic<bool> g_ps4_fifo_thread;           // wanted: /data/rpcs3/fifo-thread.txt, remote "fifo-thread on|off"
 +void ps4_spin_sleep(u64 us);                          // a short sleep (high-resolution timer when precise)
 +void ps4_name_rsx_fifo_thread(int priority);          // "RSX FIFO" in the busy report and the profiler
@@ -9994,12 +10051,72 @@ index bc04cb611..5d6f49c5c 100644
 +				what, m_fifo_pos, static_cast<u32>(m_ctrl->get.load()), static_cast<u32>(m_ctrl->put.load()), ret_addr, m_cmd, m_remaining_commands,
 +				m_cache_addr, m_cache_size, m_ps4_mode, s_ps4_arg_waits.load(), first,
 +				words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
++
++			// v02.88: how the reader got here - its last 120 records, oldest first, ten to a line
++			constexpr u32 size = static_cast<u32>(std::size(s_ps4_hist));
++			const u32 want = std::min<u32>({s_ps4_hist_n, size, 120u});
++			const u32 lines = (want + 9) / 10;
++			char text[512];
++			usz len = 0;
++			u32 flow_pos = umax;
++
++			ps4_trace("rsx fifo history: %u records, oldest first (f fast path packet, n normal path packet, z NOP x how many, r a packet gone on with, E no command, "
++				"J jump, C call, R return, O return into the next call, M moved by a handler, X recovery, D moved by the game; position:word>target) | "
++				"the last jump was taken at 0x%x, to 0x%x", want, m_thread->last_code_jump, m_thread->last_known_code_start);
++
++			for (u32 k = 0; k < want; k++)
++			{
++				const auto& r = s_ps4_hist[(s_ps4_hist_n - want + k) % size];
++				const char kind = static_cast<char>(r.kind);
++
++				if (kind == 'z')
++				{
++					len += std::snprintf(text + len, sizeof(text) - len, " z%x x%u", r.pos, r.aux + 1);
++				}
++				else if (kind == 'f' || kind == 'n')
++				{
++					len += std::snprintf(text + len, sizeof(text) - len, " %c%x:%08x", kind, r.pos, r.cmd);
++				}
++				else
++				{
++					len += std::snprintf(text + len, sizeof(text) - len, " %c%x:%08x>%x", kind, r.pos, r.cmd, r.aux);
++
++					if (kind != 'r' && kind != 'E')
++					{
++						flow_pos = r.pos;
++					}
++				}
++
++				if ((k + 1) % 10 == 0 || k + 1 == want)
++				{
++					ps4_trace("rsx fifo history %u/%u:%s", k / 10 + 1, lines, text);
++					len = 0;
++				}
++			}
++
++			if (flow_pos != umax)
++			{
++				// the memory where the last flow command was taken, as it is now (the game may have written there since)
++				u32 mem[12]{};
++				const u32 from = flow_pos - 32;
++
++				for (u32 i = 0; i < 12; i++)
++				{
++					if (const u32 addr = m_iotable->get_addr(from + i * 4); addr != umax && vm::check_addr(addr, vm::page_readable, 4))
++					{
++						mem[i] = vm::read32(addr);
++					}
++				}
++
++				ps4_trace("rsx fifo history: memory now from 0x%x (the last flow command at 0x%x in brackets): %08x %08x %08x %08x %08x %08x %08x %08x [%08x] %08x %08x %08x",
++					from, flow_pos, mem[0], mem[1], mem[2], mem[3], mem[4], mem[5], mem[6], mem[7], mem[8], mem[9], mem[10], mem[11]);
++			}
  		}
 +#endif
  
  		u32 FIFO_control::translate_address(u32 address) const
  		{
-@@ -36,15 +129,19 @@ namespace rsx
+@@ -36,15 +246,19 @@ namespace rsx
  
  		void FIFO_control::sync_get() const
  		{
@@ -10026,7 +10143,7 @@ index bc04cb611..5d6f49c5c 100644
  		}
  
  		void FIFO_control::restore_state(u32 cmd, u32 count, u32 position)
-@@ -53,6 +150,9 @@ namespace rsx
+@@ -53,6 +267,9 @@ namespace rsx
  			m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
  			m_remaining_commands = count;
  			m_fifo_pos = position - (count ? 4 : 0);
@@ -10036,7 +10153,7 @@ index bc04cb611..5d6f49c5c 100644
  			m_args_ptr = m_iotable->get_addr(m_fifo_pos);
  			m_command_reg = (m_cmd & 0xffff) + m_command_inc * (((m_cmd >> 18) - count) & 0x7ff) - m_command_inc;
  		}
-@@ -61,7 +161,11 @@ namespace rsx
+@@ -61,7 +278,11 @@ namespace rsx
  		{
  			m_fifo_pos += 4;
  
@@ -10048,7 +10165,7 @@ index bc04cb611..5d6f49c5c 100644
  			{
  				// NOTE: Only supposed to be invoked to wait for a single arg on command[0] (4 bytes)
  				// Wait for put to allow us to procceed execution
-@@ -136,8 +240,8 @@ namespace rsx
+@@ -136,8 +357,8 @@ namespace rsx
  				}
  
  				// Atomic FIFO debug options
@@ -10059,7 +10176,7 @@ index bc04cb611..5d6f49c5c 100644
  
  				rsx::reservation_lock<true, 1> rsx_lock(addr1, m_cache_size, true);
  				const auto src = vm::_ptr<spu_rdata_t>(addr1);
-@@ -221,6 +325,7 @@ namespace rsx
+@@ -221,6 +442,7 @@ namespace rsx
  		void FIFO_control::set_get(u32 get, u32 spin_cmd)
  		{
  			invalidate_cache();
@@ -10067,7 +10184,7 @@ index bc04cb611..5d6f49c5c 100644
  
  			m_thread->last_code_jump = m_fifo_pos;
  
-@@ -246,7 +351,22 @@ namespace rsx
+@@ -246,7 +468,22 @@ namespace rsx
  				return {};
  			}
  
@@ -10090,7 +10207,7 @@ index bc04cb611..5d6f49c5c 100644
  			{
  				// Return a pointer to the cache storage with confined access
  				const u32 cache_offset_in_words = (m_fifo_pos - m_cache_addr) / 4;
-@@ -292,7 +412,7 @@ namespace rsx
+@@ -292,7 +529,7 @@ namespace rsx
  
  				m_fifo_pos += 4;
  
@@ -10099,7 +10216,7 @@ index bc04cb611..5d6f49c5c 100644
  				{
  					std::tie(ok, arg) = fetch_u32(m_fifo_pos);
  
-@@ -312,11 +432,33 @@ namespace rsx
+@@ -312,11 +549,33 @@ namespace rsx
  				}
  				else
  				{
@@ -10133,7 +10250,7 @@ index bc04cb611..5d6f49c5c 100644
  
  					m_args_ptr += 4;
  					arg = vm::read32(m_args_ptr);
-@@ -357,6 +499,19 @@ namespace rsx
+@@ -357,11 +616,27 @@ namespace rsx
  			m_remaining_commands = 0;
  		}
  
@@ -10153,7 +10270,15 @@ index bc04cb611..5d6f49c5c 100644
  		void FIFO_control::read(register_pair& data)
  		{
  			if (m_remaining_commands)
-@@ -390,9 +545,26 @@ namespace rsx
+ 			{
+ 				// Previous block aborted to wait for PUT pointer
++#ifdef __ORBIS__
++				ps4_hist('r', m_fifo_pos, m_cmd, m_remaining_commands);
++#endif
+ 				if (!read_unsafe(data))
+ 				{
+ 					// failed reads leave data unchanged
+@@ -390,9 +665,26 @@ namespace rsx
  				m_memwatch_cmp = 0;
  			}
  
@@ -10181,7 +10306,7 @@ index bc04cb611..5d6f49c5c 100644
  
  				if (put == m_fifo_pos)
  				{
-@@ -404,6 +576,11 @@ namespace rsx
+@@ -404,6 +696,11 @@ namespace rsx
  				if (const u32 addr = m_iotable->get_addr(m_fifo_pos); addr + 1)
  				{
  					m_cmd = vm::read32(addr);
@@ -10193,7 +10318,26 @@ index bc04cb611..5d6f49c5c 100644
  				}
  				else
  				{
-@@ -460,7 +637,7 @@ namespace rsx
+@@ -437,12 +734,18 @@ namespace rsx
+ 				}
+ 
+ 				// Malformed command, optional recovery
++#ifdef __ORBIS__
++				ps4_hist('E', m_fifo_pos, m_cmd, m_cache_addr);
++#endif
+ 				data.reg = FIFO_ERROR;
+ 				return;
+ 			}
+ 
+ 			ensure(!m_remaining_commands);
+ 			const u32 count = (m_cmd >> 18) & 0x7ff;
++#ifdef __ORBIS__
++			ps4_hist(count ? 'n' : 'z', m_fifo_pos, m_cmd, count ? m_cache_addr : 0);
++#endif
+ 
+ 			if (!count)
+ 			{
+@@ -460,7 +763,7 @@ namespace rsx
  				m_remaining_commands = count - 1;
  			}
  
@@ -10202,7 +10346,7 @@ index bc04cb611..5d6f49c5c 100644
  			{
  				m_fifo_pos += 4;
  
-@@ -476,6 +653,43 @@ namespace rsx
+@@ -476,6 +779,43 @@ namespace rsx
  					else
  					{
  						data.reg = FIFO_EMPTY;
@@ -10246,7 +10390,7 @@ index bc04cb611..5d6f49c5c 100644
  						m_command_reg = m_cmd & 0xfffc;
  						m_remaining_commands++;
  					}
-@@ -487,6 +701,21 @@ namespace rsx
+@@ -487,6 +827,21 @@ namespace rsx
  				return;
  			}
  
@@ -10268,7 +10412,7 @@ index bc04cb611..5d6f49c5c 100644
  			inc_get(true); // Wait for data block to become available
  
  			// Validate the args ptr if the command attempts to read from it
-@@ -665,7 +894,9 @@ namespace rsx
+@@ -665,7 +1020,9 @@ namespace rsx
  		}
  	}
  
@@ -10279,7 +10423,7 @@ index bc04cb611..5d6f49c5c 100644
  	{
  		FIFO::register_pair command;
  		fifo_ctrl->read(command);
-@@ -684,7 +915,7 @@ namespace rsx
+@@ -684,7 +1041,7 @@ namespace rsx
  					performance_counters.state = FIFO::state::nop;
  				}
  
@@ -10288,7 +10432,7 @@ index bc04cb611..5d6f49c5c 100644
  			}
  			case FIFO::FIFO_EMPTY:
  			{
-@@ -695,21 +926,30 @@ namespace rsx
+@@ -695,21 +1052,30 @@ namespace rsx
  				}
  				else
  				{
@@ -10322,16 +10466,20 @@ index bc04cb611..5d6f49c5c 100644
  			}
  			}
  
-@@ -738,7 +978,7 @@ namespace rsx
+@@ -737,8 +1103,11 @@ namespace rsx
+ 				}
  
  				//rsx_log.warning("rsx jump(0x%x) #addr=0x%x, cmd=0x%x, get=0x%x, put=0x%x", offs, m_ioAddress + get, cmd, get, put);
++#ifdef __ORBIS__
++				ps4_hist('J', fifo_ctrl->get_pos(), cmd, offs);
++#endif
  				fifo_ctrl->set_get(offs, cmd);
 -				return;
 +				return false;
  			}
  			if ((cmd & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD)
  			{
-@@ -746,29 +986,35 @@ namespace rsx
+@@ -746,46 +1115,61 @@ namespace rsx
  				{
  					// Only one layer is allowed in the call stack.
  					rsx_log.error("FIFO: CALL found inside a subroutine (last cmd = 0x%x)", get_fifo_cmd());
@@ -10344,6 +10492,9 @@ index bc04cb611..5d6f49c5c 100644
  				}
  
  				const u32 offs = cmd & RSX_METHOD_CALL_OFFSET_MASK;
++#ifdef __ORBIS__
++				ps4_hist('C', fifo_ctrl->get_pos(), cmd, offs);
++#endif
  				fifo_ret_addr = fifo_ctrl->get_pos() + 4;
  				fifo_ctrl->set_get(offs);
  				last_known_code_start = offs;
@@ -10352,6 +10503,9 @@ index bc04cb611..5d6f49c5c 100644
  			}
  			if ((cmd & RSX_METHOD_RETURN_MASK) == RSX_METHOD_RETURN_CMD)
  			{
++#ifdef __ORBIS__
++				ps4_hist('R', fifo_ctrl->get_pos(), cmd, fifo_ret_addr);
++#endif
  				if (fifo_ret_addr == RSX_CALL_STACK_EMPTY)
  				{
  					rsx_log.error("FIFO: RET found without corresponding CALL (last cmd = 0x%x)", get_fifo_cmd());
@@ -10371,7 +10525,12 @@ index bc04cb611..5d6f49c5c 100644
  					{
  						const u32 cmd0 = vm::read32(addr);
  
-@@ -778,14 +1024,14 @@ namespace rsx
+ 						// Check for missing step flags, in case the user is single-stepping in the debugger
+ 						if ((cmd0 & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD && cpu_flag::dbg_step - state)
+ 						{
++#ifdef __ORBIS__
++							ps4_hist('O', fifo_ret_addr, cmd0, cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
++#endif
  							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
  							last_known_code_start = ctrl->get;
  							fifo_ret_addr += 4;
@@ -10388,7 +10547,7 @@ index bc04cb611..5d6f49c5c 100644
  			}
  
  			// If we reached here, this is likely an error
-@@ -809,6 +1055,63 @@ namespace rsx
+@@ -809,6 +1193,63 @@ namespace rsx
  			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
  		}
  
@@ -10452,7 +10611,7 @@ index bc04cb611..5d6f49c5c 100644
  		do
  		{
  			if (capture_current_frame) [[unlikely]]
-@@ -857,7 +1160,7 @@ namespace rsx
+@@ -857,7 +1298,7 @@ namespace rsx
  
  								for (u32 i = 1; i < remaining && fifo_ctrl->get_pos() + i * 4 != (ctrl->put & ~3); i++)
  								{
@@ -10461,7 +10620,7 @@ index bc04cb611..5d6f49c5c 100644
  
  									commands.push_back(replay_cmd);
  								}
-@@ -910,6 +1213,10 @@ namespace rsx
+@@ -910,6 +1351,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
  
@@ -10472,7 +10631,7 @@ index bc04cb611..5d6f49c5c 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1237,1198 @@ namespace rsx
+@@ -930,6 +1375,1205 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -10714,6 +10873,12 @@ index bc04cb611..5d6f49c5c 100644
 +				vm::_ptr<const be_t<u32>>(ea + 4);
 +			f.m_cmd = cmd;
 +
++			if (atomic)
++			{
++				// v02.88: the reader's history (Atomic only: the Fast mode's fast path is years in use)
++				ps4_hist('f', pos, cmd, cache_addr);
++			}
++
 +			if (!atomic)
 +			{
 +				utils::prefetch_read(reinterpret_cast<const u8*>(args) + 256);
@@ -10767,6 +10932,7 @@ index bc04cb611..5d6f49c5c 100644
 +					if (f.m_cmd != cmd || f.m_remaining_commands >= count ||
 +						f.m_fifo_pos != pos + 4 + (count - 1 - f.m_remaining_commands) * 4)
 +					{
++						ps4_hist('M', pos, cmd, f.m_fifo_pos);
 +						stop = true;
 +						break;
 +					}
@@ -11673,10 +11839,22 @@ index bc04cb611..5d6f49c5c 100644
  }
 +#endif
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.h b/rpcs3/Emu/RSX/RSXFIFO.h
-index 007b71d99..7809b3b7b 100644
+index 007b71d99..85a233563 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.h
 +++ b/rpcs3/Emu/RSX/RSXFIFO.h
-@@ -128,6 +128,10 @@ namespace rsx
+@@ -7,6 +7,11 @@
+ 
+ struct RsxDmaControl;
+ 
++#ifdef __ORBIS__
++// v02.88 (RSXFIFO.cpp): a note in the FIFO reader's history from outside it - 'X' a recovery, 'D' the game moved the FIFO
++void ps4_fifo_hist_note(u32 kind, u32 pos, u32 cmd, u32 aux);
++#endif
++
+ namespace rsx
+ {
+ 	class thread;
+@@ -128,6 +133,10 @@ namespace rsx
  
  		class FIFO_control
  		{
@@ -11687,7 +11865,7 @@ index 007b71d99..7809b3b7b 100644
  		private:
  			mutable rsx::thread* m_thread;
  			RsxDmaControl* m_ctrl = nullptr;
-@@ -142,11 +146,25 @@ namespace rsx
+@@ -142,11 +151,25 @@ namespace rsx
  			u32 m_remaining_commands = 0;
  			u32 m_args_ptr = 0;
  			u32 m_cmd = ~0u;
@@ -11713,7 +11891,7 @@ index 007b71d99..7809b3b7b 100644
  		public:
  			FIFO_control(rsx::thread* pctrl);
  			~FIFO_control() = default;
-@@ -173,6 +191,19 @@ namespace rsx
+@@ -173,6 +196,20 @@ namespace rsx
  			void read(register_pair& data);
  			inline bool read_unsafe(register_pair& data);
  			bool skip_methods(u32 count);
@@ -11725,6 +11903,7 @@ index 007b71d99..7809b3b7b 100644
 +			u32 ps4_mode() const { return m_ps4_mode; }
 +			void ps4_sync_mode();
 +			// v02.87: one trace line about where the reader stands, for a FIFO error (once per burst of them)
++			// v02.88: and the reader's history after it
 +			void ps4_error_context(const char* what, u32 ret_addr) const;
 +			// The arguments a method handler may read from the current one on: those before PUT, or all of
 +			// the copied packet's (PUT may have moved on - or wrapped - since it was read)
@@ -12132,7 +12311,7 @@ index 6e1e5d747..8c928d141 100644
  		// Fault recovery
  		utils::address_range32 get_fault_range(bool writing) const;
 diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
-index cae668571..4d9987080 100644
+index cae668571..e0a800bab 100644
 --- a/rpcs3/Emu/RSX/RSXThread.cpp
 +++ b/rpcs3/Emu/RSX/RSXThread.cpp
 @@ -52,6 +52,193 @@ extern atomic_t<u32> g_lv2_preempts_taken;
@@ -12399,7 +12578,7 @@ index cae668571..4d9987080 100644
  		if (zcull_ctrl)
  		{
  			zcull_ctrl->sync(this);
-@@ -1394,6 +1620,10 @@ namespace rsx
+@@ -1394,7 +1620,14 @@ namespace rsx
  				if (const u64 get_put = new_get_put.exchange(u64{umax});
  					get_put != umax)
  				{
@@ -12408,9 +12587,13 @@ index cae668571..4d9987080 100644
 +					ps4_fe_deactivate();
 +#endif
  					vm::_ptr<atomic_be_t<u64>>(dma_address + ::offset32(&RsxDmaControl::put))->release(get_put);
++#ifdef __ORBIS__
++					ps4_fifo_hist_note('D', fifo_ctrl->get_pos(), fifo_ctrl->last_cmd(), static_cast<u32>(get_put));
++#endif
  					fifo_ctrl->set_get(static_cast<u32>(get_put));
  					fifo_ctrl->abort();
-@@ -2181,8 +2411,151 @@ namespace rsx
+ 					fifo_ret_addr = RSX_CALL_STACK_EMPTY;
+@@ -2181,8 +2414,151 @@ namespace rsx
  		const auto [program_offset, program_location] = method_registers.shader_program_address();
  		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
  
@@ -12562,7 +12745,7 @@ index cae668571..4d9987080 100644
  
  		current_fragment_program.data = (static_cast<u8*>(data_ptr) + current_fp_metadata.program_start_offset);
  		current_fragment_program.offset = program_offset + current_fp_metadata.program_start_offset;
-@@ -2191,6 +2564,15 @@ namespace rsx
+@@ -2191,6 +2567,15 @@ namespace rsx
  		current_fragment_program.texture_state.import(current_fp_texture_state, current_fp_metadata.referenced_textures_mask);
  		current_fragment_program.valid = true;
  
@@ -12578,7 +12761,7 @@ index cae668571..4d9987080 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::fragment_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2229,17 +2611,119 @@ namespace rsx
+@@ -2229,17 +2614,119 @@ namespace rsx
  
  		const u32 transform_program_start = rsx::method_registers.transform_program_start();
  		current_vertex_program.data.reserve(512 * 4);
@@ -12610,7 +12793,7 @@ index cae668571..4d9987080 100644
 +			for (u32 w = 0; w < c_memo_ways && !memo; w++)
 +			{
 +				const auto& e = set[w];
-+
+ 
 +				if (e.entry == transform_program_start && e.count &&
 +					std::memcmp(e.ucode.data(), &xform[e.first * 4], e.count * 16) == 0)
 +				{
@@ -12673,7 +12856,7 @@ index cae668571..4d9987080 100644
 +		{
 +			memo->last_used = ++s_memo_clock;
 +		}
- 
++
 +		s_vp_current = memo;
 +#else
  		current_vp_metadata = program_hash_util::vertex_program_utils::analyse_vertex_program
@@ -12698,7 +12881,7 @@ index cae668571..4d9987080 100644
  		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_state_dirty))
  		{
  			// Verify current texture state is valid
-@@ -2256,8 +2740,46 @@ namespace rsx
+@@ -2256,8 +2743,46 @@ namespace rsx
  		}
  	}
  
@@ -12745,7 +12928,7 @@ index cae668571..4d9987080 100644
  		m_program_cache_hint.invalidate(m_graphics_state.load());
  
  		if (u32 export_ctrl = get_fragment_program_export_config();
-@@ -2277,6 +2799,22 @@ namespace rsx
+@@ -2277,6 +2802,22 @@ namespace rsx
  
  	void thread::get_current_vertex_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::vertex_textures_count>& sampler_descriptors)
  	{
@@ -12768,7 +12951,7 @@ index cae668571..4d9987080 100644
  		if (m_graphics_state.test(rsx::pipeline_state::xform_instancing_state_dirty))
  		{
  			current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
-@@ -2293,6 +2831,9 @@ namespace rsx
+@@ -2293,6 +2834,9 @@ namespace rsx
  
  		if (!m_graphics_state.test(rsx::pipeline_state::vertex_program_dirty))
  		{
@@ -12778,7 +12961,7 @@ index cae668571..4d9987080 100644
  			return;
  		}
  
-@@ -2327,6 +2868,9 @@ namespace rsx
+@@ -2327,6 +2871,9 @@ namespace rsx
  		current_vertex_program.texture_state.import(current_vp_texture_state, current_vp_metadata.referenced_textures_mask);
  
  		m_program_cache_hint.invalidate_vertex_program(current_vertex_program);
@@ -12788,7 +12971,7 @@ index cae668571..4d9987080 100644
  	}
  
  	void thread::get_current_fragment_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::fragment_textures_count>& sampler_descriptors)
-@@ -2619,6 +3163,19 @@ namespace rsx
+@@ -2619,6 +3166,19 @@ namespace rsx
  
  		m_program_cache_hint.invalidate_fragment_program(current_fragment_program);
  
@@ -12808,7 +12991,7 @@ index cae668571..4d9987080 100644
  		if (zeta_was_cyclic && zeta_was_cyclic != m_graphics_state.test(rsx::zeta_address_is_cyclic))
  		{
  			// Forced "fall-out" barrier. This is a special case for Z buffers because they can be cyclic without writes.
-@@ -2975,6 +3532,12 @@ namespace rsx
+@@ -2975,6 +3535,12 @@ namespace rsx
  
  	void thread::recover_fifo(std::source_location src_loc)
  	{
@@ -12821,7 +13004,17 @@ index cae668571..4d9987080 100644
  		bool kill_itself = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::as_ps3;
  
  		const u64 current_time = get_system_time();
-@@ -3395,6 +3958,20 @@ namespace rsx
+@@ -3002,6 +3568,9 @@ namespace rsx
+ 		}
+ 
+ 		// Error. Should reset the queue
++#ifdef __ORBIS__
++		ps4_fifo_hist_note('X', fifo_ctrl->get_pos(), fifo_ctrl->last_cmd(), restore_point);
++#endif
+ 		fifo_ctrl->set_get(restore_point);
+ 		fifo_ret_addr = saved_fifo_ret;
+ 		std::this_thread::sleep_for(2ms);
+@@ -3395,6 +3964,20 @@ namespace rsx
  		// MM sync. This is a pre-emptive operation, so we can use a deferred request.
  		rsx::mm_flush_lazy();
  
@@ -12842,7 +13035,7 @@ index cae668571..4d9987080 100644
  		// Marks the end of a frame scope GPU-side
  		if (g_user_asked_for_frame_capture.exchange(false) && !capture_current_frame)
  		{
-@@ -3470,13 +4047,76 @@ namespace rsx
+@@ -3470,13 +4053,76 @@ namespace rsx
  
  			if (g_cfg.video.frame_skip_enabled)
  			{
@@ -12923,7 +13116,7 @@ index cae668571..4d9987080 100644
  		}
  		else
  		{
-@@ -3498,9 +4138,23 @@ namespace rsx
+@@ -3498,9 +4144,23 @@ namespace rsx
  			thread_ctrl::wait_for(30'000);
  		}
  
@@ -20537,10 +20730,10 @@ index 000000000..80c8374bf
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..ede8db2cd
+index 000000000..58ffac77e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3303 @@
+@@ -0,0 +1,3324 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21014,7 +21207,7 @@ index 000000000..ede8db2cd
 +	{"fifo-fast-call", 1099511627776ull, "RSX FIFO fast path inside a subroutine (CALL ... RETURN): stops only where the position is PUT, as the normal path does, instead of at every packet (inFamous keeps a frame in call lists). The fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"spu-obj-cache", 2199023255552ull, "the machine code LLVM makes for an SPU program is kept on disk under the hash of the program's IR and loaded at the next start instead of generated again: the 20-200 s of SPU compiling at every game start are mostly that. spu-obj-<block size>-ps4-v1.pack next to the game's SPU cache (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
-+	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. On from v02.84 (inFamous +2.4%, Tekken 6 +1.5 to +2.5% with Atomic) (RSXFIFO.cpp)"},
++	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. inFamous +2.4%, Tekken 6 +1.5 to +2.5% with Atomic; on by default from v02.84 to v02.87, STARTS OFF again from v02.88 (/data/rpcs3/yes-fifo-fast-atomic.txt or opt fifo-fast-atomic on): with it Grand Theft Auto IV's reader ends up in libgcm's init routine with no call made (RET found without corresponding CALL), cause not found yet (RSXFIFO.cpp)"},
 +	{"fifo-arg-wait", 140737488355328ull, "RSX FIFO, RSX FIFO Fetch Accuracy: Atomic (the default): a packet whose first argument is not written yet (the game's PUT right after its header) waits for it with the position and the register one step before it, as the reader's next step expects. Off = upstream: the argument is skipped and one word too many is taken, after which arguments are read as commands (Grand Theft Auto IV: \"RET found without corresponding CALL\" and \"Dead FIFO commands queue state\" every ten minutes or so on v02.84-v02.86). The trace counts it: \"rsx fifo: PUT right after a packet's header\" (RSXFIFO.cpp)"},
 +	{"jit-free-objects", 70368744177664ull, "the file image of an object the JIT loaded from a cache (a game's PPU modules, stored SPU programs) is freed once it is linked: MCJIT keeps every image for the life of its engine though its sections were copied out at load - hundreds of MiB of heap in a game with much code (Sonic the Hedgehog ~470 MiB, Tekken 6 ~180 MiB). On from v02.86 (v02.85 with the yes- file: Sonic the Hedgehog got through the scene it died in with 382 MiB of direct memory left; Tekken 6 433 against 616 MiB of heap) (Utilities/JITLLVM.cpp)"},
 +	{"spu-obj-early", 35184372088832ull, "spu-obj-cache finds a program's stored object before LLVM's passes run, by the hash of the IR as translated (and of this build and its passes); which IR that becomes in the passes is remembered in spu-obj-<block size>-ps4-v1.alias. No passes, no verification and no second hash for a program whose object is on disk: they were most of what a start with every object on disk still took (Tekken 6, v02.81: 26 s of 45 s thread time) (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
@@ -22825,8 +23018,24 @@ index 000000000..ede8db2cd
 +		}
 +		else if (cmd == "cfg-save")
 +		{
-+			Emulator::SaveSettings(g_cfg.to_string(), "");
-+			ps4_trace("cfg: settings saved to config.yml");
++			// v02.88: as the menus' save does (save_emu_settings above). Big Picture mode turns the on-disk shader cache
++			// off in memory while no game runs: v02.87's cfg-save at the game list wrote "Disable On-Disk Shader Cache:
++			// true" into config.yml with the setting it was called for (put right by hand that time) - every game would
++			// have compiled all its shaders again at every start. And with a game running the settings in memory are
++			// that game's - the global ones with its database entry or its own config over them - which the global
++			// file is not to hold: not saved then
++			if (!Emu.GetTitleID().empty())
++			{
++				ps4_trace("cfg: not saved - %s is running and the settings in memory are its own; cfg-save at the game list", Emu.GetTitleID().c_str());
++			}
++			else
++			{
++				const bool no_cache = g_cfg.video.disable_on_disk_shader_cache.get();
++				g_cfg.video.disable_on_disk_shader_cache.set(false);
++				Emulator::SaveSettings(g_cfg.to_string(), "");
++				g_cfg.video.disable_on_disk_shader_cache.set(no_cache);
++				ps4_trace("cfg: settings saved to config.yml");
++			}
 +		}
 +		else if (cmd == "boost-tip")
 +		{
@@ -23586,7 +23795,12 @@ index 000000000..ede8db2cd
 +	// the start or the hook's "opt <name> on"
 +	for (const auto& opt : c_ps4_rsx_opts)
 +	{
-+		if (std::string_view(opt.name) == "(none at present)" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
++		// v02.88: fifo-fast-atomic again (on by default from v02.84 to v02.87). With it Grand Theft Auto IV's reader ends
++		// up in libgcm's init routine at the start of the command buffer with no call made ("RET found without
++		// corresponding CALL", at the same second of the same path on v02.86 and v02.87: dead FIFO on the one, a
++		// recovery on the other) and without it it does not; where it goes wrong is not found yet (the reader's
++		// history, RSXFIFO.cpp, is there to show it)
++		if (std::string_view(opt.name) == "fifo-fast-atomic" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
 +		{
 +			s_ps4_opt_user_off |= opt.bit;
 +			ps4_trace("opt: %s off (new, starts off: yes-%s.txt or \"opt %s on\" switches it on)", opt.name, opt.name, opt.name);
