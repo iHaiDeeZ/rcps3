@@ -1320,3 +1320,11 @@ against Paul (snow) 41-43.5, stage 4 against Baek (the golden hall) 46-51; the h
 measured further up in this file (38-43 fps at 730-1,000 draws) were other characters and stages on older builds:
 the user's Practice fight on the same stage runs faster than those. With RPCS3's overlay in a clip the frame rate of
 any scene the user played can be read afterwards.
+
+On v02.83 a Practice fight of the user's (Alisa against Lars on the snow stage, 689 draws a frame, read-only status):
+43.2 fps with **no thread at its limit** - RSX thread 82%, main thread 68%, the six SPU threads 64-71% each, which is
+4.1 of the 7 cores, the offloader, the draw request thread and the recorder another 0.8. Per frame that is about 94
+ms of SPU thread time against 19 ms of RSX thread and 16 ms of main thread: a Tekken 6 fight is bounded by the whole
+CPU now, and two thirds of it is SPU code. Per frame: setup 4.15 ms, vertex upload 2.75, texture upload 1.99 (53
+texture lookups, 1.45 ms), draw 0.45, flip 0.36, two submits, one flush; 64,295 FIFO commands. The next lever for
+this game is what the SPU programs cost, not the RSX thread.
