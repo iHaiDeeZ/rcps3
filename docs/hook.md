@@ -1090,6 +1090,10 @@ the minutes at every start; a fast path for the FIFO in Atomic mode.
 | inFamous (Mega, 3,435; Approximate) | first | 0 / 3,435 | 133.5 s | 145.7 s |
 | | second | 3,435 / 0 | 23.9 s | 36.6 s |
 | Tekken Tag Tournament 2 (Safe, 2,863) | first | 167 / 2,696 | 64.2 s | |
+| | second | 2,861 / 2 | 15.2 s | |
+| Grand Theft Auto IV (Safe, 6,387) | first | 0 / 6,387 | 133.3 s | |
+| Dante's Inferno (Safe, 3,254) | first | 11 / 3,243 | 34.6 s | |
+| Sonic the Hedgehog (Safe, 2,670) | first | 0 / 2,670 | 37.8 s | |
 | Devil May Cry 4 (Mega, 424) | first | 6 / 418 | 30.0 s | |
 | Sonic's Ultimate Genesis Collection (Safe, 894) | first | 0 / 894 | 18.7 s | |
 
@@ -1102,6 +1106,10 @@ Thread time of the seven workers, in seconds:
 | inFamous, first | 34.8 | 87.3 | 5.4 | 10.2 | 774.4 | - | 0.6 |
 | inFamous, second | 36.6 | 83.2 | 5.0 | 9.8 | - | 21.2 | 0.6 |
 | Tekken Tag Tournament 2, first | 30.0 | 36.3 | 3.6 | 9.8 | 356.1 | 1.0 | 1.0 |
+| Tekken Tag Tournament 2, second | 32.4 | 37.1 | 3.9 | 10.5 | 1.3 | 8.5 | 1.0 |
+| Grand Theft Auto IV, first | 45.3 | 53.8 | 5.7 | 16.3 | 793.1 | - | 1.7 |
+| Dante's Inferno, first | 8.0 | 23.4 | 1.6 | 3.5 | 200.2 | - | 0.3 |
+| Sonic the Hedgehog, first | 3.3 | 6.9 | 0.8 | 2.3 | 97.6 | - | 0.2 |
 | Devil May Cry 4, first | 10.8 | 24.0 | 1.2 | 2.1 | 159.4 | - | 0.1 |
 | Genesis Collection, first | 1.8 | 6.2 | 0.4 | 0.8 | 46.0 | - | 0.1 |
 
@@ -1140,9 +1148,31 @@ Thread time of the seven workers, in seconds:
   SPUThread.cpp) - not measured apart.
 - The picture: inFamous's title with it on and off, the same but for what moves there (the blinking line of text,
   lamps). Tekken 6 looked right while it was on.
-- Other games with it on, 2.5 min each from the first picture, nothing pressed, so logos and title screens at the
-  60 fps cap (467-739 packets a frame): Tekken Tag Tournament 2, Devil May Cry 4, Sonic's Ultimate Genesis
-  Collection - no fatal line in the trace, the same frame rate on and off.
+- Other games with it on for 2.5-3.5 min each, nothing pressed, no fatal line in any of their traces (every game on
+  the console but Tekken 6 runs Atomic: only Tekken 6's custom config has Fast):
+  - Grand Theft Auto IV: its opening cutscene (456-2,002 draws a frame, 7-11 fps, the SPU threads at 82-89%), the
+    picture right. `rsx fifo:` 18,251 packets a frame on the fast path and 31,317 the normal way: above 2,000 draws
+    a frame RPCS3's FIFO flattener comes on (it goes off again when it merges fewer than 500 draws, and comes back
+    when the count crosses 2,000 again), and while it is on the fast path is not used, Fast or Atomic.
+  - Dante's Inferno: its intro, 6,030 packets a frame on the fast path, 60 fps.
+  - Devil May Cry 4 and Sonic's Ultimate Genesis Collection: logos and title screens at 60 fps (467-739 packets).
+  - Tekken Tag Tournament 2: nothing to see - it stands at its auto-save notice (3 draws a frame) until Cross is
+    pressed. A fight there is still to be run with it on.
+- Not yet on by default: a Tekken Tag Tournament 2 fight first.
+
+**Sonic the Hedgehog (BLUS30008) runs out of memory on v02.81** - seen in the same round, with `fifo-fast-atomic`
+still off (the run never got to switching it on). 227 s after its start, as its first 3D scene loaded (1,065 draws a
+frame, 16 CPU texture uploads a frame taking 580 ms, 278 MiB of video memory): `Segfault writing location
+0x4878ad7ff0` in `radv_amdgpu_cs_grow` under `radv_CmdDrawIndexed` on the Vulkan recorder thread - the driver could
+not grow its command buffer - and a null pointer in another thread just before it. The app was gone; RPCS3 has to be
+started again on the console. The trace's memory figures: heap 888 MiB once the 202 PPU modules were loaded (35 s),
+1,000-1,096 MiB from then on (the 1,024 MiB arena full, "+2 overflow"); largest free block of direct memory 1,517
+MiB at 5 s, 726 at 35 s, 308 at 95 s, 162 at 185 s, 33 at 200 s, 4 at 226 s. The heap profile at 180 s: about 470 MiB
+of the heap are object files (`WritableMemoryBuffer::getNewUninitMemBuffer`: the unzipped `.obj.gz` of the PPU
+modules, and LLVM's own) - MCJIT keeps every object's file image for the life of its engine although the sections
+were copied out when it was loaded. Open: whether an older build still got through this scene (it ran in October),
+where the direct memory goes (the heap arena, 21 private 10 MiB thread arenas, the compilers' arenas, the JIT's
+code, 1.5 GiB of guest memory, the video memory), and whether the object file images can be let go after linking.
 
 **The crash on v02.81, and a rule for every build before v02.82**: never switch `Core/RSX FIFO Fetch Accuracy` with
 the hook's `cfg` while a game runs. A three-way comparison in Tekken 6 (Fast / Atomic off / Atomic on in turn) killed
