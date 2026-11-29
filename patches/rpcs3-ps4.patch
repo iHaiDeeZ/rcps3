@@ -8736,7 +8736,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..89abb7400 100644
+index bc04cb611..86e043dcd 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -9168,7 +9168,7 @@ index bc04cb611..89abb7400 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1116,1132 @@ namespace rsx
+@@ -930,6 +1116,1193 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -9275,6 +9275,16 @@ index bc04cb611..89abb7400 100644
 +		const bool ring_ok = call_ok && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 1024u);
 +		bool ring = false;
 +
++		// v02.81 ("fifo-fast-atomic", switch bit 43; starts off): RSX FIFO Fetch Accuracy: Atomic, the default - the fast
++		// path only ran with Fast. With Atomic the commands are read out of the copy the atomic fetch makes (up to 1 KiB,
++		// every 128-byte line of it a consistent snapshot). The fast path does the same: it asks fetch_u32 for a
++		// packet's header exactly as the normal path would (the copy is fetched anew when the position has left it:
++		// the same call at the same position), takes a packet that lies whole inside the copy straight from it, and
++		// leaves every other packet to the normal path, which fetches on as it goes. PUT is the fetch's business: the
++		// copy never holds anything past the PUT it read. inFamous, v02.79: Fast with the fast path 7.76 fps, Atomic
++		// 7.37 - and nearly every game runs with Atomic
++		const bool atomic = g_cfg.core.rsx_fifo_accuracy != rsx_fifo_mode::fast;
++
 +		for (; done < max_packets; done++)
 +		{
 +			if (f.m_remaining_commands || f.m_memwatch_addr)
@@ -9287,9 +9297,9 @@ index bc04cb611..89abb7400 100644
 +
 +			// "In the ring": the position is compared with PUT itself (read once per call of the fast path), as the
 +			// normal path compares it - inside a subroutine, and (v02.80) wherever it is not before the PUT value read
-+			bool in_call = call_ok && fifo_ret_addr != RSX_CALL_STACK_EMPTY;
++			bool in_call = !atomic && call_ok && fifo_ret_addr != RSX_CALL_STACK_EMPTY;
 +
-+			if (!in_call && !ps4_put_known(f.m_put_seen, pos))
++			if (!atomic && !in_call && !ps4_put_known(f.m_put_seen, pos))
 +			{
 +				if (ring)
 +				{
@@ -9338,14 +9348,36 @@ index bc04cb611..89abb7400 100644
 +				}
 +			}
 +
-+			const u32 ea = f.m_iotable->get_addr(pos);
-+			if (ea == umax)
++			u32 ea = 0;
++			u32 cmd = 0;
++
++			if (atomic)
 +			{
-+				why = ps4_fifo_stop_other;
-+				break;
++				// The header as the normal path gets it. Nothing to read (PUT) or an unmapped address: the normal path
++				// asks again and deals with it
++				const auto [ok, word] = f.fetch_u32(pos);
++
++				if (!ok)
++				{
++					why = word == FIFO::FIFO_EMPTY ? ps4_fifo_stop_put : ps4_fifo_stop_other;
++					break;
++				}
++
++				cmd = word;
++			}
++			else
++			{
++				ea = f.m_iotable->get_addr(pos);
++
++				if (ea == umax)
++				{
++					why = ps4_fifo_stop_other;
++					break;
++				}
++
++				cmd = vm::read32(ea);
 +			}
 +
-+			const u32 cmd = vm::read32(ea);
 +			const u32 count = (cmd >> 18) & 0x7ff;
 +
 +			if ((cmd & RSX_METHOD_NON_METHOD_CMD_MASK) || !count)
@@ -9359,8 +9391,10 @@ index bc04cb611..89abb7400 100644
 +
 +			const u32 bytes = 4 + count * 4;
 +
-+			if ((pos & 0xfffff) + bytes > 0x100000 ||
-+				(in_call ? call_put - (pos + 4) < bytes - 4 : static_cast<s32>(f.m_put_seen - (pos + bytes)) < 0))
++			// (Atomic: the whole packet inside the fetched copy, or the normal path takes it)
++			if (atomic ? pos - f.m_cache_addr + bytes > f.m_cache_size :
++				((pos & 0xfffff) + bytes > 0x100000 ||
++				(in_call ? call_put - (pos + 4) < bytes - 4 : static_cast<s32>(f.m_put_seen - (pos + bytes)) < 0)))
 +			{
 +				why = ps4_fifo_stop_edge;
 +				break;
@@ -9368,9 +9402,17 @@ index bc04cb611..89abb7400 100644
 +
 +			const bool increment = (cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) != RSX_METHOD_NON_INCREMENT_CMD;
 +			const u32 first = cmd & 0xfffc;
-+			const auto args = vm::_ptr<const be_t<u32>>(ea + 4);
++			// (Atomic: the arguments in the fetch's copy, and which copy that is - a handler may replace or drop it)
++			const u32 cache_addr = f.m_cache_addr;
++			const u32 cache_size = f.m_cache_size;
++			const auto args = atomic ? reinterpret_cast<const be_t<u32>*>(reinterpret_cast<const u8*>(f.m_cache) + (pos + 4 - cache_addr)) :
++				vm::_ptr<const be_t<u32>>(ea + 4);
 +			f.m_cmd = cmd;
-+			utils::prefetch_read(reinterpret_cast<const u8*>(args) + 256);
++
++			if (!atomic)
++			{
++				utils::prefetch_read(reinterpret_cast<const u8*>(args) + 256);
++			}
 +
 +			bool stop = false;
 +
@@ -9396,7 +9438,13 @@ index bc04cb611..89abb7400 100644
 +
 +					// The FIFO at this argument, as the normal path leaves it
 +					f.m_fifo_pos = pos + 4 + i * 4;
-+					f.m_args_ptr = ea + 4 + i * 4;
++
++					if (!atomic)
++					{
++						// (with Atomic the normal path does not keep this either: handlers take arguments from the copy)
++						f.m_args_ptr = ea + 4 + i * 4;
++					}
++
 +					f.m_remaining_commands = count - 1 - i;
 +					f.m_command_reg = method;
 +					f.m_command_inc = increment ? 4 : 0;
@@ -9420,6 +9468,14 @@ index bc04cb611..89abb7400 100644
 +
 +					// Past the arguments it took (skip_methods)
 +					i = count - f.m_remaining_commands;
++
++					// (Atomic) arguments are left and the handler replaced or dropped the copy they are read from: the
++					// rest of the packet the normal way, which fetches again. The FIFO is at the last argument taken
++					if (atomic && i < count && (f.m_cache_addr != cache_addr || f.m_cache_size != cache_size)) [[unlikely]]
++					{
++						stop = true;
++						break;
++					}
 +
 +					if (capture_current_frame || m_flattener.is_enabled()) [[unlikely]]
 +					{
@@ -10238,7 +10294,12 @@ index bc04cb611..89abb7400 100644
 +
 +		// "fifo-fast-path" (v02.42): as many of them as possible straight from FIFO memory, the rest (and the
 +		// packet the fast path stopped at) the normal way
-+		if (batch && !(off & 32768) && !capture_current_frame && !m_flattener.is_enabled() && !g_cfg.core.rsx_fifo_accuracy &&
++		// v02.81 ("fifo-fast-atomic", switch bit 43, starts off): also with RSX FIFO Fetch Accuracy: Atomic, the default
++		// (not with the ordered modes) - out of the atomic fetch's copy, see ps4_fifo_fast
++		const bool fast_mode = !g_cfg.core.rsx_fifo_accuracy ||
++			(g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::atomic && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 2048u));
++
++		if (batch && !(off & 32768) && !capture_current_frame && !m_flattener.is_enabled() && fast_mode &&
 +			performance_counters.state == FIFO::state::running)
 +		{
 +			fast = ps4_fifo_fast(64);
@@ -19110,10 +19171,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..e0726a1e9
+index 000000000..8963c55ef
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3254 @@
+@@ -0,0 +1,3266 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -19587,6 +19648,7 @@ index 000000000..e0726a1e9
 +	{"fifo-fast-call", 1099511627776ull, "RSX FIFO fast path inside a subroutine (CALL ... RETURN): stops only where the position is PUT, as the normal path does, instead of at every packet (inFamous keeps a frame in call lists). The fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"spu-obj-cache", 2199023255552ull, "the machine code LLVM makes for an SPU program is kept on disk under the hash of the program's IR and loaded at the next start instead of generated again: the 20-200 s of SPU compiling at every game start are mostly that. spu-obj-<block size>-ps4-v1.pack next to the game's SPU cache (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
++	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. STARTS OFF until it has been run on a console: /data/rpcs3/yes-fifo-fast-atomic.txt at the start or \"opt fifo-fast-atomic on\" (RSXFIFO.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
@@ -22118,6 +22180,17 @@ index 000000000..e0726a1e9
 +		{
 +			s_ps4_opt_user_off |= opt.bit;
 +			ps4_trace("opt: %s off (no-%s.txt)", opt.name, opt.name);
++		}
++	}
++
++	// v02.81: switches that start off until a console test has cleared them. On with /data/rpcs3/yes-<name>.txt at
++	// the start or the hook's "opt <name> on"
++	for (const auto& opt : c_ps4_rsx_opts)
++	{
++		if (std::string_view(opt.name) == "fifo-fast-atomic" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
++		{
++			s_ps4_opt_user_off |= opt.bit;
++			ps4_trace("opt: %s off (new, starts off: yes-%s.txt or \"opt %s on\" switches it on)", opt.name, opt.name, opt.name);
 +		}
 +	}
 +

@@ -1020,7 +1020,7 @@ the minutes at every start; a fast path for the FIFO in Atomic mode.
   presses came at 155 and 185 s of uptime, during the compile. `infa_shot.py` now sends none once the loading screen
   (8 draws a frame) has been seen. Hands off the controller while it measures.
 
-**v02.80** (built 2026-11-29, not yet run on a console):
+**v02.80** (built 2026-11-29; it never left the package folder - v02.81 carries all of it; not yet run on a console):
 
 - **`spu-obj-cache`** (switch bit 41, on): the machine code LLVM makes for an SPU program is kept on disk and loaded
   at the next start instead of generated again. RPCS3 keeps the programs a game ran, not their code (above): every
@@ -1054,6 +1054,32 @@ the minutes at every start; a fast path for the FIFO in Atomic mode.
   the PUT value read, not only inside a subroutine: it is compared with PUT itself (read once per call of the fast
   path), as the normal path compares it. Only matters with RSX FIFO Fetch Accuracy: Fast.
 
-Next, from these numbers: a fast path for the FIFO in Atomic mode (the default: every game without Fast in its
-config would get what inFamous got from Fast, about 5% where the RSX thread is the limit) - the packets read out of
-the 128-byte lines the atomic fetch already copies.
+**v02.81** (built 2026-11-29, not yet run on a console):
+
+- **`fifo-fast-atomic`** (switch bit 43, **starts off**): the FIFO fast path with RSX FIFO Fetch Accuracy: Atomic, the
+  default - so far it only ran with Fast. With Atomic the commands come out of the copy `FIFO_control::fetch_u32`
+  makes: up to 1 KiB, each 128-byte line a consistent snapshot, never anything past the PUT it read. The fast path
+  now asks `fetch_u32` for a packet's header exactly as the normal path would (the same call at the same position:
+  the copy is fetched anew when the position has left it), takes a packet that lies whole inside the copy straight
+  from it, and leaves every other one - a packet across the copy's end, flow control, a NOP, nothing to read - to
+  the normal path, which fetches on as it goes. After a handler that left arguments it checks that the copy is still
+  the one it reads from (`flush_fifo` replaces it). Not with the ordered modes.
+  - Why: inFamous got 5.3% from Fast once the fast path worked there, and on v02.24 the FIFO read was 23% of the RSX
+    thread in the Tekken 6 menu with Atomic (`run_FIFO` 10.6%, `fetch_u32` 6.2%, `read` 6.0%). Nearly every game
+    runs with Atomic.
+  - It starts off because it changes how every game on default settings reads its commands and has not run on a
+    console. On: `opt fifo-fast-atomic on` (live) or `/data/rpcs3/yes-fifo-fast-atomic.txt` at the start. Until
+    then the trace says `opt: fifo-fast-atomic off (new, starts off: ...)` at the start and the status lines carry
+    `| off: fifo-fast-atomic`. (`ab all` of ps4hook.py leaves it on for the rest of that run.)
+  - To measure: inFamous's standing title shot with Atomic, `tools/liveab.py` with `opt fifo-fast-atomic on` against
+    `off`; the `rsx fifo:` line (with Atomic it showed 0 fast path calls, now it must show them); the picture; then
+    other games on defaults. Default on only after that.
+- Seen while writing it, not touched: the fast path's stop for a frame capture or the FIFO flattener coming on inside
+  a handler leaves the FIFO at a packet's last argument when that handler took all the arguments left - the normal
+  path would then read that argument as a header. Neither comes on in the middle of a packet on the PS4 so far.
+
+**Tekken 6 as the user plays it** (2026-11-29, v02.79): a fight on the rain stage, "almost 50 FPS". The hook's status
+during that session (read-only): 53.6 fps at 419 draws a frame (main thread 82%, RSX thread 80%, six SPU threads
+56-60%), 55.6 at 236, the Offline Mode menu 51-52 at 610. The Practice fights measured in this file draw 730-1,000 a
+frame and run 38-43 fps: a Practice fight here is not what the user's match costs. To measure once: the same stage in
+Arcade or Versus next to Practice, same build.
