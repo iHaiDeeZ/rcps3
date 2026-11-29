@@ -294,6 +294,22 @@ index e8c7ab6e9..2660ebedb 100644
  #else
  	static const std::string s_dir = []
  	{
+diff --git a/Utilities/JIT.h b/Utilities/JIT.h
+index 33f4fa40b..9144162a0 100644
+--- a/Utilities/JIT.h
++++ b/Utilities/JIT.h
+@@ -570,6 +570,11 @@ public:
+ 	// Add module (not cached)
+ 	void add(std::unique_ptr<llvm::Module> _module);
+ 
++	// PS4 (rpcs3, v02.80): add module through the SPU object store (Emu/Cell/SPUHLE.cpp). The object LLVM made for
++	// the same IR before is loaded if `file` has it; else it is generated and kept there. True: it came from the file.
++	// key_ns: nanoseconds spent on the key (the SHA-1 of the module's bitcode)
++	bool add_ps4_obj(std::unique_ptr<llvm::Module> _module, const std::string& file, u64* key_ns = nullptr);
++
+ 	// Returns false after LLVM fatal recovery. The compiler must be discarded.
+ 	bool try_add(std::unique_ptr<llvm::Module> _module, std::string& error);
+ 
 diff --git a/Utilities/JITASM.cpp b/Utilities/JITASM.cpp
 index 962f347bf..9cfe20898 100644
 --- a/Utilities/JITASM.cpp
@@ -346,6 +362,127 @@ index 962f347bf..9cfe20898 100644
  #ifdef __linux__
  #if 0
  	static const struct tmp_perf_map
+diff --git a/Utilities/JITLLVM.cpp b/Utilities/JITLLVM.cpp
+index 46a6c3ff6..5f7947a17 100644
+--- a/Utilities/JITLLVM.cpp
++++ b/Utilities/JITLLVM.cpp
+@@ -9,6 +9,8 @@
+ #include "util/vm.hpp"
+ #include "util/asm.hpp"
+ #include "Crypto/unzip.h"
++#include "Crypto/sha1.h"
++#include <chrono>
+ 
+ #include <charconv>
+ 
+@@ -46,6 +48,11 @@ LOG_CHANNEL(jit_log, "JIT");
+ #include "llvm/ExecutionEngine/JITEventListener.h"
+ #include "llvm/Object/ObjectFile.h"
+ #include "llvm/Object/SymbolSize.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/Bitcode/BitcodeWriter.h"
++#include "llvm/Config/llvm-config.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/raw_ostream.h"
+ #ifdef _MSC_VER
+ #pragma warning(pop)
+ #else
+@@ -880,6 +887,95 @@ void jit_compiler::add(std::unique_ptr<llvm::Module> _module)
+ 	}
+ }
+ 
++// PS4 (rpcs3, v02.80): the SPU object store (Emu/Cell/SPUHLE.cpp)
++std::vector<char> ps4_spu_obj_read(const std::string& file_path, const std::string& sig, const u8* key16, u32& usize);
++bool ps4_spu_obj_unpack(const std::vector<char>& packed, char* dst, u32 usize, const u8* key16);
++void ps4_spu_obj_store(const u8* key16, const char* data, usz size);
++
++namespace
++{
++	// The object LLVM made for a module before, found by the SHA-1 of the module's bitcode: the same IR, the same code
++	class ps4_object_cache final : public llvm::ObjectCache
++	{
++		u8 m_key[20]{};
++		const std::string& m_file;
++		const std::string m_sig;
++
++	public:
++		bool hit = false;
++
++		ps4_object_cache(const llvm::Module& _module, const std::string& file, std::string sig)
++			: m_file(file)
++			, m_sig(std::move(sig))
++		{
++			llvm::SmallVector<char, 0> bitcode;
++			{
++				llvm::raw_svector_ostream out(bitcode);
++				llvm::WriteBitcodeToFile(_module, out);
++			}
++
++			sha1_context ctx;
++			sha1_starts(&ctx);
++			sha1_update(&ctx, reinterpret_cast<const u8*>(bitcode.data()), bitcode.size());
++			sha1_finish(&ctx, m_key);
++		}
++
++		~ps4_object_cache() override = default;
++
++		void notifyObjectCompiled(const llvm::Module*, llvm::MemoryBufferRef obj) override
++		{
++			ps4_spu_obj_store(m_key, obj.getBufferStart(), obj.getBufferSize());
++		}
++
++		std::unique_ptr<llvm::MemoryBuffer> getObject(const llvm::Module*) override
++		{
++			u32 usize = 0;
++			const std::vector<char> packed = ps4_spu_obj_read(m_file, m_sig, m_key, usize);
++
++			if (packed.empty())
++			{
++				return nullptr;
++			}
++
++			auto buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(usize, "spu-obj");
++
++			if (!buf || !ps4_spu_obj_unpack(packed, buf->getBufferStart(), usize, m_key))
++			{
++				return nullptr;
++			}
++
++			hit = true;
++			return buf;
++		}
++	};
++}
++
++bool jit_compiler::add_ps4_obj(std::unique_ptr<llvm::Module> _module, const std::string& file, u64* key_ns)
++{
++	const auto t0 = std::chrono::steady_clock::now();
++	ps4_object_cache cache(*_module, file, fmt::format("LLVM %s %s", LLVM_VERSION_STRING, m_cpu));
++
++	if (key_ns)
++	{
++		*key_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++	}
++
++	m_engine->setObjectCache(&cache);
++
++	const auto ptr = _module.get();
++	m_engine->addModule(std::move(_module));
++	m_engine->generateCodeForModule(ptr);
++	m_engine->setObjectCache(nullptr);
++
++	for (auto& func : ptr->functions())
++	{
++		// Delete IR to lower memory consumption
++		func.deleteBody();
++	}
++
++	return cache.hit;
++}
++
+ bool jit_compiler::try_add(std::unique_ptr<llvm::Module> _module, std::string& error)
+ {
+ 	const auto ptr = _module.get();
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
 index 322333c11..94773bc5b 100644
 --- a/Utilities/Thread.cpp
@@ -1708,7 +1845,7 @@ index 6794294f5..815fe51ff 100644
  		u32 guest_code_size = 0;
  		u32 min_addr = umax;
 diff --git a/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp b/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
-index e694d44e7..1602d89f8 100644
+index e694d44e7..7275bd0c6 100644
 --- a/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
 @@ -259,6 +259,26 @@ DECLARE(spu_runtime::tr_branch) = []
@@ -1738,7 +1875,34 @@ index e694d44e7..1602d89f8 100644
  DECLARE(spu_runtime::tr_interpreter) = []
  {
  	jit_write_guard jit_guard;
-@@ -2209,11 +2229,14 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
+@@ -1313,18 +1333,26 @@ void spu_cache::initialize(bool build_existing_cache)
+ 
+ 	spu_log.notice("SPU Runtime: Workers built %u programs.", built_total);
+ 
++	// PS4 (rpcs3, v02.80): the SPU object store's line for the trace. Only after a whole start-up compile has every
++	// program asked for its object, so only then may records nobody asked for be dropped (SPUHLE.cpp)
++	extern void ps4_spu_obj_report(bool startup);
++
+ 	if (Emu.IsStopped())
+ 	{
+ 		spu_log.error("SPU Runtime: Cache building aborted.");
++		ps4_spu_obj_report(false);
+ 		return;
+ 	}
+ 
+ 	if (fail_flag)
+ 	{
+ 		spu_log.fatal("SPU Runtime: Cache building failed (out of memory).");
++		ps4_spu_obj_report(false);
+ 		return;
+ 	}
+ 
++	ps4_spu_obj_report(build_existing_cache && !func_list.empty());
++
+ 	if ((g_cfg.core.spu_decoder == spu_decoder_type::asmjit || g_cfg.core.spu_decoder == spu_decoder_type::llvm) && !func_list.empty())
+ 	{
+ 		spu_log.success("SPU Runtime: Built %u functions.", func_list.size());
+@@ -2209,11 +2237,14 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
  	pthread_jit_write_protect_np(false);
  #endif
  	auto program = spu.jit->analyse(spu._ptr<u32>(0), spu.pc);
@@ -1755,10 +1919,10 @@ index e694d44e7..1602d89f8 100644
  	{
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..548798a65
+index 000000000..6a3aa7216
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,1123 @@
+@@ -0,0 +1,1554 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
@@ -1776,6 +1940,8 @@ index 000000000..548798a65
 +#include "Utilities/StrUtil.h"
 +#include "Utilities/mutex.h"
 +#include "Crypto/sha1.h"
++#include <zstd.h>
++#include <chrono>
 +
 +// PS4 (rpcs3): SPU HLE - known hot SPU programs replaced with native code (v02.00)
 +//
@@ -2881,6 +3047,435 @@ index 000000000..548798a65
 +	sha1_update(&ctx, reinterpret_cast<const u8*>(func.data.data()), func.data.size() * 4);
 +	sha1_finish(&ctx, output);
 +	return fmt::format("__spu-0x%05x-%s", func.entry_point, fmt::base57(output));
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// PS4 (rpcs3, v02.80): the machine code of SPU programs kept on disk ("spu-obj-cache", switch bit 41)
++//
++// RPCS3 keeps the SPU programs a game ran (spu-<block size>-v1-tane.dat), not their machine code, and builds every one
++// of them again at every start: inFamous 180-200 s, Tekken Tag Tournament 2 about 70 s, with seven threads at work -
++// nearly all of it LLVM turning finished IR into x86. That part is kept now. The object file LLVM emits for a program
++// is stored under the SHA-1 of the program's IR (its bitcode); when the same IR comes up again - the next start - its
++// object is read from disk and loaded instead of generated.
++//
++// The IR is still built every time. So everything the object needs from this run is bound by name while it loads,
++// exactly as for a fresh one (helper functions, the dispatcher, branch patch points, the guards of compiled-in
++// masks), and the key covers all the code is made from: the SPU program, the settings, the port's switches, the
++// learned shuffle masks. A changed translator makes another IR and so another key: nothing stale is ever picked up.
++//
++// One file per game and block size, next to its SPU cache: spu-obj-<block size>-ps4-v1.pack = a 64-byte header (who generated the code: LLVM
++// version, CPU, an epoch number) and records {magic, compressed size, size, 0, key[16]} + zstd data (with zstd's
++// checksum). A header that doesn't match empties the file; a torn tail is cut off; a record that doesn't unpack
++// counts as missing. Records no start asked for any more are dropped once they are two thirds of the file and 64 MiB
++// (so two settings used in turn both keep their code).
++// ---------------------------------------------------------------------------------------------------------------------
++#ifdef __ORBIS__
++extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp
++#endif
++
++bool ps4_spu_obj_on()
++{
++#ifdef __ORBIS__
++	return !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 512u);
++#else
++	return false;
++#endif
++}
++
++namespace
++{
++	struct ps4_obj_key
++	{
++		u64 lo, hi;
++
++		bool operator==(const ps4_obj_key& r) const
++		{
++			return lo == r.lo && hi == r.hi;
++		}
++	};
++
++	struct ps4_obj_key_hash
++	{
++		usz operator()(const ps4_obj_key& k) const
++		{
++			return static_cast<usz>(k.lo);
++		}
++	};
++
++	struct ps4_obj_rec
++	{
++		u64 offset; // of the data
++		u32 csize;
++		u32 usize;
++		bool used; // asked for or written in this run
++	};
++
++	struct ps4_obj_rec_head
++	{
++		u32 magic;
++		u32 csize;
++		u32 usize;
++		u32 zero;
++		u8 key[16];
++	};
++
++	constexpr u32 c_obj_rec_magic = 0x314a424f; // "OBJ1"
++	constexpr u32 c_obj_epoch = 1; // + 1 when the code generator's setup changes (Utilities/JITLLVM.cpp: level, model)
++	constexpr u64 c_obj_file_max = 1536ull << 20;
++
++	struct ps4_obj_store
++	{
++		shared_mutex mutex;
++		fs::file file;
++		std::string path;
++		std::array<char, 64> head{};
++		std::unordered_map<ps4_obj_key, ps4_obj_rec, ps4_obj_key_hash> index;
++		u64 end = 0; // where the next record goes
++		bool opened = false;
++		bool usable = false;
++
++		// Counters since the last report
++		std::atomic<u64> hits{0}, misses{0}, bad{0}, stored{0}, bytes_in{0}, bytes_out{0}, bytes_obj{0};
++		std::atomic<u64> ns[8]{};
++
++		void open(const std::string& file_path, const std::string& sig)
++		{
++			if (opened && path == file_path)
++			{
++				return;
++			}
++
++			if (opened)
++			{
++				// Another game (or block size) in the same process: its own file
++				file.close();
++				index.clear();
++				usable = false;
++				end = 0;
++				head = {};
++			}
++
++			opened = true;
++			path = file_path;
++
++			const u32 version = 1, epoch = c_obj_epoch;
++			std::memcpy(head.data(), "RPS4SOBJ", 8);
++			std::memcpy(head.data() + 8, &version, 4);
++			std::memcpy(head.data() + 12, &epoch, 4);
++			std::memcpy(head.data() + 16, sig.data(), std::min<usz>(sig.size(), 47));
++
++			if (!file.open(path, fs::read + fs::write + fs::create))
++			{
++#ifdef __ORBIS__
++				ps4_trace("SPU objects: %s cannot be opened (%s): nothing kept", path.c_str(), fmt::format("%s", fs::g_tls_error).c_str());
++#endif
++				return;
++			}
++
++			const u64 size = file.size();
++			std::array<char, 64> have{};
++
++			if (size < 64 || file.read(have.data(), 64) != 64 || have != head)
++			{
++				file.trunc(0);
++				file.seek(0);
++
++				if (file.write(head.data(), 64) != 64)
++				{
++					file.close();
++					return;
++				}
++
++				end = 64;
++#ifdef __ORBIS__
++				ps4_trace(size ? "SPU objects: %s was made by another code generator (%u MiB): emptied" : "SPU objects: new file %s", path.c_str(), static_cast<u32>(size >> 20));
++#endif
++			}
++			else
++			{
++				// The record heads, from the start to the end of the file
++				u64 pos = 64;
++
++				while (pos + sizeof(ps4_obj_rec_head) <= size)
++				{
++					ps4_obj_rec_head h;
++					file.seek(pos);
++
++					if (file.read(&h, sizeof(h)) != sizeof(h) || h.magic != c_obj_rec_magic || h.zero || !h.csize || !h.usize ||
++						h.usize > (512u << 20) || pos + sizeof(h) + h.csize > size)
++					{
++						break;
++					}
++
++					ps4_obj_key key;
++					std::memcpy(&key, h.key, 16);
++					index[key] = {pos + sizeof(h), h.csize, h.usize, false};
++					pos += sizeof(h) + h.csize;
++				}
++
++				end = pos;
++
++				if (pos != size)
++				{
++					file.trunc(pos);
++				}
++
++#ifdef __ORBIS__
++				ps4_trace("SPU objects: %s - %u programs, %u MiB%s", path.c_str(), static_cast<u32>(index.size()), static_cast<u32>(end >> 20),
++					pos != size ? " (a torn end cut off)" : "");
++#endif
++			}
++
++			usable = true;
++		}
++	};
++
++	ps4_obj_store& get_obj_store()
++	{
++		static ps4_obj_store s;
++		return s;
++	}
++
++	struct ps4_zstd_cctx
++	{
++		ZSTD_CCtx* ctx = nullptr;
++
++		~ps4_zstd_cctx()
++		{
++			if (ctx)
++			{
++				ZSTD_freeCCtx(ctx);
++			}
++		}
++	};
++}
++
++// The stored object of this key, still packed (empty: none), and its unpacked size
++std::vector<char> ps4_spu_obj_read(const std::string& file_path, const std::string& sig, const u8* key16, u32& usize)
++{
++	std::vector<char> out;
++	auto& s = get_obj_store();
++	ps4_obj_key key;
++	std::memcpy(&key, key16, 16);
++
++	std::lock_guard lock(s.mutex);
++	s.open(file_path, sig);
++
++	if (!s.usable)
++	{
++		return out;
++	}
++
++	const auto found = s.index.find(key);
++
++	if (found == s.index.end())
++	{
++		s.misses++;
++		return out;
++	}
++
++	out.resize(found->second.csize);
++	s.file.seek(found->second.offset);
++
++	if (s.file.read(out.data(), out.size()) != out.size())
++	{
++		s.index.erase(found);
++		s.bad++;
++		out.clear();
++		return out;
++	}
++
++	found->second.used = true;
++	usize = found->second.usize;
++	return out;
++}
++
++// Unpacks what ps4_spu_obj_read gave; false: damaged (the record is forgotten, the program gets compiled)
++bool ps4_spu_obj_unpack(const std::vector<char>& packed, char* dst, u32 usize, const u8* key16)
++{
++	auto& s = get_obj_store();
++	const usz got = ZSTD_decompress(dst, usize, packed.data(), packed.size());
++
++	if (ZSTD_isError(got) || got != usize)
++	{
++		ps4_obj_key key;
++		std::memcpy(&key, key16, 16);
++		std::lock_guard lock(s.mutex);
++		s.index.erase(key);
++		s.bad++;
++		return false;
++	}
++
++	s.hits++;
++	s.bytes_in += packed.size();
++	s.bytes_obj += usize;
++	return true;
++}
++
++void ps4_spu_obj_store(const u8* key16, const char* data, usz size)
++{
++	auto& s = get_obj_store();
++
++	if (!size || size > (512u << 20))
++	{
++		return;
++	}
++
++	thread_local ps4_zstd_cctx tls;
++
++	if (!tls.ctx)
++	{
++		tls.ctx = ZSTD_createCCtx();
++
++		if (!tls.ctx)
++		{
++			return;
++		}
++
++		ZSTD_CCtx_setParameter(tls.ctx, ZSTD_c_compressionLevel, 1);
++		ZSTD_CCtx_setParameter(tls.ctx, ZSTD_c_checksumFlag, 1);
++	}
++
++	std::vector<char> packed(ZSTD_compressBound(size));
++	const usz csize = ZSTD_compress2(tls.ctx, packed.data(), packed.size(), data, size);
++
++	if (ZSTD_isError(csize) || !csize)
++	{
++		return;
++	}
++
++	ps4_obj_rec_head h{c_obj_rec_magic, static_cast<u32>(csize), static_cast<u32>(size), 0, {}};
++	std::memcpy(h.key, key16, 16);
++	ps4_obj_key key;
++	std::memcpy(&key, key16, 16);
++
++	std::lock_guard lock(s.mutex);
++
++	if (!s.usable || s.end + sizeof(h) + csize > c_obj_file_max)
++	{
++		return;
++	}
++
++	s.file.seek(s.end);
++
++	if (s.file.write(&h, sizeof(h)) != sizeof(h) || s.file.write(packed.data(), csize) != csize)
++	{
++		// Disk full, most likely: stop writing, keep what is whole
++		s.file.trunc(s.end);
++		s.usable = false;
++#ifdef __ORBIS__
++		ps4_trace("SPU objects: writing %s failed (%s): no more objects kept in this run", s.path.c_str(), fmt::format("%s", fs::g_tls_error).c_str());
++#endif
++		return;
++	}
++
++	s.index[key] = {s.end + sizeof(h), static_cast<u32>(csize), static_cast<u32>(size), true};
++	s.end += sizeof(h) + csize;
++	s.stored++;
++	s.bytes_out += csize;
++}
++
++// Nanoseconds a compile spent in one of its parts: 0 building the IR, 1 the IR passes, 2 verification, 3 the key,
++// 4 code generation, 5 loading a stored object, 6 linking
++void ps4_spu_obj_time(u32 part, u64 ns)
++{
++	get_obj_store().ns[part & 7] += ns;
++}
++
++// A line for the trace; `startup`: the start-up compile is over - every program of the game's SPU cache has asked for
++// its object, so a record nobody asked for belongs to IR that is no longer made
++void ps4_spu_obj_report(bool startup)
++{
++	auto& s = get_obj_store();
++	std::lock_guard lock(s.mutex);
++
++	if (!s.opened)
++	{
++		return;
++	}
++
++	u64 live = 64, dead = 0;
++	u32 dead_count = 0;
++
++	for (const auto& [key, rec] : s.index)
++	{
++		(rec.used ? live : dead) += sizeof(ps4_obj_rec_head) + rec.csize;
++		dead_count += !rec.used;
++	}
++
++	const auto sec = [&](u32 i) { return static_cast<double>(s.ns[i].exchange(0)) / 1e9; };
++	const u64 hits = s.hits.exchange(0), misses = s.misses.exchange(0), bad = s.bad.exchange(0), stored = s.stored.exchange(0);
++	const double t_ir = sec(0), t_pass = sec(1), t_verify = sec(2), t_key = sec(3), t_gen = sec(4), t_load = sec(5), t_link = sec(6);
++
++#ifdef __ORBIS__
++	ps4_trace("SPU objects: %llu programs from disk (%.1f MiB read, %.1f MiB of objects), %llu generated (%llu kept, %.1f MiB written)%s | thread time: "
++		"building the IR %.1f s, IR passes %.1f, verification %.1f, key %.1f, code generation %.1f, loading stored objects %.1f, linking %.1f | file %.1f MiB, %u programs",
++		static_cast<unsigned long long>(hits), s.bytes_in.exchange(0) / 1048576., s.bytes_obj.exchange(0) / 1048576., static_cast<unsigned long long>(misses),
++		static_cast<unsigned long long>(stored), s.bytes_out.exchange(0) / 1048576., bad ? fmt::format(", %u damaged", bad).c_str() : "",
++		t_ir, t_pass, t_verify, t_key, t_gen, t_load, t_link, s.end / 1048576., static_cast<u32>(s.index.size()));
++#endif
++
++	if (!startup || !s.usable || dead < (64u << 20) || dead * 3 < s.end * 2)
++	{
++		return;
++	}
++
++	// Rewrite the file with the records of this run only
++	const std::string tmp = s.path + ".tmp";
++	fs::file out(tmp, fs::rewrite);
++	bool ok = out && out.write(s.head.data(), 64) == 64;
++	std::unordered_map<ps4_obj_key, ps4_obj_rec, ps4_obj_key_hash> index;
++	std::vector<char> buf;
++	u64 pos = 64;
++
++	for (const auto& [key, rec] : s.index)
++	{
++		if (!ok)
++		{
++			break;
++		}
++
++		if (!rec.used)
++		{
++			continue;
++		}
++
++		ps4_obj_rec_head h{c_obj_rec_magic, rec.csize, rec.usize, 0, {}};
++		std::memcpy(h.key, &key, 16);
++		buf.resize(rec.csize);
++		s.file.seek(rec.offset);
++		ok = s.file.read(buf.data(), buf.size()) == buf.size() && out.write(&h, sizeof(h)) == sizeof(h) && out.write(buf.data(), buf.size()) == buf.size();
++		index[key] = {pos + sizeof(h), rec.csize, rec.usize, true};
++		pos += sizeof(h) + rec.csize;
++	}
++
++	out.close();
++
++	if (ok)
++	{
++		s.file.close();
++		ok = fs::rename(tmp, s.path, true) && s.file.open(s.path, fs::read + fs::write);
++
++		if (ok)
++		{
++			s.index = std::move(index);
++			s.end = pos;
++		}
++		else
++		{
++			s.usable = false;
++		}
++	}
++
++	if (!ok)
++	{
++		fs::remove_file(tmp);
++	}
++
++#ifdef __ORBIS__
++	ps4_trace(ok ? "SPU objects: %u programs no start asks for any more dropped (%.1f MiB), file now %.1f MiB" : "SPU objects: the file could not be rewritten without its %u unused programs (%.1f MiB)",
++		dead_count, dead / 1048576., pos / 1048576.);
++#endif
 +}
 diff --git a/rpcs3/Emu/Cell/SPUHLE_ears.inc b/rpcs3/Emu/Cell/SPUHLE_ears.inc
 new file mode 100755
@@ -4396,10 +4991,10 @@ index 000000000..8f90d6634
 +#pragma clang diagnostic pop
 +#endif
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..6068a9cb4 100644
+index c444e5e98..3aadf4ae9 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-@@ -54,12 +54,24 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
+@@ -54,12 +54,33 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
  #include <llvm/Transforms/Scalar/LICM.h>
  #include <llvm/Transforms/Scalar/LoopPassManager.h>
  #include <llvm/Transforms/Scalar/SimplifyCFG.h>
@@ -4421,10 +5016,19 @@ index c444e5e98..6068a9cb4 100644
 +void* ps4_spu_spec_learn_item(const spu_program& func, const std::string& hash, const std::string& cache_path);
 +void ps4_spu_spec_learn(spu_thread* spu, u8* ls, u64 item_ptr);
 +
++// PS4 (rpcs3, v02.80): the SPU object store (SPUHLE.cpp; the LLVM side of it is jit_compiler::add_ps4_obj)
++bool ps4_spu_obj_on();
++void ps4_spu_obj_time(u32 part, u64 ns);
++
++static u64 ps4_now_ns()
++{
++	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
  #ifdef ARCH_ARM64
  #include "Emu/CPU/Backends/AArch64/AArch64JIT.h"
  
-@@ -224,6 +236,41 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -224,6 +245,41 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	// Function chunk list for processing
  	std::vector<u32> m_function_queue;
  
@@ -4466,7 +5070,31 @@ index c444e5e98..6068a9cb4 100644
  	// Add or get the function chunk
  	function_info* add_function(u32 addr)
  	{
-@@ -700,10 +747,49 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -291,6 +347,23 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+ 		return &empl.first->second;
+ 	}
+ 
++	// PS4 (rpcs3, v02.80): a host address or value the code needs, as an external symbol that is bound when the code
++	// is loaded instead of a number in the code. The SPU object store finds a program's machine code by its IR, so
++	// the IR has to be the same at every start: a heap address in it would make every start a new program
++	llvm::Value* ps4_host_value(const std::string& name, u64 value)
++	{
++		// (an external function's address, as get_segment_base() takes it)
++		const auto type = llvm::FunctionType::get(get_type<void>(), {}, false);
++		const auto func = llvm::cast<llvm::Function>(m_module->getOrInsertFunction(name, type).getCallee());
++		m_engine->updateGlobalMapping(name, value);
++		return m_ir->CreatePtrToInt(func, get_type<u64>());
++	}
++
++	llvm::Value* ps4_host_ptr(const std::string& name, u64 address)
++	{
++		return m_ir->CreateIntToPtr(ps4_host_value(name, address), get_type<u64*>());
++	}
++
+ 	// Create tail call to the function chunk (non-tail calls are just out of question)
+ 	void tail_chunk(llvm::FunctionCallee callee, llvm::Value* base_pc = nullptr)
+ 	{
+@@ -700,10 +773,49 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  		return bitcast<f64[4]>(val);
  	}
  
@@ -4516,7 +5144,7 @@ index c444e5e98..6068a9cb4 100644
  		const auto d = double_as_uint64(val);
  		const auto s = m_ir->CreateAnd(m_ir->CreateLShr(d, 32), 0x80000000);
  		const auto m = m_ir->CreateXor(m_ir->CreateLShr(d, 29), 0x40000000);
-@@ -715,6 +801,20 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -715,6 +827,20 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	{
  		ensure(val && val->getType() == get_type<u32[4]>());
  
@@ -4537,7 +5165,7 @@ index c444e5e98..6068a9cb4 100644
  		const auto x = m_ir->CreateZExt(val, get_type<u64[4]>());
  
  #ifdef ARCH_X64
-@@ -772,6 +872,18 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -772,6 +898,18 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	// Expand 32-bit mask for xfloat values to 64-bit, 29 least significant bits are always zero
  	llvm::Value* conv_xfloat_mask(llvm::Value* val)
  	{
@@ -4556,7 +5184,7 @@ index c444e5e98..6068a9cb4 100644
  		const auto d = m_ir->CreateZExt(val, get_type<u64[4]>());
  		const auto s = m_ir->CreateShl(m_ir->CreateAnd(d, 0x80000000), 32);
  		const auto e = m_ir->CreateLShr(m_ir->CreateAShr(m_ir->CreateShl(d, 33), 4), 1);
-@@ -1669,6 +1781,10 @@ public:
+@@ -1669,6 +1807,10 @@ public:
  		const u32 start0 = _func.entry_point;
  		const usz func_size = _func.data.size();
  
@@ -4567,7 +5195,17 @@ index c444e5e98..6068a9cb4 100644
  		const auto add_loc = m_spurt->add_empty(std::move(_func));
  
  		if (!add_loc)
-@@ -1719,6 +1835,54 @@ public:
+@@ -1703,6 +1845,9 @@ public:
+ 			}
+ 		}
+ 
++		// PS4 (rpcs3, v02.80): where a compile's time goes ("SPU objects:" in the trace): building the IR from here
++		const u64 ps4_tm0 = ps4_now_ns();
++
+ 		{
+ 			sha1_context ctx;
+ 			u8 output[20];
+@@ -1719,6 +1864,54 @@ public:
  			m_hash_start = hash_start;
  		}
  
@@ -4622,7 +5260,7 @@ index c444e5e98..6068a9cb4 100644
  #ifdef ARCH_ARM64
  		m_use_tbl2 = !g_spu_llvm_compile_context || g_spu_llvm_compile_context->use_tbl2;
  
-@@ -1730,6 +1894,10 @@ public:
+@@ -1730,6 +1923,10 @@ public:
  
  		spu_log.notice("Building function 0x%x... (size %u, %s)", func.entry_point, func.data.size(), m_hash);
  
@@ -4633,7 +5271,7 @@ index c444e5e98..6068a9cb4 100644
  		m_pos = func.lower_bound;
  		m_base = func.entry_point;
  		m_size = ::size32(func.data) * 4;
-@@ -1740,6 +1908,11 @@ public:
+@@ -1740,6 +1937,11 @@ public:
  
  		std::string function_log;
  
@@ -4645,7 +5283,7 @@ index c444e5e98..6068a9cb4 100644
  		this->dump(func, function_log);
  		bool to_log_func = false;
  
-@@ -1773,8 +1946,12 @@ public:
+@@ -1773,8 +1975,12 @@ public:
  
  		m_engine->clearAllGlobalMappings();
  
@@ -4659,7 +5297,7 @@ index c444e5e98..6068a9cb4 100644
  		_module->setTargetTriple(Triple(jit_compiler::triple2()));
  		_module->setDataLayout(m_jit.get_engine().getTargetMachine()->createDataLayout());
  		m_module = _module.get();
-@@ -1784,7 +1961,7 @@ public:
+@@ -1784,7 +1990,7 @@ public:
  		m_ir = &irb;
  
  		// Add entry function (contains only state/code check)
@@ -4668,7 +5306,7 @@ index c444e5e98..6068a9cb4 100644
  		const auto main_arg2 = main_func->getArg(2);
  		main_func->setCallingConv(CallingConv::GHC);
  		set_function(main_func);
-@@ -2466,6 +2643,57 @@ public:
+@@ -2466,6 +2672,57 @@ public:
  
  		// Increase block counter with statistics
  		m_ir->SetInsertPoint(label_body);
@@ -4681,7 +5319,7 @@ index c444e5e98..6068a9cb4 100644
 +		// on (no game audio, a core lost, three log lines every 5 ms)
 +		if (m_ps4_learn)
 +		{
-+			call("ps4_spu_spec_learn", &ps4_spu_spec_learn, m_thread, m_lsptr, m_ir->getInt64(reinterpret_cast<u64>(m_ps4_learn)));
++			call("ps4_spu_spec_learn", &ps4_spu_spec_learn, m_thread, m_lsptr, ps4_host_value(m_hash + "-learn", reinterpret_cast<u64>(m_ps4_learn)));
 +		}
 +
 +		if (!m_ps4_spec.empty())
@@ -4709,7 +5347,7 @@ index c444e5e98..6068a9cb4 100644
 +			m_ir->CreateCondBr(bad, label_spec_fail, label_spec_ok, m_md_unlikely);
 +			m_ir->SetInsertPoint(label_spec_fail);
 +			ps4_spec_slot = ps4_spu_spec_id(m_hash, func);
-+			const auto spec_repl = call("ps4_spu_spec_fail", &ps4_spu_spec_fail, m_thread, m_lsptr, m_ir->getInt64(ps4_spec_slot));
++			const auto spec_repl = call("ps4_spu_spec_fail", &ps4_spu_spec_fail, m_thread, m_lsptr, ps4_host_value(m_hash + "-spec", ps4_spec_slot));
 +			const auto label_spec_repl = BasicBlock::Create(m_context, "", m_function);
 +			const auto label_spec_none = BasicBlock::Create(m_context, "", m_function);
 +			m_ir->CreateCondBr(m_ir->CreateIsNotNull(spec_repl), label_spec_repl, label_spec_none);
@@ -4726,7 +5364,16 @@ index c444e5e98..6068a9cb4 100644
  		const auto pbcount = spu_ptr(&spu_thread::block_counter);
  		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), pbcount), m_ir->getInt64(check_iterations)), pbcount);
  
-@@ -3863,6 +4091,23 @@ public:
+@@ -3835,6 +4092,8 @@ public:
+ 			m_function_table->eraseFromParent();
+ 		}
+ 
++		const u64 ps4_tm1 = ps4_now_ns();
++
+ 		// Create the analysis managers.
+ 		// These must be declared in this order so that they are destroyed in the
+ 		// correct order due to inter-analysis-manager references.
+@@ -3863,6 +4122,23 @@ public:
  		fpm.addPass(DSEPass());
  		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
  		fpm.addPass(ADCEPass());
@@ -4750,7 +5397,16 @@ index c444e5e98..6068a9cb4 100644
  
  		for (auto& f : *m_module)
  		{
-@@ -3898,12 +4143,25 @@ public:
+@@ -3875,6 +4151,8 @@ public:
+ 			fpm.run(*f, fam);
+ 		}
+ 
++		const u64 ps4_tm2 = ps4_now_ns();
++
+ 		if (m_test_state->use_empty())
+ 		{
+ 			m_test_state->eraseFromParent();
+@@ -3898,12 +4176,25 @@ public:
  		std::string& llvm_log = function_log;
  		raw_string_ostream out(llvm_log);
  
@@ -4779,7 +5435,43 @@ index c444e5e98..6068a9cb4 100644
  			out.flush();
  			spu_log.error("LLVM: Verification failed at 0x%x:\n%s", func.entry_point, llvm_log);
  
-@@ -4000,6 +4258,12 @@ public:
+@@ -3983,23 +4274,48 @@ public:
+ 				m_jit.fin();
+ 			}
+ #else
++			const u64 ps4_tm3 = ps4_now_ns();
++			ps4_spu_obj_time(0, ps4_tm1 - ps4_tm0);
++			ps4_spu_obj_time(1, ps4_tm2 - ps4_tm1);
++			ps4_spu_obj_time(2, ps4_tm3 - ps4_tm2);
++
+ 			if (g_cfg.core.spu_debug)
+ 			{
+ 				// Testing only
+ 				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
++				ps4_spu_obj_time(4, ps4_now_ns() - ps4_tm3);
++			}
++			else if (ps4_spu_obj_on())
++			{
++				// PS4 (rpcs3, v02.80, "spu-obj-cache"): the object LLVM made for this very IR at an earlier start, if
++				// the game's file has it; else it is generated as ever and kept (SPUHLE.cpp, Utilities/JITLLVM.cpp)
++				u64 key_ns = 0;
++				const bool stored = m_jit.add_ps4_obj(std::move(_module),
++					m_spurt->get_cache_path() + "spu-obj-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-ps4-v1.pack", &key_ns);
++				ps4_spu_obj_time(3, key_ns);
++				ps4_spu_obj_time(stored ? 5 : 4, ps4_now_ns() - ps4_tm3 - key_ns);
+ 			}
+ 			else
+ 			{
+ 				m_jit.add(std::move(_module));
++				ps4_spu_obj_time(4, ps4_now_ns() - ps4_tm3);
+ 			}
+ 
++			const u64 ps4_tm4 = ps4_now_ns();
+ 			m_jit.fin();
++			ps4_spu_obj_time(6, ps4_now_ns() - ps4_tm4);
+ #endif
+ 		}
+ 
  		// Register function pointer
  		const spu_function_t fn = reinterpret_cast<spu_function_t>(m_jit.get_engine().getPointerToFunction(main_func));
  
@@ -4792,7 +5484,7 @@ index c444e5e98..6068a9cb4 100644
  		// Install unconditionally, possibly replacing existing one from spu_fast
  		add_loc->compiled = fn;
  
-@@ -4593,7 +4857,30 @@ public:
+@@ -4593,7 +4909,30 @@ public:
  		if (res > 1500 && g_cfg.core.spu_loop_detection)
  		{
  			_spu->state += cpu_flag::wait;
@@ -4823,7 +5515,16 @@ index c444e5e98..6068a9cb4 100644
  			static_cast<void>(_spu->test_stopped());
  		}
  
-@@ -4864,7 +5151,17 @@ public:
+@@ -4715,7 +5054,7 @@ public:
+ #if defined(ARCH_X64) || defined(ARCH_ARM64)
+ 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
+ 			{
+-				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
++				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), ps4_host_ptr("g_timebase_offs", reinterpret_cast<u64>(&g_timebase_offs)));
+ 				const auto timestamp = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::ch_dec_start_timestamp));
+ 				const auto dec_value = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::ch_dec_value));
+ 				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
+@@ -4864,7 +5203,17 @@ public:
  		}
  		}
  
@@ -4842,7 +5543,16 @@ index c444e5e98..6068a9cb4 100644
  		{
  			switch (op.ra)
  			{
-@@ -7542,7 +7839,7 @@ public:
+@@ -5540,7 +5889,7 @@ public:
+ #if defined(ARCH_X64) || defined(ARCH_ARM64)
+ 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
+ 			{
+-				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
++				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), ps4_host_ptr("g_timebase_offs", reinterpret_cast<u64>(&g_timebase_offs)));
+ 				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
+ 				const auto tscx = m_ir->CreateMul(m_ir->CreateUDiv(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000));
+ 				const auto tscm = m_ir->CreateUDiv(m_ir->CreateMul(m_ir->CreateURem(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000)), m_ir->getInt64(utils::get_tsc_freq()));
+@@ -7542,7 +7891,7 @@ public:
  					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
  					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
  					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
@@ -4851,7 +5561,7 @@ index c444e5e98..6068a9cb4 100644
  				};
  
  				// Check important constants from CWD-like constant generation instructions
-@@ -8573,7 +8870,7 @@ public:
+@@ -8573,7 +8922,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
  
@@ -4860,7 +5570,7 @@ index c444e5e98..6068a9cb4 100644
  	{
  		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
  
-@@ -8595,6 +8892,23 @@ public:
+@@ -8595,6 +8944,23 @@ public:
  			return eval(fmuladd(a, b, c, true));
  		}
  
@@ -4884,7 +5594,7 @@ index c444e5e98..6068a9cb4 100644
  		// Convert to doubles
  		const auto xa = fpcast<f64[4]>(a);
  		const auto xb = fpcast<f64[4]>(b);
-@@ -8633,7 +8947,7 @@ public:
+@@ -8633,7 +8999,7 @@ public:
  			const auto b_clamp = clamp_smax(b, b_known);
  			
  			a_known.fneg();
@@ -4893,7 +5603,7 @@ index c444e5e98..6068a9cb4 100644
  		});
  
  		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
-@@ -9002,7 +9316,7 @@ public:
+@@ -9002,7 +9368,7 @@ public:
  				const auto a_clamp = clamp_smax(a, a_known);
  				const auto b_clamp = clamp_smax(b, b_known);
  
@@ -4902,7 +5612,7 @@ index c444e5e98..6068a9cb4 100644
  			}
  			else
  			{
-@@ -9531,6 +9845,17 @@ public:
+@@ -9531,6 +9897,17 @@ public:
  
  	void LQR(spu_opcode_t op) //
  	{
@@ -8026,7 +8736,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..26639ecee 100644
+index bc04cb611..89abb7400 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -8458,7 +9168,7 @@ index bc04cb611..26639ecee 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1116,1106 @@ namespace rsx
+@@ -930,6 +1116,1132 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -8559,6 +9269,12 @@ index bc04cb611..26639ecee 100644
 +		const bool call_ok = !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 256u);
 +		u32 call_put = umax;
 +
++		// v02.80 ("fifo-fast-ring", switch bit 42): the same outside a subroutine wherever the position is not before the
++		// PUT value read - command lists reached by JUMP. inFamous, v02.79, Fast: 15,090 of 16,576 fast path calls a frame
++		// still stopped "at PUT" there, and 17,700 of the frame's 96,400 packets went the normal way
++		const bool ring_ok = call_ok && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 1024u);
++		bool ring = false;
++
 +		for (; done < max_packets; done++)
 +		{
 +			if (f.m_remaining_commands || f.m_memwatch_addr)
@@ -8568,7 +9284,45 @@ index bc04cb611..26639ecee 100644
 +			}
 +
 +			const u32 pos = f.m_fifo_pos;
-+			const bool in_call = call_ok && fifo_ret_addr != RSX_CALL_STACK_EMPTY;
++
++			// "In the ring": the position is compared with PUT itself (read once per call of the fast path), as the
++			// normal path compares it - inside a subroutine, and (v02.80) wherever it is not before the PUT value read
++			bool in_call = call_ok && fifo_ret_addr != RSX_CALL_STACK_EMPTY;
++
++			if (!in_call && !ps4_put_known(f.m_put_seen, pos))
++			{
++				if (ring)
++				{
++					// (PUT read for this earlier in this call)
++					in_call = true;
++				}
++				else
++				{
++					if (!fast_put)
++					{
++						why = ps4_fifo_stop_put;
++						break;
++					}
++
++					f.m_put_seen = f.read_put();
++
++					if (ps4_put_known(f.m_put_seen, pos))
++					{
++						m_frame_stats.ps4_fifo_put_reads++;
++					}
++					else if (ring_ok && pos != f.m_put_seen)
++					{
++						in_call = true;
++						ring = true;
++						call_put = f.m_put_seen;
++					}
++					else
++					{
++						why = ps4_fifo_stop_put;
++						break;
++					}
++				}
++			}
 +
 +			if (in_call)
 +			{
@@ -8582,24 +9336,6 @@ index bc04cb611..26639ecee 100644
 +					why = ps4_fifo_stop_put;
 +					break;
 +				}
-+			}
-+			else if (!ps4_put_known(f.m_put_seen, pos))
-+			{
-+				if (!fast_put)
-+				{
-+					why = ps4_fifo_stop_put;
-+					break;
-+				}
-+
-+				f.m_put_seen = f.read_put();
-+
-+				if (!ps4_put_known(f.m_put_seen, pos))
-+				{
-+					why = ps4_fifo_stop_put;
-+					break;
-+				}
-+
-+				m_frame_stats.ps4_fifo_put_reads++;
 +			}
 +
 +			const u32 ea = f.m_iotable->get_addr(pos);
@@ -18374,10 +19110,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..9a8fb6ffe
+index 000000000..e0726a1e9
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3252 @@
+@@ -0,0 +1,3254 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -18849,6 +19585,8 @@ index 000000000..9a8fb6ffe
 +	{"spu-putllc-accurate", 274877906944ull, "SPU atomic stores with Accurate SPU Reservations on: each changed 16-byte part swapped under the reservation and range locks and the rest checked after, instead of the writer lock that stops every running PPU thread (SPUThread.cpp)"},
 +	{"spu-xfloat-lanes", 549755813888ull, "SPU XFloat Accuracy: Accurate - the conversions between SPU floats and the doubles they are computed in (and select masks) from the 32-bit halves with 128-bit instructions, the same bits as before: the PS4's CPU has no 256-bit integer instructions and LLVM spelled each one out (31 -> 13, 22 -> 14 and 26 -> 10 micro-operations). Read when an SPU program is compiled: a change takes effect from the next game start (SPULLVMRecompiler.cpp)"},
 +	{"fifo-fast-call", 1099511627776ull, "RSX FIFO fast path inside a subroutine (CALL ... RETURN): stops only where the position is PUT, as the normal path does, instead of at every packet (inFamous keeps a frame in call lists). The fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
++	{"spu-obj-cache", 2199023255552ull, "the machine code LLVM makes for an SPU program is kept on disk under the hash of the program's IR and loaded at the next start instead of generated again: the 20-200 s of SPU compiling at every game start are mostly that. spu-obj-<block size>-ps4-v1.pack next to the game's SPU cache (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
++	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},

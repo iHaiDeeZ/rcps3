@@ -979,16 +979,81 @@ Sonic the Hedgehog and Dante's Inferno 30 s, Devil May Cry 4 and the Genesis Col
   once per call of the fast path), as the normal path does. Only matters with RSX FIFO Fetch Accuracy: Fast.
 - `/data/rpcs3/db-xfloat-approximate.txt` (every game) or `db-xfloat-approximate-<title ID>.txt`: the database's `SPU
   XFloat Accuracy: Accurate` (63 of its 2,244 games) is left out and the global setting (Approximate) decides; the
-  trace says `(its SPU XFloat Accuracy: Accurate left out: db-xfloat-approximate file)`. Neither file exists: nothing
-  changes until the user wants it. What each of the 63 games needs Accurate for is not known here.
-
-To test on v02.79: inFamous as it runs by itself (Accurate) - the title's first shot against 5.5-6.0 fps, the SPU
-cache compile against about 200 s, `opt spu-xfloat-lanes off` + a restart for the comparison; then a look at Tekken
-6 (Fast: `rsx fifo:` line, frame rate in the Practice fight) for `fifo-fast-call`.
+  trace says `(its SPU XFloat Accuracy: Accurate left out: db-xfloat-approximate file)`. What each of the 63 games
+  needs Accurate for is not known here. **2026-11-29, the user's decision: inFamous only** -
+  `/data/rpcs3/db-xfloat-approximate-BCUS98119.txt` is on the base PS4 (.90; the Pro has no such file). Deleting it
+  brings Accurate back.
 
 Open, in the order of what they would give inFamous: the PPU spin loop that holds a core while the SPU threads it
 waits for share the rest (a loop with no store and no system call whose registers are the same every round - it could
 give its core away); the RSX thread per draw once the float mode is not the limit; the SPU machine code on disk, for
 the minutes at every start; a fast path for the FIFO in Atomic mode.
 
-Not yet run on a console: v02.79.
+**v02.79 on the console** (base PS4, 2026-11-29). The title's first shot again, the 5 s reports while it stood at
+10,167-10,222 draws; every line a start of its own (`boot-direct`), the variants in turn:
+
+| inFamous | frames/s | SPU cache compile at the start |
+|---|---|---|
+| Accurate, upstream's conversions (`/data/rpcs3/no-spu-xfloat-lanes.txt` at the start) | 5.78, 5.66 (18 reports each) | 199 s, 198 s |
+| Accurate, `spu-xfloat-lanes` (as v02.79 runs the database's setting) | 6.28 (18 reports), 6.26 (7), 6.53 (3) | 179 s, 178 s, 176 s |
+| Approximate through `db-xfloat-approximate-BCUS98119.txt` (how the user's console runs it now) | 7.19 (13 reports), 7.35 (18) | 134 s, 132 s |
+
+- `spu-xfloat-lanes`: **+10% frames in Accurate** (6.28 against 5.72) and 10% less compiling (178 against 198 s: the
+  new conversions are also fewer instructions to compile). v02.78 took 206 s: not printing the listing and the IR
+  text gave 7 s of that, 3.5% - so the rest, nearly all of it, is LLVM itself.
+- The file does what it says: `cfg Core/SPU XFloat Accuracy` answers Approximate, and the trace has `config database:
+  applying the recommended settings for BCUS98119 (its Multithreaded RSX: true left out: slower on the PS4) (its SPU
+  XFloat Accuracy: Accurate left out: db-xfloat-approximate file)`. Same frame rate as with the test configs of
+  v02.78 (7.16 / 7.22).
+- **`fifo-fast-call`** (Approximate, live A/B in the standing shot, `tools/liveab.py`, 15 s a side, three rounds, every
+  pair the same way): RSX FIFO Fetch Accuracy **Fast 7.76 fps against Atomic 7.37 (+5.3%)**; within Fast,
+  `fifo-fast-call` on 7.74 against off 6.82 (off is v02.78's Fast, the one that was slower than Atomic). `rsx fifo:`
+  with it on: 16,576 fast path calls a frame for 78,735 packets, 17,700 packets left to the normal path; the calls
+  stopped 15,090 times "at PUT", 1,010 times at the 64 packets a call takes, at 287 jumps and 159 returns. Off: 94,030
+  calls for 240 packets. With Atomic the fast path does not run at all (96,500 packets the normal way). The default
+  stays Atomic (the user's call); the console was left on Atomic.
+- The 15,090 stops "at PUT" that remain are positions outside a subroutine that are not before the PUT value read -
+  lists reached by JUMP. v02.80's `fifo-fast-ring` takes those too.
+- In every run the 7th report of the shot dips (4.8-6.0 fps), about 30 s in, whatever the mode: the scene's own.
+- **Pressing Start ends the test scene** (the bomb goes off and the game begins: 2,500-11,300 draws, 3-6 fps in
+  Accurate). Two runs lost their shot that way 15 and 35 s in - a press on the real controller; the script's own
+  presses came at 155 and 185 s of uptime, during the compile. `infa_shot.py` now sends none once the loading screen
+  (8 draws a frame) has been seen. Hands off the controller while it measures.
+
+**v02.80** (built 2026-11-29, not yet run on a console):
+
+- **`spu-obj-cache`** (switch bit 41, on): the machine code LLVM makes for an SPU program is kept on disk and loaded
+  at the next start instead of generated again. RPCS3 keeps the programs a game ran, not their code (above): every
+  start pays LLVM's code generator for all of them. Now the object file LLVM emits for a module is stored under the
+  SHA-1 of the module's IR (its bitcode) in `spu-obj-<block size>-ps4-v1.pack` next to the game's SPU cache, and the
+  same IR at a later start gets its object from there (`jit_compiler::add_ps4_obj`, an `llvm::ObjectCache`;
+  the store is at the end of `Emu/Cell/SPUHLE.cpp`).
+  - The IR is still built at every start. So everything an object needs from the run it is loaded in is bound by
+    name, exactly as for fresh code (helper functions, the dispatcher, branch patch points), and the key covers all
+    the code is made from: the program, the settings, the switches, the learned shuffle masks. A changed translator
+    makes another IR, so another key: a stale object cannot be picked up. What is saved is the code generator only -
+    how much that is, the new trace line says.
+  - Three host addresses were numbers in the IR and would have made every start a new program: the learn item, the
+    guard's slot of compiled-in masks (heap addresses) and `g_timebase_offs`. They are external symbols now
+    (`ps4_host_value`: an external function's address, the way `get_segment_base()` takes one).
+  - The file: a 64-byte header (LLVM version, CPU, an epoch number - another code generator empties the file), then
+    records {magic, packed size, size, 0, key[16]} + zstd data with zstd's checksum. A torn end is cut off, a record
+    that does not unpack counts as missing (the program is compiled and stored again). After a whole start-up
+    compile, records no program asked for are dropped once they are two thirds of the file and 64 MiB. A file is at
+    most 1.5 GiB. Another game in the same process gets its own file.
+  - Trace, at the end of the start-up compile: `SPU objects: N programs from disk (.. MiB read, .. MiB of objects),
+    M generated (K kept, .. MiB written) | thread time: building the IR .. s, IR passes .., verification .., key ..,
+    code generation .., loading stored objects .., linking .. | file .. MiB, .. programs`.
+  - If it misbehaves: `/data/rpcs3/no-spu-obj-cache.txt` (or `opt spu-obj-cache off` before a game compiles) is
+    v02.79's way again; the pack files can be deleted at any time.
+  - To measure: a first start (everything generated and written; the line gives the split of the compile's time),
+    a second start (how many come from disk - fewer than all of them means the IR is not the same from start to
+    start - and how long the compile still takes), then the picture and the frame rate, in inFamous and in a game
+    with learned masks and native SPU functions (Tekken 6, Tekken Tag Tournament 2).
+- **`fifo-fast-ring`** (bit 42, on; needs `fifo-fast-call`): the FIFO fast path wherever the position is not before
+  the PUT value read, not only inside a subroutine: it is compared with PUT itself (read once per call of the fast
+  path), as the normal path compares it. Only matters with RSX FIFO Fetch Accuracy: Fast.
+
+Next, from these numbers: a fast path for the FIFO in Atomic mode (the default: every game without Fast in its
+config would get what inFamous got from Fast, about 5% where the RSX thread is the limit) - the packets read out of
+the 128-byte lines the atomic fetch already copies.
