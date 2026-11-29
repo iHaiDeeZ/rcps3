@@ -1401,3 +1401,91 @@ ms of SPU thread time against 19 ms of RSX thread and 16 ms of main thread: a Te
 CPU now, and two thirds of it is SPU code. Per frame: setup 4.15 ms, vertex upload 2.75, texture upload 1.99 (53
 texture lookups, 1.45 ms), draw 0.45, flip 0.36, two submits, one flush; 64,295 FIFO commands. The next lever for
 this game is what the SPU programs cost, not the RSX thread.
+
+## Speed first: scheduling, waits and the SPU block size in Grand Theft Auto IV - and a FIFO bug found on the way (v02.86, v02.87; base PS4, 2026-11-29)
+
+The direction now is the emulator's speed as a whole, compatibility after it. Tekken 6 is the only game on the
+console with a config tuned for speed; every other game runs RPCS3's defaults plus the database's lines. Measured in
+Grand Theft Auto IV (BLUS30127; the database gives it SPU XFloat Accuracy Accurate, Relaxed ZCULL Sync, Write Color
+Buffers and no SPU block size, so Safe), whose game scene is limited by its SPU jobs.
+
+**Getting there** (v02.86): loading screens until 180-200 s after the start - their phases with 3-4 and 174 draws
+stand at the game's own 30 fps and are no use for comparisons, the one with 153 draws runs 24.4-25.4 fps - then the
+intro. Cross skips it at the second press about 15 s in (the first, about 7 s in, does nothing); a screen of 0-93
+draws follows, and 216-226 s after the start the game stands in its first scene: Niko at the docks, 1,480-1,550
+draws, 1,715 and 2,285 as the world streams in. Scratch script: gta_skip.py (start, skip, in-game reports, home menu).
+
+**In the game: 6.2 fps, and it is the SPU jobs.** Six SPU threads at 74-87% each (five SPURS kernels and the sound's
+own SPURS instance), RSX thread 66-74%, main thread 21-24%: 6.1 of the 7 cores. The frame rate does not follow the
+draw count (6.2 at 1,545 draws and at 2,284). The sampler (`top`): a job thread spends 75% of its time in recompiled
+SPU code, 7% in the SPU emulation (`process_mfc_cmd` 2.6%, `do_dma_transfer` 2.4%, `do_putllc` 2.2%), 3% in
+recompiled helpers and 10% waiting; the sound's thread 90% in recompiled code; the main thread waits 80% of the time
+(47% in one wait, 32% in usleep polls on the high-resolution timer: 7,000-11,000 precise sleeps a second over all
+threads, 183-295 us each for 36 us asked).
+
+Live comparisons there (abn.py, two rounds of 15 s a side, the rounds agreeing; 2,350-2,560 draws):
+
+| what | frames/s |
+|---|---|
+| as it runs | 6.17 |
+| the game's PPU threads above the SPU threads (`prio PPU 690`) | 5.15 (-17%) |
+| the PPU threads and the RSX thread above them (both 690) | 4.83 (-22%) |
+| `precise-sleep off` (the polls on the kernel's 1 ms tick) | 6.23 (the same) |
+| `SPU GETLLAR Busy Waiting Percentage` 0 instead of 100 | 6.54 against 6.90 (-5%) |
+
+Equal priorities, the precise sleeps and the busy waiting are right as they are: nothing to gain from them here.
+
+**SPU Block Size Mega against Safe: +8% in the game.** The same path twice - start, skip, 60 s in the first scene -
+Mega from a test config with the database's lines (removed afterwards), both from stored SPU objects:
+
+| | 1,480-1,550 draws | 1,715 | 2,285 | mean without the first two reports |
+|---|---|---|---|---|
+| Safe (as the game runs) | 6.4 6.6 6.0 6.2 6.0 6.2 6.2 6.2 6.4 | 6.2 6.2 | 6.2 6.2 | 6.18 |
+| Mega | 6.4 5.4 7.2 6.6 6.3 6.4 6.6 6.8 6.8 6.8 | 6.8 | 6.6 6.6 | 6.68 |
+
+(Mega's 5.4: two compile threads were still at work.) The sound's SPU thread on the capped loading screen says the
+same: 88-98% of a core with Safe, 76-91% with Mega. The database sets Mega for 164 games and Safe for 12; a game
+without the line runs Safe. Mega as the console's default is a setting (`cfg Core/SPU Block Size = Mega`, then
+`cfg-save`; no build) and the user's decision.
+
+**Grand Theft Auto IV died in three of nine runs** - a FIFO error, the same each time:
+
+    E RSX: RSX [0x0000c00]FIFO: RET found without corresponding CALL (last cmd = 0x20000)
+    E RSX: RSX [0x022f600]FIFO error: possible desync event (last cmd = 0x4020000)        (twenty of them in 0.1 s)
+    FATAL SIG: RSX [...]Thread terminated due to fatal error: Dead FIFO commands queue state has been detected!
+    a game thread died of a fatal error: restarting the app to the game list
+
+at 246 s (Safe, in the game), 197 s (Safe, in the intro) and 319 s (Mega, in the game, nothing pressed for half a
+minute). What it was not:
+
+- the home menu, though the user opened it 0.8 s before the first one: opened and closed three times at inFamous's
+  title and three times in Grand Theft Auto IV's game scene without an error;
+- `jit-free-objects`: two runs with `/data/rpcs3/no-jit-free-objects.txt` went through, and so did two without it;
+- the intro being skipped, or the block size.
+
+The cause, found by reading the reader (not yet confirmed on the console): RPCS3's FIFO reader for RSX FIFO Fetch
+Accuracy: Atomic, the default - `FIFO_control::read()`. When a packet's first argument is not written yet (the
+game's PUT stands right after the packet's header) it notes that all the arguments are still to come, but leaves its
+position on that argument and its register at the packet's first one. `read_unsafe()`, which goes on from there once
+PUT has moved, steps both before it reads: the first argument is never read, and one word too many is - the next
+packet's header, as an argument. From then on arguments are read as commands. A 1 is a jump to offset 0: the reader
+walks the empty start of the buffer into libgcm's own routines there and meets their RET with no CALL made - GET at
+0xc00, all three times. Fast mode waits for the argument as it should; the port's fast path takes only packets that
+lie whole in the atomic fetch's copy and gives this one to the normal path. Upstream has the same lines (the port's
+base, 304d544b); it takes a game that moves PUT in the middle of a packet and a reader that stands at PUT just then.
+Grand Theft Auto IV moves PUT about 4,500 times a frame, and with `fifo-fast-atomic` (on since v02.84) the RSX
+thread is idle a third of the time there, waiting at PUT. It did not show in the runs on v02.71-v02.78.
+
+**v02.87: `fifo-arg-wait`** (switch bit 47, on): position and register are left one step before the first argument,
+as `read_unsafe()` expects them, with all of the packet's arguments still to come. The trace counts the event - `rsx
+fifo: PUT right after a packet's header (0x.., command 0x..): its first argument is waited for - N times so far`, at
+the 1st, 2nd, 4th, 8th ... time - and every burst of FIFO errors now begins with one line of context: `rsx fifo
+error: <what> at 0x.. | GET, PUT, return address | command, arguments left | copy, mode | PUT right after a header N
+times so far | memory from 0x..:` eight words, the one at the position in brackets. `opt fifo-arg-wait off` or
+`/data/rpcs3/no-fifo-arg-wait.txt` is upstream's way again (it still counts). To check on the console: Grand Theft
+Auto IV for fifteen minutes, the count rising and no FIFO error. Built 2026-11-29 (build tree 5acf46b46), the
+package on both consoles, not yet run.
+
+Where a run went wrong while nobody watched: the process before the current one leaves `/data/rpcs3/
+boot-trace-prev.log` and `/data/rpcs3/cache/RPCS3-prev.log` (its `Input:` lines say when the home menu was opened;
+button presses are not logged).
