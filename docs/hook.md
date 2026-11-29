@@ -882,3 +882,113 @@ them (`PUTLLUC without the writer lock N/s`) and now counts the setting-on PUTLL
 
 Where it stands: with Accurate SPU Reservations on (RPCS3's default, the game's own libsre), no SPU store stops the
 PPU threads any more; `opt spu-putllc-accurate off` brings upstream's writer lock back, live.
+
+## inFamous: what its frame waits on (v02.78, base PS4, 2026-11-29)
+
+BCUS98119 from its ISO, no custom config, so RPCS3's database settings: SPU Block Size Mega, **SPU XFloat Accuracy
+Accurate**, Relaxed ZCULL Sync, Accurate ZCULL stats off, Asynchronous Texture Streaming, Sleep Timers Accuracy As
+Host (and Multithreaded RSX, which the port leaves out).
+
+**The picture is there** (the survey's "black screen" was a moment of loading): logos, the Bink intro (6-7 fps: one SPU
+thread, `RADT5`, at 98%), loading at 30 fps, then the title scene - a street at night, "Press the Start Button" -
+which stays one shot for minutes: 10,167-10,220 draws a frame, 173,000 FIFO commands in 96,400 packets, 9 MiB of
+vertex data. A good benchmark: the frame rate there holds to 0.2 fps.
+
+**5.5-6.0 frames/s, and every core in use**: rsx::thread 75%, main thread 72%, six SPU threads 68-73% each (five
+SPURS kernels of one instance and one of a second), RSX Recorder 10%, sound 14% - 6.05 of the 7 cores.
+
+What the frame is (`probe 10 1000 all`, `tools/probe.py`, and the PUT / GET columns of the probe file):
+
+- The game writes its main command buffer once a frame - 4 KiB of CALLs into command lists elsewhere - and moves PUT
+  **once**, about 31 ms after the last flip. The RSX thread then works 144 ms without a pause (10,195 draws, 14 us
+  each with the FIFO) and is idle the other 17% of the frame.
+- The main thread prepares the next frame meanwhile and waits twice for SPU jobs: with `sys_timer_usleep(1)` polls
+  (23% of the frame, 174 a frame), and **spinning** in a loop at 0x41fbd0 (about 50% of the frame, 85 ms): it calls
+  0x41cf98, which takes the smallest of seven 16-bit counters (one per job worker) of job list 3 and compares it with a
+  target - "has every worker got that far" - with nothing in between. On a PS3 that loop has a hardware thread of its
+  own; here it holds a core (the PPU threads are FIFO) that the SPU threads it waits for could use.
+- The five job SPUs sit in the SPURS kernel's wait (pc 0x11a8) only 24-72 ms after the flip; the rest of the frame
+  all six run jobs (`spu`: pcs all over 0x4000-0x14000; the code at one address changes from one look to the next -
+  the job manager loads job modules as it goes). The profiler's hottest SPU address, 0x4778, is a run of `fm` / `fma`
+  / `fnms` / `selb` / `shufb`: a polynomial, plain float work.
+- `rsx-skip 0 99999` (no draw work at all): 5.3 fps against 4.6-5.7 in the same minutes (the test ran after the first
+  shot, while the camera moved). **The RSX thread is not the limit; the SPU jobs are.**
+- `prio PPU[0x1000000] 710` (the main thread below the others, a live A/B): worse, 4.37 against 4.94 fps with one
+  report at 1.0 - the whole thread starved, not only its spin.
+
+The SPU code (the game's SPU cache, 3,428 programs, 444,621 instructions; `tools/spumix.py`, and `tools/spudump.py`
+for a running thread's local storage):
+`lqd` 10.6%, `shufb` 9.0%, `ai` 6.2%, `stqd` 5.0%, `lqx` 4.9%, `rotqby` 3.9% - compiled C++ with scalar loads and
+stores - and 7.6% floating point (`fm` 2.2%, `fma` 1.7%, `fa` 1.0%, `fnms` 0.7%, `fs` 0.6%).
+
+**A custom config replaces the database's settings and the global ones**, it is not laid over them (RPCS3's way). A
+test config with the one line `SPU XFloat Accuracy: Relaxed` ran the game with SPU Block Size Safe: another SPU cache
+(`spu-safe-v1-tane.dat`), nothing precompiled, two `SPUW` threads compiling for the first minute of the title scene
+(2.8-3.2 fps meanwhile). A test config has to carry every line of the database entry.
+
+**The float mode** (custom configs with the database's lines and only that one changed; the title's first shot,
+18 reports each; the config was deleted after):
+
+| SPU XFloat Accuracy | frames/s | busiest threads | SPU cache compile at the start |
+|---|---|---|---|
+| Accurate (the database, as the game runs) | 5.5-6.0 | SPU 68-73%, RSX 75%, main 72% | about 200 s |
+| Approximate (RPCS3's default) | 7.2 (7.16: 17 reports of 7.0-7.4, one of 6.0) | **RSX 93%**, main 73%, SPU 57% (the sixth 73%) | about 150 s |
+| Relaxed | 7.2 (7.22) | RSX 93-94%, main 71%, SPU 54% | about 150 s |
+
+The screenshots of the three are the same picture. With Approximate or Relaxed the RSX thread is the limit, and
+without any draw work (`rsx-skip 0 99999`, Relaxed, live A/B) the game reaches **10.9 fps** (main thread 87%, SPU
+75-84%): the most this scene can do on a base PS4 with a graphics thread that cost nothing.
+
+Why Accurate costs so much here: every SPU float is kept as a double, four in a 256-bit vector (`f64[4]`), and the
+PS4's CPU has AVX without AVX2 - 256-bit float instructions run as two halves, 256-bit integer instructions do not
+exist. LLVM's model of the CPU (`llc-21 -mcpu=btver2`, `llvm-mca-21 -mcpu=btver2`, on the IR RPCS3 builds:
+`tools/xfloat/upstream.ll`):
+
+| piece | where | micro-operations | cycles (throughput) |
+|---|---|---|---|
+| `xfloat_in_double` (clamp to +-Smax, flush under Smin, cut to 24 bits) | after every float instruction | 12 | 8.0 |
+| `xfloat_to_double` | a float instruction reads a value that is not a double yet | 31 | 15.5 |
+| `double_to_xfloat` | a store, a shuffle, a logic instruction reads a double | 22 | 11.0 |
+| `conv_xfloat_mask` | `selb` on doubles with a mask it cannot see through | 26 | 13.0 |
+
+(A plain float multiply is one micro-operation.)
+
+The RSX thread in the Approximate / Relaxed state (profiler, 6.6 fps while sampling): FIFO and methods 15.2%
+(`run_FIFO_packet` 4.2%, `fetch_u32` 3.1%, `FIFO_control::read` 2.7%), vertex and draw 13.6%, shaders and programs
+9.8%, textures and surfaces 9.2%, Vulkan backend 8.3%, copies 5.2% - no single function over 4.2%. Per frame: vertex
+upload 27 ms, setup 36, textures 15 (774 lookups not remembered), draw 6.
+
+**RSX FIFO Fetch Accuracy: Fast is slower here**: 6.85 against 7.32 fps with Atomic (live A/B, three rounds, each pair
+the same way). The port's fast path only runs with Fast, and it gave up at every packet: 94,054 calls a frame for 240
+packets, 94,048 of them "stopped at PUT" - "before the PUT value read" is never true in a command list reached by CALL.
+
+**Every start compiles the game's SPU cache again** (RPCS3 keeps the SPU programs it met, not their machine code; the
+`llvm/` object cache is for SPU Debug only): inFamous 150-200 s with seven workers, Tekken Tag Tournament 2 about 70 s,
+Sonic the Hedgehog and Dante's Inferno 30 s, Devil May Cry 4 and the Genesis Collection 20 s.
+
+**v02.79**:
+
+- `spu-xfloat-lanes` (switch bit 39, on): the three conversions above built from the 32-bit halves of each double with
+  128-bit instructions and one interleave, **the same bits** - 13, 14 and 10 micro-operations (6.5, 7.0 and 5.0
+  cycles) instead of 31, 22 and 26 (`tools/xfloat/lanes.ll`). Compared with RPCS3's forms for every 32-bit input and
+  8.9e10 doubles on a PC (`tools/xfloat/verify.cpp`): no difference. Read when a program is compiled, so a change counts from the next game start. The
+  clamp after every float instruction stays as it is (six 256-bit float instructions; nothing shorter found).
+- The SPU compiler no longer writes each program's listing and its LLVM IR as text unless SPU Debug is on (upstream
+  printed both into a string for every program and threw it away; after a failed verification the IR is still logged).
+- `fifo-fast-call` (bit 40, on): inside a subroutine the FIFO fast path stops only where the position is PUT (read
+  once per call of the fast path), as the normal path does. Only matters with RSX FIFO Fetch Accuracy: Fast.
+- `/data/rpcs3/db-xfloat-approximate.txt` (every game) or `db-xfloat-approximate-<title ID>.txt`: the database's `SPU
+  XFloat Accuracy: Accurate` (63 of its 2,244 games) is left out and the global setting (Approximate) decides; the
+  trace says `(its SPU XFloat Accuracy: Accurate left out: db-xfloat-approximate file)`. Neither file exists: nothing
+  changes until the user wants it. What each of the 63 games needs Accurate for is not known here.
+
+To test on v02.79: inFamous as it runs by itself (Accurate) - the title's first shot against 5.5-6.0 fps, the SPU
+cache compile against about 200 s, `opt spu-xfloat-lanes off` + a restart for the comparison; then a look at Tekken
+6 (Fast: `rsx fifo:` line, frame rate in the Practice fight) for `fifo-fast-call`.
+
+Open, in the order of what they would give inFamous: the PPU spin loop that holds a core while the SPU threads it
+waits for share the rest (a loop with no store and no system call whose registers are the same every round - it could
+give its core away); the RSX thread per draw once the float mode is not the limit; the SPU machine code on disk, for
+the minutes at every start; a fast path for the FIFO in Atomic mode.
+
+Not yet run on a console: v02.79.

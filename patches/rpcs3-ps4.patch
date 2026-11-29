@@ -4396,7 +4396,7 @@ index 000000000..8f90d6634
 +#pragma clang diagnostic pop
 +#endif
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..957ca30b9 100644
+index c444e5e98..6068a9cb4 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 @@ -54,12 +54,24 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
@@ -4466,7 +4466,97 @@ index c444e5e98..957ca30b9 100644
  	// Add or get the function chunk
  	function_info* add_function(u32 addr)
  	{
-@@ -1669,6 +1716,10 @@ public:
+@@ -700,10 +747,49 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+ 		return bitcast<f64[4]>(val);
+ 	}
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3, v02.79, "spu-xfloat-lanes", switch bit 39): SPU XFloat Accuracy: Accurate keeps every SPU float in a
++	// double, four to a 256-bit vector, and goes between the two forms (and makes select masks) with 64-bit integer
++	// operations on that vector. The PS4's CPU has no 256-bit integer instructions (AVX without AVX2): LLVM spelled each
++	// one out over two halves with inserts and float shuffles - by its model of this CPU 31 micro-operations for a float
++	// to a double, 22 back, 26 for a mask. The same bits come out of the 32-bit halves of each double with plain 128-bit
++	// instructions and one interleave: 13, 14 and 10. Checked against the forms below for every 32-bit input and
++	// 8.9e10 doubles on a PC: no difference. inFamous runs Accurate (RPCS3's database) and its frame waits for six
++	// SPU threads full of float code.
++	// Read when an SPU program is compiled: a change takes effect from the next game start.
++	static bool ps4_xfloat_lanes()
++	{
++		extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp
++		return !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 128u);
++	}
++
++	// A <4 x i64> (or <4 x double>) from its four low and four high 32-bit halves
++	llvm::Value* ps4_from_halves(llvm::Value* lo, llvm::Value* hi, llvm::Type* type)
++	{
++		const int interleave[] = {0, 4, 1, 5, 2, 6, 3, 7};
++		return m_ir->CreateBitCast(m_ir->CreateShuffleVector(lo, hi, interleave), type);
++	}
++#endif
++
+ 	llvm::Value* double_to_xfloat(llvm::Value* val)
+ 	{
+ 		ensure(val && val->getType() == get_type<f64[4]>());
+ 
++#ifdef __ORBIS__
++		if (ps4_xfloat_lanes())
++		{
++			// (d >> 29) in 32 bits is (high << 3) | (low >> 29); the sign is the high half's; zero is both halves zero
++			const int low_halves[] = {0, 2, 4, 6};
++			const int high_halves[] = {1, 3, 5, 7};
++			const auto w = m_ir->CreateBitCast(val, llvm::FixedVectorType::get(get_type<u32>(), 8));
++			const auto lo = m_ir->CreateShuffleVector(w, low_halves);
++			const auto hi = m_ir->CreateShuffleVector(w, high_halves);
++			const auto m = m_ir->CreateXor(m_ir->CreateOr(m_ir->CreateShl(hi, 3), m_ir->CreateLShr(lo, 29)), 0x40000000);
++			const auto r = m_ir->CreateOr(m_ir->CreateAnd(m, 0x7fffffff), m_ir->CreateAnd(hi, 0x80000000));
++			return m_ir->CreateSelect(m_ir->CreateIsNotNull(m_ir->CreateOr(hi, lo)), r, splat<u32[4]>(0).eval(m_ir));
++		}
++#endif
++
+ 		const auto d = double_as_uint64(val);
+ 		const auto s = m_ir->CreateAnd(m_ir->CreateLShr(d, 32), 0x80000000);
+ 		const auto m = m_ir->CreateXor(m_ir->CreateLShr(d, 29), 0x40000000);
+@@ -715,6 +801,20 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+ 	{
+ 		ensure(val && val->getType() == get_type<u32[4]>());
+ 
++#ifdef __ORBIS__
++		if (ps4_xfloat_lanes())
++		{
++			// (a + 0x1c0000000) << 29: its high half is (a >> 3) + 0x38000000, its low half a << 29; nothing but the sign
++			// for zero and denormals
++			const auto a = m_ir->CreateAnd(val, 0x7fffffff);
++			const auto normal = m_ir->CreateSExt(m_ir->CreateICmpSGT(a, splat<s32[4]>(0x7fffff).eval(m_ir)), get_type<u32[4]>());
++			const auto h = m_ir->CreateAnd(m_ir->CreateAdd(m_ir->CreateLShr(a, 3), splat<u32[4]>(0x38000000).eval(m_ir)), normal);
++			const auto hi = m_ir->CreateOr(h, m_ir->CreateAnd(val, 0x80000000));
++			const auto lo = m_ir->CreateAnd(m_ir->CreateShl(a, 29), normal);
++			return ps4_from_halves(lo, hi, get_type<f64[4]>());
++		}
++#endif
++
+ 		const auto x = m_ir->CreateZExt(val, get_type<u64[4]>());
+ 
+ #ifdef ARCH_X64
+@@ -772,6 +872,18 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+ 	// Expand 32-bit mask for xfloat values to 64-bit, 29 least significant bits are always zero
+ 	llvm::Value* conv_xfloat_mask(llvm::Value* val)
+ 	{
++#ifdef __ORBIS__
++		if (ps4_xfloat_lanes() && val->getType() == get_type<u32[4]>())
++		{
++			// Bit k of the mask (k under 31) goes to bit k + 28, bit 30 also to bits 59-62, bit 31 to bit 63:
++			// the low half is val << 28; the high half is (val << 1) >> 5 arithmetically, with val's own top bit
++			const auto lo = m_ir->CreateShl(val, 28);
++			const auto u = m_ir->CreateAShr(m_ir->CreateShl(val, 1), 5);
++			const auto hi = m_ir->CreateOr(m_ir->CreateAnd(u, 0x7fffffff), m_ir->CreateAnd(val, 0x80000000));
++			return ps4_from_halves(lo, hi, get_type<u64[4]>());
++		}
++#endif
++
+ 		const auto d = m_ir->CreateZExt(val, get_type<u64[4]>());
+ 		const auto s = m_ir->CreateShl(m_ir->CreateAnd(d, 0x80000000), 32);
+ 		const auto e = m_ir->CreateLShr(m_ir->CreateAShr(m_ir->CreateShl(d, 33), 4), 1);
+@@ -1669,6 +1781,10 @@ public:
  		const u32 start0 = _func.entry_point;
  		const usz func_size = _func.data.size();
  
@@ -4477,7 +4567,7 @@ index c444e5e98..957ca30b9 100644
  		const auto add_loc = m_spurt->add_empty(std::move(_func));
  
  		if (!add_loc)
-@@ -1719,6 +1770,54 @@ public:
+@@ -1719,6 +1835,54 @@ public:
  			m_hash_start = hash_start;
  		}
  
@@ -4532,7 +4622,7 @@ index c444e5e98..957ca30b9 100644
  #ifdef ARCH_ARM64
  		m_use_tbl2 = !g_spu_llvm_compile_context || g_spu_llvm_compile_context->use_tbl2;
  
-@@ -1730,6 +1829,10 @@ public:
+@@ -1730,6 +1894,10 @@ public:
  
  		spu_log.notice("Building function 0x%x... (size %u, %s)", func.entry_point, func.data.size(), m_hash);
  
@@ -4543,7 +4633,19 @@ index c444e5e98..957ca30b9 100644
  		m_pos = func.lower_bound;
  		m_base = func.entry_point;
  		m_size = ::size32(func.data) * 4;
-@@ -1773,8 +1876,12 @@ public:
+@@ -1740,6 +1908,11 @@ public:
+ 
+ 		std::string function_log;
+ 
++#ifdef __ORBIS__
++		// PS4 (rpcs3, v02.79): the program's listing is read with SPU Debug on (spu.log) and nowhere else; it was written
++		// for every program of every start (inFamous: 3,428 programs before the game begins)
++		if (g_cfg.core.spu_debug)
++#endif
+ 		this->dump(func, function_log);
+ 		bool to_log_func = false;
+ 
+@@ -1773,8 +1946,12 @@ public:
  
  		m_engine->clearAllGlobalMappings();
  
@@ -4557,7 +4659,7 @@ index c444e5e98..957ca30b9 100644
  		_module->setTargetTriple(Triple(jit_compiler::triple2()));
  		_module->setDataLayout(m_jit.get_engine().getTargetMachine()->createDataLayout());
  		m_module = _module.get();
-@@ -1784,7 +1891,7 @@ public:
+@@ -1784,7 +1961,7 @@ public:
  		m_ir = &irb;
  
  		// Add entry function (contains only state/code check)
@@ -4566,7 +4668,7 @@ index c444e5e98..957ca30b9 100644
  		const auto main_arg2 = main_func->getArg(2);
  		main_func->setCallingConv(CallingConv::GHC);
  		set_function(main_func);
-@@ -2466,6 +2573,57 @@ public:
+@@ -2466,6 +2643,57 @@ public:
  
  		// Increase block counter with statistics
  		m_ir->SetInsertPoint(label_body);
@@ -4624,7 +4726,7 @@ index c444e5e98..957ca30b9 100644
  		const auto pbcount = spu_ptr(&spu_thread::block_counter);
  		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), pbcount), m_ir->getInt64(check_iterations)), pbcount);
  
-@@ -3863,6 +4021,23 @@ public:
+@@ -3863,6 +4091,23 @@ public:
  		fpm.addPass(DSEPass());
  		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
  		fpm.addPass(ADCEPass());
@@ -4648,7 +4750,36 @@ index c444e5e98..957ca30b9 100644
  
  		for (auto& f : *m_module)
  		{
-@@ -4000,6 +4175,12 @@ public:
+@@ -3898,12 +4143,25 @@ public:
+ 		std::string& llvm_log = function_log;
+ 		raw_string_ostream out(llvm_log);
+ 
+-		fmt::append(llvm_log, "LLVM IR at 0x%x:\n", func.entry_point);
+-		out << *_module; // print IR
+-		out << "\n\n";
++#ifdef __ORBIS__
++		// PS4 (rpcs3, v02.79): the module as text only with SPU Debug on (spu-ir.log) - or below, once the verifier
++		// has failed. It was printed into a string for every program and then thrown away
++		if (g_cfg.core.spu_debug)
++#endif
++		{
++			fmt::append(llvm_log, "LLVM IR at 0x%x:\n", func.entry_point);
++			out << *_module; // print IR
++			out << "\n\n";
++		}
+ 
+ 		if (verifyModule(*_module, &out))
+ 		{
++#ifdef __ORBIS__
++			if (!g_cfg.core.spu_debug)
++			{
++				out << fmt::format("\nLLVM IR at 0x%x:\n", func.entry_point) << *_module << "\n\n";
++			}
++#endif
+ 			out.flush();
+ 			spu_log.error("LLVM: Verification failed at 0x%x:\n%s", func.entry_point, llvm_log);
+ 
+@@ -4000,6 +4258,12 @@ public:
  		// Register function pointer
  		const spu_function_t fn = reinterpret_cast<spu_function_t>(m_jit.get_engine().getPointerToFunction(main_func));
  
@@ -4661,7 +4792,7 @@ index c444e5e98..957ca30b9 100644
  		// Install unconditionally, possibly replacing existing one from spu_fast
  		add_loc->compiled = fn;
  
-@@ -4593,7 +4774,30 @@ public:
+@@ -4593,7 +4857,30 @@ public:
  		if (res > 1500 && g_cfg.core.spu_loop_detection)
  		{
  			_spu->state += cpu_flag::wait;
@@ -4692,7 +4823,7 @@ index c444e5e98..957ca30b9 100644
  			static_cast<void>(_spu->test_stopped());
  		}
  
-@@ -4864,7 +5068,17 @@ public:
+@@ -4864,7 +5151,17 @@ public:
  		}
  		}
  
@@ -4711,7 +4842,7 @@ index c444e5e98..957ca30b9 100644
  		{
  			switch (op.ra)
  			{
-@@ -7542,7 +7756,7 @@ public:
+@@ -7542,7 +7839,7 @@ public:
  					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
  					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
  					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
@@ -4720,7 +4851,7 @@ index c444e5e98..957ca30b9 100644
  				};
  
  				// Check important constants from CWD-like constant generation instructions
-@@ -8573,7 +8787,7 @@ public:
+@@ -8573,7 +8870,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
  
@@ -4729,7 +4860,7 @@ index c444e5e98..957ca30b9 100644
  	{
  		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
  
-@@ -8595,6 +8809,23 @@ public:
+@@ -8595,6 +8892,23 @@ public:
  			return eval(fmuladd(a, b, c, true));
  		}
  
@@ -4753,7 +4884,7 @@ index c444e5e98..957ca30b9 100644
  		// Convert to doubles
  		const auto xa = fpcast<f64[4]>(a);
  		const auto xb = fpcast<f64[4]>(b);
-@@ -8633,7 +8864,7 @@ public:
+@@ -8633,7 +8947,7 @@ public:
  			const auto b_clamp = clamp_smax(b, b_known);
  			
  			a_known.fneg();
@@ -4762,7 +4893,7 @@ index c444e5e98..957ca30b9 100644
  		});
  
  		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
-@@ -9002,7 +9233,7 @@ public:
+@@ -9002,7 +9316,7 @@ public:
  				const auto a_clamp = clamp_smax(a, a_known);
  				const auto b_clamp = clamp_smax(b, b_known);
  
@@ -4771,7 +4902,7 @@ index c444e5e98..957ca30b9 100644
  			}
  			else
  			{
-@@ -9531,6 +9762,17 @@ public:
+@@ -9531,6 +9845,17 @@ public:
  
  	void LQR(spu_opcode_t op) //
  	{
@@ -7895,7 +8026,7 @@ index e1bdc8852..54d6db826 100644
  	}
  };
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..8f186a1a2 100644
+index bc04cb611..26639ecee 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -7907,7 +8038,7 @@ index bc04cb611..8f186a1a2 100644
  #include <thread>
  
  using spu_rdata_t = std::byte[128];
-@@ -18,6 +20,27 @@ using spu_rdata_t = std::byte[128];
+@@ -18,6 +20,28 @@ using spu_rdata_t = std::byte[128];
  extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
  extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
  
@@ -7915,6 +8046,7 @@ index bc04cb611..8f186a1a2 100644
 +bool ps4_rsx_idle_sleep(u64 us); // ps4/ps4_main.cpp
 +#include "ps4/ps4_repeat.h" // v02.62
 +extern std::atomic<u32> g_ps4_rsx_off; // ps4/ps4_main.cpp: bit 1 = fifo-batch off, 512 = fifo-put-cache off
++extern std::atomic<u32> g_ps4_rsx_off2; // the same, switches 32-63 (256 = fifo-fast-call off)
 +
 +// PS4 (rpcs3, "fifo-put-cache", v02.33): the commands before a PUT value once read stay valid (the PPU
 +// writes only past PUT, and a jump makes set_get forget the value), so a packet that starts there needs
@@ -7935,7 +8067,7 @@ index bc04cb611..8f186a1a2 100644
  namespace rsx
  {
  	namespace FIFO
-@@ -26,7 +49,7 @@ namespace rsx
+@@ -26,7 +50,7 @@ namespace rsx
  		{
  			m_thread = pctrl;
  			m_ctrl = pctrl->ctrl;
@@ -7944,7 +8076,7 @@ index bc04cb611..8f186a1a2 100644
  		}
  
  		u32 FIFO_control::translate_address(u32 address) const
-@@ -36,15 +59,19 @@ namespace rsx
+@@ -36,15 +60,19 @@ namespace rsx
  
  		void FIFO_control::sync_get() const
  		{
@@ -7971,7 +8103,7 @@ index bc04cb611..8f186a1a2 100644
  		}
  
  		void FIFO_control::restore_state(u32 cmd, u32 count, u32 position)
-@@ -53,6 +80,9 @@ namespace rsx
+@@ -53,6 +81,9 @@ namespace rsx
  			m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
  			m_remaining_commands = count;
  			m_fifo_pos = position - (count ? 4 : 0);
@@ -7981,7 +8113,7 @@ index bc04cb611..8f186a1a2 100644
  			m_args_ptr = m_iotable->get_addr(m_fifo_pos);
  			m_command_reg = (m_cmd & 0xffff) + m_command_inc * (((m_cmd >> 18) - count) & 0x7ff) - m_command_inc;
  		}
-@@ -61,7 +91,11 @@ namespace rsx
+@@ -61,7 +92,11 @@ namespace rsx
  		{
  			m_fifo_pos += 4;
  
@@ -7993,7 +8125,7 @@ index bc04cb611..8f186a1a2 100644
  			{
  				// NOTE: Only supposed to be invoked to wait for a single arg on command[0] (4 bytes)
  				// Wait for put to allow us to procceed execution
-@@ -221,6 +255,7 @@ namespace rsx
+@@ -221,6 +256,7 @@ namespace rsx
  		void FIFO_control::set_get(u32 get, u32 spin_cmd)
  		{
  			invalidate_cache();
@@ -8001,7 +8133,7 @@ index bc04cb611..8f186a1a2 100644
  
  			m_thread->last_code_jump = m_fifo_pos;
  
-@@ -246,6 +281,15 @@ namespace rsx
+@@ -246,6 +282,15 @@ namespace rsx
  				return {};
  			}
  
@@ -8017,7 +8149,7 @@ index bc04cb611..8f186a1a2 100644
  			if (g_cfg.core.rsx_fifo_accuracy)
  			{
  				// Return a pointer to the cache storage with confined access
-@@ -312,11 +356,33 @@ namespace rsx
+@@ -312,11 +357,33 @@ namespace rsx
  				}
  				else
  				{
@@ -8051,7 +8183,7 @@ index bc04cb611..8f186a1a2 100644
  
  					m_args_ptr += 4;
  					arg = vm::read32(m_args_ptr);
-@@ -357,6 +423,19 @@ namespace rsx
+@@ -357,6 +424,19 @@ namespace rsx
  			m_remaining_commands = 0;
  		}
  
@@ -8071,7 +8203,7 @@ index bc04cb611..8f186a1a2 100644
  		void FIFO_control::read(register_pair& data)
  		{
  			if (m_remaining_commands)
-@@ -390,9 +469,26 @@ namespace rsx
+@@ -390,9 +470,26 @@ namespace rsx
  				m_memwatch_cmp = 0;
  			}
  
@@ -8098,7 +8230,7 @@ index bc04cb611..8f186a1a2 100644
  
  				if (put == m_fifo_pos)
  				{
-@@ -404,6 +500,11 @@ namespace rsx
+@@ -404,6 +501,11 @@ namespace rsx
  				if (const u32 addr = m_iotable->get_addr(m_fifo_pos); addr + 1)
  				{
  					m_cmd = vm::read32(addr);
@@ -8110,7 +8242,7 @@ index bc04cb611..8f186a1a2 100644
  				}
  				else
  				{
-@@ -487,6 +588,21 @@ namespace rsx
+@@ -487,6 +589,21 @@ namespace rsx
  				return;
  			}
  
@@ -8132,7 +8264,7 @@ index bc04cb611..8f186a1a2 100644
  			inc_get(true); // Wait for data block to become available
  
  			// Validate the args ptr if the command attempts to read from it
-@@ -665,7 +781,9 @@ namespace rsx
+@@ -665,7 +782,9 @@ namespace rsx
  		}
  	}
  
@@ -8143,7 +8275,7 @@ index bc04cb611..8f186a1a2 100644
  	{
  		FIFO::register_pair command;
  		fifo_ctrl->read(command);
-@@ -684,7 +802,7 @@ namespace rsx
+@@ -684,7 +803,7 @@ namespace rsx
  					performance_counters.state = FIFO::state::nop;
  				}
  
@@ -8152,7 +8284,7 @@ index bc04cb611..8f186a1a2 100644
  			}
  			case FIFO::FIFO_EMPTY:
  			{
-@@ -695,21 +813,27 @@ namespace rsx
+@@ -695,21 +814,27 @@ namespace rsx
  				}
  				else
  				{
@@ -8183,7 +8315,7 @@ index bc04cb611..8f186a1a2 100644
  			}
  			}
  
-@@ -738,7 +862,7 @@ namespace rsx
+@@ -738,7 +863,7 @@ namespace rsx
  
  				//rsx_log.warning("rsx jump(0x%x) #addr=0x%x, cmd=0x%x, get=0x%x, put=0x%x", offs, m_ioAddress + get, cmd, get, put);
  				fifo_ctrl->set_get(offs, cmd);
@@ -8192,7 +8324,7 @@ index bc04cb611..8f186a1a2 100644
  			}
  			if ((cmd & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD)
  			{
-@@ -747,14 +871,14 @@ namespace rsx
+@@ -747,14 +872,14 @@ namespace rsx
  					// Only one layer is allowed in the call stack.
  					rsx_log.error("FIFO: CALL found inside a subroutine (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -8209,7 +8341,7 @@ index bc04cb611..8f186a1a2 100644
  			}
  			if ((cmd & RSX_METHOD_RETURN_MASK) == RSX_METHOD_RETURN_CMD)
  			{
-@@ -762,13 +886,13 @@ namespace rsx
+@@ -762,13 +887,13 @@ namespace rsx
  				{
  					rsx_log.error("FIFO: RET found without corresponding CALL (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -8225,7 +8357,7 @@ index bc04cb611..8f186a1a2 100644
  					{
  						const u32 cmd0 = vm::read32(addr);
  
-@@ -778,14 +902,14 @@ namespace rsx
+@@ -778,14 +903,14 @@ namespace rsx
  							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
  							last_known_code_start = ctrl->get;
  							fifo_ret_addr += 4;
@@ -8242,7 +8374,7 @@ index bc04cb611..8f186a1a2 100644
  			}
  
  			// If we reached here, this is likely an error
-@@ -809,6 +933,63 @@ namespace rsx
+@@ -809,6 +934,63 @@ namespace rsx
  			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
  		}
  
@@ -8306,7 +8438,7 @@ index bc04cb611..8f186a1a2 100644
  		do
  		{
  			if (capture_current_frame) [[unlikely]]
-@@ -857,7 +1038,7 @@ namespace rsx
+@@ -857,7 +1039,7 @@ namespace rsx
  
  								for (u32 i = 1; i < remaining && fifo_ctrl->get_pos() + i * 4 != (ctrl->put & ~3); i++)
  								{
@@ -8315,7 +8447,7 @@ index bc04cb611..8f186a1a2 100644
  
  									commands.push_back(replay_cmd);
  								}
-@@ -910,6 +1091,10 @@ namespace rsx
+@@ -910,6 +1092,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
  
@@ -8326,7 +8458,7 @@ index bc04cb611..8f186a1a2 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1115,1083 @@ namespace rsx
+@@ -930,6 +1116,1106 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -8419,6 +8551,14 @@ index bc04cb611..8f186a1a2 100644
 +		// each time handing one command to the normal path
 +		const bool fast_put = !(g_ps4_rsx_off.load(std::memory_order_relaxed) & 16777216);
 +
++		// v02.79 ("fifo-fast-call", switch bit 40): inside a subroutine (CALL ... RETURN) the commands are somewhere else
++		// than PUT, so "before the PUT value read" said no for every packet and each one went the normal way: inFamous
++		// keeps a whole frame in call lists and writes PUT once a frame - 94,000 fast path calls a frame for 240 packets,
++		// and Fast 6% slower than Atomic (6.85 against 7.32 fps). In a subroutine the normal path only asks whether the
++		// position is PUT: so does this, with PUT read once per call of the fast path
++		const bool call_ok = !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 256u);
++		u32 call_put = umax;
++
 +		for (; done < max_packets; done++)
 +		{
 +			if (f.m_remaining_commands || f.m_memwatch_addr)
@@ -8428,8 +8568,22 @@ index bc04cb611..8f186a1a2 100644
 +			}
 +
 +			const u32 pos = f.m_fifo_pos;
++			const bool in_call = call_ok && fifo_ret_addr != RSX_CALL_STACK_EMPTY;
 +
-+			if (!ps4_put_known(f.m_put_seen, pos))
++			if (in_call)
++			{
++				if (call_put == umax)
++				{
++					call_put = f.read_put();
++				}
++
++				if (pos == call_put)
++				{
++					why = ps4_fifo_stop_put;
++					break;
++				}
++			}
++			else if (!ps4_put_known(f.m_put_seen, pos))
 +			{
 +				if (!fast_put)
 +				{
@@ -8469,7 +8623,8 @@ index bc04cb611..8f186a1a2 100644
 +
 +			const u32 bytes = 4 + count * 4;
 +
-+			if ((pos & 0xfffff) + bytes > 0x100000 || static_cast<s32>(f.m_put_seen - (pos + bytes)) < 0)
++			if ((pos & 0xfffff) + bytes > 0x100000 ||
++				(in_call ? call_put - (pos + 4) < bytes - 4 : static_cast<s32>(f.m_put_seen - (pos + bytes)) < 0))
 +			{
 +				why = ps4_fifo_stop_edge;
 +				break;
@@ -18219,10 +18374,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..948ed1dbb
+index 000000000..9a8fb6ffe
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3234 @@
+@@ -0,0 +1,3252 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -18692,6 +18847,8 @@ index 000000000..948ed1dbb
 +	{"vp-write-range", 134217728, "a transform program write away from the current vertex program's instructions doesn't mark it changed (nv4097.cpp, RSXThread.cpp)"},
 +	{"spu-putllc-light", 1073741824, "SPU atomic stores changing several 16-byte parts: under the reservation and range locks instead of the writer lock that stops every running PPU thread (on by default from v02.56) (SPUThread.cpp)"},
 +	{"spu-putllc-accurate", 274877906944ull, "SPU atomic stores with Accurate SPU Reservations on: each changed 16-byte part swapped under the reservation and range locks and the rest checked after, instead of the writer lock that stops every running PPU thread (SPUThread.cpp)"},
++	{"spu-xfloat-lanes", 549755813888ull, "SPU XFloat Accuracy: Accurate - the conversions between SPU floats and the doubles they are computed in (and select masks) from the 32-bit halves with 128-bit instructions, the same bits as before: the PS4's CPU has no 256-bit integer instructions and LLVM spelled each one out (31 -> 13, 22 -> 14 and 26 -> 10 micro-operations). Read when an SPU program is compiled: a change takes effect from the next game start (SPULLVMRecompiler.cpp)"},
++	{"fifo-fast-call", 1099511627776ull, "RSX FIFO fast path inside a subroutine (CALL ... RETURN): stops only where the position is PUT, as the normal path does, instead of at every packet (inFamous keeps a frame in call lists). The fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
@@ -19818,8 +19975,17 @@ index 000000000..948ed1dbb
 +			// Auto IV (v02.71): 7.72 frames/s with it, 10.21 without - the RSX thread spins in rsx::dma_manager::sync()
 +			// until the offloader thread has had a core. The global setting (off by default: defaults v5) decides, and a
 +			// game's custom config can still switch it on.
++			// v02.79: the database's "SPU XFloat Accuracy: Accurate" (63 games) stays, unless /data/rpcs3/db-xfloat-approximate.txt
++			// (every game) or db-xfloat-approximate-<title ID>.txt exists: then the line is left out and the global setting
++			// (Approximate by default) decides. inFamous, title scene, base PS4: 5.5-6.0 frames/s with Accurate, 7.2 with
++			// Approximate (v02.78) - Accurate computes every SPU float as a double, 256 bits for four, on a CPU that does
++			// 256-bit work in two halves. What the database wants Accurate for in each game is not known here: the files
++			// are the user's switch.
++			static const bool s_xfloat_all = fs::is_file(ps4::c_data_root + "/db-xfloat-approximate.txt");
++			const bool xfloat_out = s_xfloat_all || fs::is_file(ps4::c_data_root + "/db-xfloat-approximate-" + title_id + ".txt");
 +			std::string config;
 +			bool dropped = false;
++			bool xfloat_dropped = false;
 +
 +			for (const std::string& line : fmt::split(found->second, {"\n"}, false))
 +			{
@@ -19829,12 +19995,19 @@ index 000000000..948ed1dbb
 +					continue;
 +				}
 +
++				if (xfloat_out && line.find("SPU XFloat Accuracy: Accurate") != umax)
++				{
++					xfloat_dropped = true;
++					continue;
++				}
++
 +				config += line;
 +				config += '\n';
 +			}
 +
-+			ps4_trace("config database: applying the recommended settings for %s%s", title_id.c_str(),
-+				dropped ? " (its Multithreaded RSX: true left out: slower on the PS4)" : "");
++			ps4_trace("config database: applying the recommended settings for %s%s%s", title_id.c_str(),
++				dropped ? " (its Multithreaded RSX: true left out: slower on the PS4)" : "",
++				xfloat_dropped ? " (its SPU XFloat Accuracy: Accurate left out: db-xfloat-approximate file)" : "");
 +			return config;
 +		};
 +
