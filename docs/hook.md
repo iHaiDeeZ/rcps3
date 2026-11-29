@@ -1369,6 +1369,20 @@ compiles the shaders once (`spv-cache` is new) and runs LLVM's passes once (the 
 no-jit-free-objects.txt` is v02.83's way again). The eighth-core question is no longer asked at the start (the
 hook's `cores test` still asks).
 
+**v02.86 on the console** (base PS4, 2026-11-29): it starts with `optimizations on` and no switch off.
+
+- **Multithreaded RSX does not help where the RSX thread is the limit by draw count** (inFamous's title, 10,194
+  draws): with the setting on from the start (a test config with the database's lines, removed again) 7.6, 7.6, 7.6,
+  7.4 fps against 7.6, 7.4 with it off in the same session; `vertex upload` 23.4-24.7 ms a frame against 27.2-27.9.
+  The copies the offloader takes are a small part of that item: 2.7 microseconds a draw is bookkeeping per draw, not
+  data. So neither the offloader nor keeping unchanged vertex data across frames (which also only saves copies) is a
+  jump in such a scene; my guess of 10-20% was wrong. Sonic the Hedgehog's town (11 MiB of vertex data a frame in
+  1,065 draws) is the other kind and was not measured.
+- **The setting cannot be switched on in a running game that started without it**: `cfg Video/Multithreaded RSX =
+  true` in inFamous froze the picture (0 fps, RSX thread 93%, back to false did not bring it back; the app answered
+  and the game was restarted) - no offloader thread exists unless the game started with the setting. It was live in
+  Tekken 6 and in Grand Theft Auto IV (v02.71) because both had started with it on.
+
 **Tekken 6 as the user plays it** (2026-11-29). On v02.79, a fight on the rain stage: "almost 50 FPS"; the hook's
 status in that session (read-only): 53.6 fps at 419 draws a frame (main thread 82%, RSX thread 80%, six SPU threads
 56-60%), 55.6 at 236, the Offline Mode menu 51-52 at 610. On v02.81 the user's Share clip (11.5 minutes, RPCS3's own
