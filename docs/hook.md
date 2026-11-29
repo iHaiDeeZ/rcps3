@@ -1158,7 +1158,7 @@ Thread time of the seven workers, in seconds:
   - Devil May Cry 4 and Sonic's Ultimate Genesis Collection: logos and title screens at 60 fps (467-739 packets).
   - Tekken Tag Tournament 2: nothing to see - it stands at its auto-save notice (3 draws a frame) until Cross is
     pressed. A fight there is still to be run with it on.
-- Not yet on by default: a Tekken Tag Tournament 2 fight first.
+- (On by default from v02.84, after Tekken Tag Tournament 2's demo fight on v02.83, below.)
 
 **Sonic the Hedgehog (BLUS30008) runs out of memory on v02.81** - seen in the same round, with `fifo-fast-atomic`
 still off (the run never got to switching it on). 227 s after its start, as its first 3D scene loaded (1,065 draws a
@@ -1207,7 +1207,7 @@ game; the hook's `cfg` could since v02.30 (it went well in inFamous on v02.78/79
     the pipelines in .. s | SPIR-V: N shaders from disk (.. MiB read, .. s of thread time), M compiled (.. s of thread
     time; K kept, .. MiB written) | file .. MiB, .. shaders`.
 
-**v02.83** (built 2026-11-29, on both consoles, not yet run):
+**v02.83** (built 2026-11-29; on the console the same day, results below):
 
 - **`spu-obj-early`** (switch bit 45, on; needs `spu-obj-cache`): a program's stored object is found before LLVM's
   passes run. The IR is hashed twice now: as it stands when the translator and the replacement of its intrinsics are
@@ -1229,6 +1229,86 @@ game; the hook's `cfg` could since v02.30 (it went well in inFamous on v02.78/79
 - To measure after the install: Tekken 6 and inFamous, two starts each (`shader preload:` and `SPU objects:` lines of
   both, the picture, the frame rate); then the three-way FIFO comparison in Tekken 6 again with many switches - what
   crashed v02.81.
+
+**v02.83 on the console** (base PS4, 2026-11-29). Two starts of each game; the first one after an update still
+compiles the shaders once (`spv-cache` is new) and runs LLVM's passes once (the build is part of key 1):
+
+| | v02.79 | v02.81, a later start | v02.83, first start | v02.83, second start |
+|---|---|---|---|---|
+| Tekken 6: shader preload | | 16.6 s (1,682 pipelines) | 17.5 s (1,712) | **1.4 s** |
+| Tekken 6: SPU compile | 35.2 s | 6.7 s | 8.7 s | **4.0 s** |
+| Tekken 6: the game's first SPU thread, from the process start | 67.3 s | 38.6 s | 44.1 s | **20.3 s** |
+| inFamous: shader preload (157 pipelines) | | | 1.1 s | 0.6 s |
+| inFamous: SPU compile | 133.5 s | 23.9 s | 26.7 s | **13.5 s** |
+| inFamous: the game's first SPU thread | 145.7 s | 36.6 s | 41.1 s | **26.3 s** |
+
+- `shader preload:` Tekken 6, first start: `1712 pipelines, their programs in 17.5 s, the pipelines in 0.3 s | SPIR-V:
+  0 shaders from disk, 1073 compiled (112.8 s of thread time; 1073 kept, 11.3 MiB written)`; second: `their programs
+  in 1.4 s ... 1073 shaders from disk (11.3 MiB read, 0.70 s of thread time), 0 compiled`. inFamous: 224 shaders, 6.4 s
+  of thread time compiled, then 0.21 s from disk. So glslang was 113 of the ~120 s of thread time in Tekken 6's
+  preload, as guessed; the pipelines themselves take 0.3 s (the driver's pipeline cache).
+- `SPU objects:` second starts: Tekken 6 `819 programs from disk (812 of them before the IR passes ...), 1 generated |
+  thread time: building the IR 7.3 s, transforms 0.5, IR passes 1.6, verification 0.1, keys 4.0, code generation 1.7,
+  loading stored objects 6.4, linking 0.2`; inFamous `3435 programs from disk (3432 of them before the IR passes ...),
+  0 generated | building the IR 40.9 s, transforms 3.8, IR passes 0.1, verification 0.1, keys 15.1, code generation
+  0.0, loading stored objects 27.2, linking 0.7`. The IR before the passes is the same from start to start for all
+  but 3 of inFamous's programs and 7 of Tekken 6's (those take the old way: passes, second key). The transforms are
+  small (0.5 / 3.8 s): nearly all of "IR passes" was LLVM's.
+- First starts on v02.83 (no pair known yet): Tekken 6 `815 programs from disk (0 of them before the IR passes)`,
+  `keys 11.0` (both hashes), 820 pairs learned; inFamous the same with `keys 32.6`: a first start after an update is
+  about 3 s slower than on v02.81, every later one 3-10 s faster.
+- What a start with everything on disk still takes (inFamous, thread time): building the IR 46%, loading 31%, the keys
+  17%. "Loading" grew from 11.0 s (first start) to 27.2 s (second): with the passes gone the seven threads meet at
+  the store's one lock around seek + read - v02.84 reads under the readers' lock at a position.
+- Tekken 6's second start: "emulation running" 2.6 s, shader preload done 4.6, PPU analysed 6.1, `ppu: initialize`
+  8.2, 71 modules loaded 9.3-13.2, SPU compile 15.1-19.2, the game's threads 20.3 s; its title screen stands 45 s
+  after the start. The PPU side (analysis 1.5 s after the preload, initialize and the modules about 7 s) is the
+  largest piece now.
+- Picture and frame rate: inFamous's title 7.08 fps (13 reports), the picture right; Tekken 6's menus and Tekken Tag
+  Tournament 2's demo fight right.
+- **The live switch of the FIFO mode holds**: `flip83.py` (scratchpad) switched `Core/RSX FIFO Fetch Accuracy` Fast ->
+  Atomic and back 80 times in four minutes in Tekken 6's Offline Mode menu (~630 draws), `fifo-fast-atomic` on and off
+  in turn: the game ran on at 47 fps, no fatal line in the trace. v02.81 died at the third such switch.
+- The three ways in that scene (15 s a side, five rounds; main thread 88-89%):
+
+| RSX FIFO Fetch Accuracy | frames/s | RSX thread | `rsx fifo:` a frame |
+|---|---|---|---|
+| Fast | 47.35 (sd 0.57) | 87% | 703 fast path calls, 43,606 packets, 8 the normal way |
+| Atomic, `fifo-fast-atomic` off | 46.20 (sd 0.59) | 94% | 44,892 packets the normal way |
+| Atomic, `fifo-fast-atomic` on | 46.90 (sd 0.76) | 91% | 908 fast path calls, 43,721 packets, 401 the normal way |
+
+  The main thread holds the frame rate here; what the reader saves shows in the RSX thread's load.
+- Tekken Tag Tournament 2 with `fifo-fast-atomic` on: its demo fight (Cross at the auto-save notice, then nothing
+  pressed: the intro film, then a fight of about 80 s, 375-521 draws, 29-36 fps, the main thread at 72-75%) - the
+  picture right, no fatal line; 8,619 packets a frame on the fast path, 70 the normal way.
+- Sonic the Hedgehog's memory at 90 s on v02.83 (`heap`): `main heap 1024 MiB: largest block it can give 16 KiB | 1073
+  MiB in use in all heaps | largest free direct block 308 MiB`, `overflow heap 1: 256 MiB, 241 MiB in use`, `overflow
+  heap 2: 512 MiB, 65 MiB in use`, 24 thread arenas of 10 MiB carved out of the main heap. The heaps hold 1,792 MiB
+  of direct memory for 1,073 MiB in use - and about 470 MiB of that are object file images nothing reads any more
+  (v02.84's `jit-free-objects`). Tekken 6 at 85 s: 616 MiB in use, no overflow heap, 1,318 MiB of direct memory free
+  in one block. (Sonic was switched away from before its 3D scene.)
+
+**v02.84** (built 2026-11-29):
+
+- **`fifo-fast-atomic` is on** (it started off in v02.81-83). Measured with Atomic: inFamous +2.4%, Tekken 6 +2.5% in
+  the character select and +1.5% in the Offline Mode menu (there the main thread holds the frame rate); right
+  pictures in inFamous, Tekken 6, Tekken Tag Tournament 2's demo fight, Grand Theft Auto IV's opening and Dante's
+  Inferno's intro. `/data/rpcs3/no-fifo-fast-atomic.txt` is the reader of v02.80 again.
+- **The SPU object store reads under the readers' lock**, at a position in the file (`fs::file::read_at`), the
+  look-up with it; only opening the file, storing, a damaged record and the report take the writer's lock.
+- **`jit-free-objects`** (switch bit 46, **starts off**: `/data/rpcs3/yes-jit-free-objects.txt` at the start): the
+  file image of an object the JIT loaded from a cache is freed once it is linked. MCJIT keeps the image of every
+  object it loads for the life of its engine (`MCJIT::Buffers`), though the loader copies the sections it needs out
+  of it at load and reads nothing of it after `finalizeObject()` (for ELF on x86-64; the relocations, symbols and
+  sections are the loader's own). The images the caches hand over - a game's PPU modules (`ObjectCache::load`), the
+  stored SPU objects - are now a buffer class of our own (`ps4_obj_image`), remembered by the `jit_compiler`;
+  `fin()` frees their storage after `finalizeObject()`, the buffer object stays where MCJIT keeps it, empty.
+  Objects LLVM has just compiled stay as they are (MCJIT owns those buffers). Trace: `jit: N MiB of object file
+  images freed after linking so far (M files)` at every 64 MiB.
+  - Why: Sonic the Hedgehog above; every game's heap carries its PPU objects twice over (Tekken 6 ~180 MiB).
+  - It starts off because a wrong guess about what LLVM reads later would crash every game at its start. To test:
+    the `yes-` file, then Tekken 6, inFamous and Sonic the Hedgehog - `heap` at 90 s, the picture, a few minutes of
+    play; then on by default.
 
 **Tekken 6 as the user plays it** (2026-11-29). On v02.79, a fight on the rain stage: "almost 50 FPS"; the hook's
 status in that session (read-only): 53.6 fps at 419 draws a frame (main thread 82%, RSX thread 80%, six SPU threads

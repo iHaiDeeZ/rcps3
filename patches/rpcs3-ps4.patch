@@ -295,7 +295,7 @@ index e8c7ab6e9..2660ebedb 100644
  	static const std::string s_dir = []
  	{
 diff --git a/Utilities/JIT.h b/Utilities/JIT.h
-index 33f4fa40b..6a4f08468 100644
+index 33f4fa40b..fbc890b15 100644
 --- a/Utilities/JIT.h
 +++ b/Utilities/JIT.h
 @@ -526,6 +526,7 @@ namespace llvm
@@ -306,7 +306,25 @@ index 33f4fa40b..6a4f08468 100644
  }
  
  enum class thread_state : u32;
-@@ -570,6 +571,19 @@ public:
+@@ -545,7 +546,17 @@ class jit_compiler final
+ 	// Disk Space left
+ 	atomic_t<usz> m_disk_space = umax;
+ 
++	// PS4 (rpcs3, v02.84, "jit-free-objects"): the images of the object files loaded since the last fin(), and the one
++	// ps4_obj_early() handed out (Utilities/JITLLVM.cpp)
++	void* m_ps4_images = nullptr;
++	void* m_ps4_early_image = nullptr;
++	atomic_t<u32> m_ps4_images_lock{0};
++	void ps4_release_images();
++	void ps4_forget_images();
++
+ public:
++	// PS4 (rpcs3, v02.84): an image made for this compiler's engine is in the engine's hands now
++	void ps4_track_image(void* image);
+ 	jit_compiler(const std::unordered_map<std::string, u64>& _link, std::string_view _cpu, u32 flags = 0, std::function<u64(const std::string&)> symbols_cement = {}) noexcept;
+ 	jit_compiler& operator=(thread_state) noexcept;
+ 	~jit_compiler() noexcept;
+@@ -570,6 +581,19 @@ public:
  	// Add module (not cached)
  	void add(std::unique_ptr<llvm::Module> _module);
  
@@ -379,7 +397,7 @@ index 962f347bf..9cfe20898 100644
  #if 0
  	static const struct tmp_perf_map
 diff --git a/Utilities/JITLLVM.cpp b/Utilities/JITLLVM.cpp
-index 46a6c3ff6..7fe7e4552 100644
+index 46a6c3ff6..e29342491 100644
 --- a/Utilities/JITLLVM.cpp
 +++ b/Utilities/JITLLVM.cpp
 @@ -9,6 +9,8 @@
@@ -403,7 +421,231 @@ index 46a6c3ff6..7fe7e4552 100644
  #ifdef _MSC_VER
  #pragma warning(pop)
  #else
-@@ -880,6 +887,188 @@ void jit_compiler::add(std::unique_ptr<llvm::Module> _module)
+@@ -438,6 +445,172 @@ struct MemoryManager2 : llvm::RTDyldMemoryManager
+ 	}
+ };
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// PS4 (rpcs3, v02.84, "jit-free-objects", switch bit 46; starts off until it has run on a console): the image of an
++// object file is let go once it is linked.
++//
++// MCJIT keeps the file image of every object it loads for as long as the engine lives (MCJIT::Buffers), though the
++// loader copied the sections it needs out of it at load (RuntimeDyldImpl::emitSection) and nothing reads it after
++// finalizeObject(): the relocations, the symbol table and the section list are the loader's own (for ELF on x86-64
++// the image is only read while the object is loaded: computePlaceholderAddress is for other targets, and at load).
++// For a game's PPU code that is hundreds of MiB of heap: Sonic the Hedgehog (202 modules, v02.81) held ~470 MiB of
++// images, ran its 1,024 MiB heap full, took two overflow heaps of 256 and 512 MiB out of direct memory and died when
++// the video driver could not get any more of it; Tekken 6 holds ~180 MiB.
++// An image handed to the engine by a cache (the PPU objects of ObjectCache::load, the stored SPU objects) is a
++// buffer of our own class; the compiler remembers it, and fin() frees its storage once finalizeObject() is through.
++// The buffer object itself stays where MCJIT keeps it, empty. Objects LLVM has just compiled stay as they are
++// (MCJIT owns those buffers; from the second start on nearly everything comes from the caches).
++// ---------------------------------------------------------------------------------------------------------------------
++#ifdef __ORBIS__
++extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp (16384 = jit-free-objects off)
++extern void ps4_trace(const char* fmt, ...);
++#endif
++
++namespace
++{
++	class ps4_obj_image final : public llvm::MemoryBuffer
++	{
++		char* m_data = nullptr;
++		usz m_size = 0;
++
++	public:
++		explicit ps4_obj_image(usz size)
++			: m_data(static_cast<char*>(std::malloc(size + 1)))
++			, m_size(size)
++		{
++			ensure(m_data);
++			m_data[size] = 0;
++			init(m_data, m_data + size, true);
++		}
++
++		~ps4_obj_image() override
++		{
++			std::free(m_data);
++		}
++
++		BufferKind getBufferKind() const override
++		{
++			return MemoryBuffer_Malloc;
++		}
++
++		char* data()
++		{
++			return m_data;
++		}
++
++		// The object is linked: the image is not read again
++		usz release()
++		{
++			static const char s_none = 0;
++			std::free(m_data);
++			m_data = nullptr;
++			init(&s_none, &s_none, true);
++			return std::exchange(m_size, 0);
++		}
++	};
++
++	bool ps4_free_objects_on()
++	{
++#ifdef __ORBIS__
++		return !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 16384u);
++#else
++		return false;
++#endif
++	}
++
++	// The image ObjectCache::load() made last on this thread (its caller hands it to an engine, or drops it)
++	thread_local ps4_obj_image* tls_ps4_last_image = nullptr;
++
++	std::atomic<u64> s_ps4_images_freed{0}, s_ps4_images_count{0};
++
++	// (a compiler is one thread's at a time; this only keeps a second one from tearing the list)
++	struct ps4_images_guard
++	{
++		atomic_t<u32>& m_lock;
++
++		explicit ps4_images_guard(atomic_t<u32>& lock)
++			: m_lock(lock)
++		{
++			while (m_lock.exchange(1))
++			{
++				utils::pause();
++			}
++		}
++
++		~ps4_images_guard()
++		{
++			m_lock.release(0);
++		}
++	};
++}
++
++void jit_compiler::ps4_track_image(void* image)
++{
++	if (!image)
++	{
++		return;
++	}
++
++	ps4_images_guard lock(m_ps4_images_lock);
++
++	if (!m_ps4_images)
++	{
++		m_ps4_images = new std::vector<ps4_obj_image*>();
++	}
++
++	static_cast<std::vector<ps4_obj_image*>*>(m_ps4_images)->push_back(static_cast<ps4_obj_image*>(image));
++}
++
++// After finalizeObject(): every object this engine has loaded is linked
++void jit_compiler::ps4_release_images()
++{
++	if (!m_ps4_images)
++	{
++		// (nothing of ours was ever loaded here: the switch is off)
++		return;
++	}
++
++	std::vector<ps4_obj_image*> list;
++
++	{
++		ps4_images_guard lock(m_ps4_images_lock);
++		list.swap(*static_cast<std::vector<ps4_obj_image*>*>(m_ps4_images));
++	}
++
++	if (list.empty())
++	{
++		return;
++	}
++
++	u64 bytes = 0;
++
++	for (ps4_obj_image* image : list)
++	{
++		bytes += image->release();
++	}
++
++	const u64 before = s_ps4_images_freed.fetch_add(bytes);
++	const u64 count = s_ps4_images_count.fetch_add(list.size()) + list.size();
++
++#ifdef __ORBIS__
++	if ((before >> 26) != ((before + bytes) >> 26))
++	{
++		// (every 64 MiB)
++		ps4_trace("jit: %llu MiB of object file images freed after linking so far (%llu files)", static_cast<unsigned long long>((before + bytes) >> 20),
++			static_cast<unsigned long long>(count));
++	}
++#endif
++}
++
++// The engine goes (and with it the images it holds)
++void jit_compiler::ps4_forget_images()
++{
++	ps4_images_guard lock(m_ps4_images_lock);
++	delete static_cast<std::vector<ps4_obj_image*>*>(m_ps4_images);
++	m_ps4_images = nullptr;
++	m_ps4_early_image = nullptr;
++}
++
+ // Helper class
+ class ObjectCache final : public llvm::ObjectCache
+ {
+@@ -518,6 +691,15 @@ public:
+ 				return nullptr;
+ 			}
+ 
++			if (ps4_free_objects_on())
++			{
++				// PS4 (rpcs3, v02.84, "jit-free-objects"): an image the compiler can let go once it is linked
++				auto image = std::make_unique<ps4_obj_image>(out.size());
++				std::memcpy(image->data(), out.data(), out.size());
++				tls_ps4_last_image = image.get();
++				return image;
++			}
++
+ 			auto buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(out.size());
+ 			std::memcpy(buf->getBufferStart(), out.data(), out.size());
+ 			return buf;
+@@ -543,9 +725,18 @@ public:
+ 		std::string path = m_path;
+ 		path.append(_module->getName().data());
+ 
++		tls_ps4_last_image = nullptr;
++
+ 		if (auto buf = load(path))
+ 		{
+ 			jit_log.notice("LLVM: Loaded module: %s", _module->getName().data());
++
++			if (ps4_obj_image* const image = std::exchange(tls_ps4_last_image, nullptr); image && m_compiler)
++			{
++				// (PS4, v02.84: MCJIT takes it from here; the compiler frees its storage after linking)
++				m_compiler->ps4_track_image(image);
++			}
++
+ 			return buf;
+ 		}
+ 
+@@ -812,6 +1003,7 @@ jit_compiler& jit_compiler::operator=(thread_state s) noexcept
+ 	if (s == thread_state::destroying_context)
+ 	{
+ 		// Release resources explicitly
++		ps4_forget_images();
+ 		m_engine.reset();
+ 		m_context.reset();
+ 	}
+@@ -821,6 +1013,7 @@ jit_compiler& jit_compiler::operator=(thread_state s) noexcept
+ 
+ jit_compiler::~jit_compiler() noexcept
+ {
++	ps4_forget_images();
+ }
+ 
+ void jit_compiler::add(std::unique_ptr<llvm::Module> _module, const std::string& path)
+@@ -880,6 +1073,230 @@ void jit_compiler::add(std::unique_ptr<llvm::Module> _module)
  	}
  }
  
@@ -447,14 +689,17 @@ index 46a6c3ff6..7fe7e4552 100644
 +		const std::string m_sig;
 +		// v02.83: the object in hand already (found by the key made before the passes)
 +		std::unique_ptr<llvm::MemoryBuffer> m_ready;
++		// v02.84 ("jit-free-objects"): whose engine the object goes to
++		jit_compiler* const m_compiler = nullptr;
 +
 +	public:
 +		bool hit = false;
 +		bool kept = false;
 +
-+		ps4_object_cache(const llvm::Module& _module, const std::string& file, std::string sig)
++		ps4_object_cache(const llvm::Module& _module, const std::string& file, std::string sig, jit_compiler* compiler)
 +			: m_file(file)
 +			, m_sig(std::move(sig))
++			, m_compiler(compiler)
 +		{
 +			ps4_module_key(m_key, _module, {});
 +		}
@@ -494,6 +739,21 @@ index 46a6c3ff6..7fe7e4552 100644
 +				return nullptr;
 +			}
 +
++			if (ps4_free_objects_on() && m_compiler)
++			{
++				// v02.84 ("jit-free-objects"): an image the compiler frees once it is linked
++				auto image = std::make_unique<ps4_obj_image>(usize);
++
++				if (!ps4_spu_obj_unpack(packed, image->data(), usize, m_key))
++				{
++					return nullptr;
++				}
++
++				m_compiler->ps4_track_image(image.get());
++				hit = true;
++				return image;
++			}
++
 +			auto buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(usize, "spu-obj");
 +
 +			if (!buf || !ps4_spu_obj_unpack(packed, buf->getBufferStart(), usize, m_key))
@@ -510,7 +770,7 @@ index 46a6c3ff6..7fe7e4552 100644
 +bool jit_compiler::add_ps4_obj(std::unique_ptr<llvm::Module> _module, const std::string& file, u64* key_ns, const u8* key1)
 +{
 +	const auto t0 = std::chrono::steady_clock::now();
-+	ps4_object_cache cache(*_module, file, fmt::format("LLVM %s %s", LLVM_VERSION_STRING, m_cpu));
++	ps4_object_cache cache(*_module, file, fmt::format("LLVM %s %s", LLVM_VERSION_STRING, m_cpu), this);
 +
 +	if (key_ns)
 +	{
@@ -560,6 +820,23 @@ index 46a6c3ff6..7fe7e4552 100644
 +		return nullptr;
 +	}
 +
++	m_ps4_early_image = nullptr;
++
++	if (ps4_free_objects_on())
++	{
++		// v02.84 ("jit-free-objects"): an image this compiler frees once it is linked (add_ps4_obj_ready takes it)
++		auto image = std::make_unique<ps4_obj_image>(usize);
++
++		if (!ps4_spu_obj_unpack(packed, image->data(), usize, key2))
++		{
++			return nullptr;
++		}
++
++		m_ps4_early_image = image.get();
++		ps4_spu_obj_early_hit();
++		return image;
++	}
++
 +	auto buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(usize, "spu-obj");
 +
 +	if (!buf || !ps4_spu_obj_unpack(packed, buf->getBufferStart(), usize, key2))
@@ -574,6 +851,13 @@ index 46a6c3ff6..7fe7e4552 100644
 +void jit_compiler::add_ps4_obj_ready(std::unique_ptr<llvm::Module> _module, std::unique_ptr<llvm::MemoryBuffer> object)
 +{
 +	static const std::string none;
++
++	if (void* const image = std::exchange(m_ps4_early_image, nullptr); image && image == object.get())
++	{
++		// v02.84 ("jit-free-objects"): the engine takes it now
++		ps4_track_image(image);
++	}
++
 +	ps4_object_cache cache(none, std::move(object));
 +	m_engine->setObjectCache(&cache);
 +
@@ -592,6 +876,59 @@ index 46a6c3ff6..7fe7e4552 100644
  bool jit_compiler::try_add(std::unique_ptr<llvm::Module> _module, std::string& error)
  {
  	const auto ptr = _module.get();
+@@ -904,7 +1321,10 @@ bool jit_compiler::try_add(std::unique_ptr<llvm::Module> _module, std::string& e
+ 
+ bool jit_compiler::add(const std::string& path)
+ {
++	tls_ps4_last_image = nullptr;
+ 	auto cache = ObjectCache::load(path);
++	// (PS4, v02.84, "jit-free-objects": the image, if it is one of ours)
++	ps4_obj_image* const ps4_image = std::exchange(tls_ps4_last_image, nullptr);
+ 
+ 	if (!cache)
+ 	{
+@@ -914,6 +1334,7 @@ bool jit_compiler::add(const std::string& path)
+ 
+ 	if (auto object_file = llvm::object::ObjectFile::createObjectFile(*cache))
+ 	{
++		ps4_track_image(ps4_image);
+ 		m_engine->addObjectFile(llvm::object::OwningBinary<llvm::object::ObjectFile>(std::move(*object_file), std::move(cache)));
+ 		jit_log.trace("ObjectCache: Successfully added %s", path);
+ 		return true;
+@@ -929,6 +1350,8 @@ bool jit_compiler::check(const std::string& path)
+ {
+ 	if (auto cache = ObjectCache::load(path))
+ 	{
++		tls_ps4_last_image = nullptr;
++
+ 		if (auto object_file = llvm::object::ObjectFile::createObjectFile(*cache))
+ 		{
+ 			return true;
+@@ -951,14 +1374,22 @@ void jit_compiler::update_global_mapping(const std::string& name, u64 addr)
+ void jit_compiler::fin()
+ {
+ 	m_engine->finalizeObject();
++	// PS4 (rpcs3, v02.84, "jit-free-objects"): everything loaded is linked now
++	ps4_release_images();
+ }
+ 
+ bool jit_compiler::try_fin(std::string& error)
+ {
+-	return run_recoverable_llvm([&]()
++	if (!run_recoverable_llvm([&]()
+ 	{
+ 		m_engine->finalizeObject();
+-	}, error);
++	}, error))
++	{
++		return false;
++	}
++
++	ps4_release_images();
++	return true;
+ }
+ 
+ u64 jit_compiler::get(const std::string& name)
 diff --git a/Utilities/Thread.cpp b/Utilities/Thread.cpp
 index 322333c11..94773bc5b 100644
 --- a/Utilities/Thread.cpp
@@ -2028,10 +2365,10 @@ index e694d44e7..7275bd0c6 100644
  	{
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..8f7d88193
+index 000000000..c5988021c
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,1733 @@
+@@ -0,0 +1,1787 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
@@ -3446,7 +3783,10 @@ index 000000000..8f7d88193
 +	};
 +}
 +
-+// The stored object of this key, still packed (empty: none), and its unpacked size
++// The stored object of this key, still packed (empty: none), and its unpacked size.
++// v02.84: the look-up and the read under the readers' lock, the read at its position in the file: the seven compile
++// threads took turns at one lock around seek + read (inFamous, v02.83, every object on disk: "loading stored objects"
++// 27 s of thread time, 11 s while LLVM's passes still kept the threads apart)
 +std::vector<char> ps4_spu_obj_read(const std::string& file_path, const std::string& sig, const u8* key16, u32& usize)
 +{
 +	std::vector<char> out;
@@ -3454,35 +3794,60 @@ index 000000000..8f7d88193
 +	ps4_obj_key key;
 +	std::memcpy(&key, key16, 16);
 +
-+	std::lock_guard lock(s.mutex);
-+	s.open(file_path, sig);
-+
-+	if (!s.usable)
++	for (int turn = 0; turn < 2; turn++)
 +	{
-+		return out;
++		bool failed = false;
++
++		{
++			reader_lock lock(s.mutex);
++
++			if (s.opened && s.path == file_path)
++			{
++				if (!s.usable)
++				{
++					return out;
++				}
++
++				const auto found = s.index.find(key);
++
++				if (found == s.index.end())
++				{
++					s.misses++;
++					return out;
++				}
++
++				out.resize(found->second.csize);
++
++				if (s.file.read_at(found->second.offset, out.data(), out.size()) == out.size())
++				{
++					// (asked for in this run: several readers may say so at once)
++					__atomic_store_n(&found->second.used, true, __ATOMIC_RELAXED);
++					usize = found->second.usize;
++					return out;
++				}
++
++				out.clear();
++				failed = true;
++			}
++			else if (turn)
++			{
++				return out;
++			}
++		}
++
++		std::lock_guard lock(s.mutex);
++
++		if (failed)
++		{
++			s.index.erase(key);
++			s.bad++;
++			return out;
++		}
++
++		// The first call of a start, or another game's file is open
++		s.open(file_path, sig);
 +	}
 +
-+	const auto found = s.index.find(key);
-+
-+	if (found == s.index.end())
-+	{
-+		s.misses++;
-+		return out;
-+	}
-+
-+	out.resize(found->second.csize);
-+	s.file.seek(found->second.offset);
-+
-+	if (s.file.read(out.data(), out.size()) != out.size())
-+	{
-+		s.index.erase(found);
-+		s.bad++;
-+		out.clear();
-+		return out;
-+	}
-+
-+	found->second.used = true;
-+	usize = found->second.usize;
 +	return out;
 +}
 +
@@ -3495,42 +3860,68 @@ index 000000000..8f7d88193
 +	ps4_obj_key key1;
 +	std::memcpy(&key1, key1_16, 16);
 +
-+	std::lock_guard lock(s.mutex);
-+	s.open(file_path, sig);
-+
-+	if (!s.usable)
++	for (int turn = 0; turn < 2; turn++)
 +	{
-+		return out;
++		bool failed = false;
++		ps4_obj_key key2{};
++
++		{
++			// (v02.84: the readers' lock and a read at its position, as ps4_spu_obj_read)
++			reader_lock lock(s.mutex);
++
++			if (s.opened && s.path == file_path)
++			{
++				if (!s.usable)
++				{
++					return out;
++				}
++
++				const auto pair = s.alias.find(key1);
++
++				if (pair == s.alias.end())
++				{
++					return out;
++				}
++
++				key2 = pair->second;
++				const auto found = s.index.find(key2);
++
++				if (found == s.index.end())
++				{
++					return out;
++				}
++
++				out.resize(found->second.csize);
++
++				if (s.file.read_at(found->second.offset, out.data(), out.size()) == out.size())
++				{
++					__atomic_store_n(&found->second.used, true, __ATOMIC_RELAXED);
++					usize = found->second.usize;
++					std::memcpy(key2_16, &key2, 16);
++					return out;
++				}
++
++				out.clear();
++				failed = true;
++			}
++			else if (turn)
++			{
++				return out;
++			}
++		}
++
++		std::lock_guard lock(s.mutex);
++
++		if (failed)
++		{
++			s.index.erase(key2);
++			s.bad++;
++			return out;
++		}
++
++		s.open(file_path, sig);
 +	}
 +
-+	const auto pair = s.alias.find(key1);
-+
-+	if (pair == s.alias.end())
-+	{
-+		return out;
-+	}
-+
-+	const auto found = s.index.find(pair->second);
-+
-+	if (found == s.index.end())
-+	{
-+		return out;
-+	}
-+
-+	out.resize(found->second.csize);
-+	s.file.seek(found->second.offset);
-+
-+	if (s.file.read(out.data(), out.size()) != out.size())
-+	{
-+		s.index.erase(found);
-+		s.bad++;
-+		out.clear();
-+		return out;
-+	}
-+
-+	found->second.used = true;
-+	usize = found->second.usize;
-+	std::memcpy(key2_16, &pair->second, 16);
 +	return out;
 +}
 +
@@ -20052,10 +20443,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..e8c95ab38
+index 000000000..a39710369
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3276 @@
+@@ -0,0 +1,3277 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -20529,7 +20920,8 @@ index 000000000..e8c95ab38
 +	{"fifo-fast-call", 1099511627776ull, "RSX FIFO fast path inside a subroutine (CALL ... RETURN): stops only where the position is PUT, as the normal path does, instead of at every packet (inFamous keeps a frame in call lists). The fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"spu-obj-cache", 2199023255552ull, "the machine code LLVM makes for an SPU program is kept on disk under the hash of the program's IR and loaded at the next start instead of generated again: the 20-200 s of SPU compiling at every game start are mostly that. spu-obj-<block size>-ps4-v1.pack next to the game's SPU cache (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
-+	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. STARTS OFF until it has been run on a console: /data/rpcs3/yes-fifo-fast-atomic.txt at the start or \"opt fifo-fast-atomic on\" (RSXFIFO.cpp)"},
++	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. On from v02.84 (inFamous +2.4%, Tekken 6 +1.5 to +2.5% with Atomic) (RSXFIFO.cpp)"},
++	{"jit-free-objects", 70368744177664ull, "the file image of an object the JIT loaded from a cache (a game's PPU modules, stored SPU programs) is freed once it is linked: MCJIT keeps every image for the life of its engine though its sections were copied out at load - hundreds of MiB of heap in a game with much code (Sonic the Hedgehog ~470 MiB, Tekken 6 ~180 MiB). STARTS OFF until it has been run on a console: /data/rpcs3/yes-jit-free-objects.txt at the start (Utilities/JITLLVM.cpp)"},
 +	{"spu-obj-early", 35184372088832ull, "spu-obj-cache finds a program's stored object before LLVM's passes run, by the hash of the IR as translated (and of this build and its passes); which IR that becomes in the passes is remembered in spu-obj-<block size>-ps4-v1.alias. No passes, no verification and no second hash for a program whose object is on disk: they were most of what a start with every object on disk still took (Tekken 6, v02.81: 26 s of 45 s thread time) (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"spv-cache", 17592186044416ull, "the SPIR-V glslang makes from a shader's GLSL text is kept on disk per game under the hash of the text and read back at the next start instead of compiled again: most of \"Preloading cached shaders\" is that compile (Tekken 6, v02.81: 16.6 s with seven threads for 1,682 pipelines). <cache>/vulkan/<title ID>-spv-v1.pack (Emu/RSX/Program/SPIRVCommon.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
@@ -23078,7 +23470,7 @@ index 000000000..e8c95ab38
 +	// the start or the hook's "opt <name> on"
 +	for (const auto& opt : c_ps4_rsx_opts)
 +	{
-+		if (std::string_view(opt.name) == "fifo-fast-atomic" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
++		if (std::string_view(opt.name) == "jit-free-objects" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
 +		{
 +			s_ps4_opt_user_off |= opt.bit;
 +			ps4_trace("opt: %s off (new, starts off: yes-%s.txt or \"opt %s on\" switches it on)", opt.name, opt.name, opt.name);
