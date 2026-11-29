@@ -295,17 +295,33 @@ index e8c7ab6e9..2660ebedb 100644
  	static const std::string s_dir = []
  	{
 diff --git a/Utilities/JIT.h b/Utilities/JIT.h
-index 33f4fa40b..9144162a0 100644
+index 33f4fa40b..6a4f08468 100644
 --- a/Utilities/JIT.h
 +++ b/Utilities/JIT.h
-@@ -570,6 +570,11 @@ public:
+@@ -526,6 +526,7 @@ namespace llvm
+ 	class ExecutionEngine;
+ 	class Module;
+ 	class StringRef;
++	class MemoryBuffer; // PS4 (rpcs3, v02.83)
+ }
+ 
+ enum class thread_state : u32;
+@@ -570,6 +571,19 @@ public:
  	// Add module (not cached)
  	void add(std::unique_ptr<llvm::Module> _module);
  
 +	// PS4 (rpcs3, v02.80): add module through the SPU object store (Emu/Cell/SPUHLE.cpp). The object LLVM made for
 +	// the same IR before is loaded if `file` has it; else it is generated and kept there. True: it came from the file.
 +	// key_ns: nanoseconds spent on the key (the SHA-1 of the module's bitcode)
-+	bool add_ps4_obj(std::unique_ptr<llvm::Module> _module, const std::string& file, u64* key_ns = nullptr);
++	// key1 (v02.83): the key ps4_obj_early() made for this module before LLVM's passes; remembered with the key made here
++	bool add_ps4_obj(std::unique_ptr<llvm::Module> _module, const std::string& file, u64* key_ns = nullptr, const u8* key1 = nullptr);
++
++	// PS4 (rpcs3, v02.83, "spu-obj-early"): for a module LLVM's passes have not run on yet. Makes its key (the SHA-1 of
++	// its bitcode and of `tag`: what the passes are) into key1[16]; if the store knows which IR this one becomes in
++	// the passes and has that IR's object, the object is returned - to be handed to add_ps4_obj_ready() with the
++	// module as it is. key_ns: nanoseconds spent on the key
++	std::unique_ptr<llvm::MemoryBuffer> ps4_obj_early(const llvm::Module& _module, const std::string& file, const std::string& tag, u8* key1, u64* key_ns = nullptr);
++	void add_ps4_obj_ready(std::unique_ptr<llvm::Module> _module, std::unique_ptr<llvm::MemoryBuffer> object);
 +
  	// Returns false after LLVM fatal recovery. The compiler must be discarded.
  	bool try_add(std::unique_ptr<llvm::Module> _module, std::string& error);
@@ -363,7 +379,7 @@ index 962f347bf..9cfe20898 100644
  #if 0
  	static const struct tmp_perf_map
 diff --git a/Utilities/JITLLVM.cpp b/Utilities/JITLLVM.cpp
-index 46a6c3ff6..5f7947a17 100644
+index 46a6c3ff6..7fe7e4552 100644
 --- a/Utilities/JITLLVM.cpp
 +++ b/Utilities/JITLLVM.cpp
 @@ -9,6 +9,8 @@
@@ -387,7 +403,7 @@ index 46a6c3ff6..5f7947a17 100644
  #ifdef _MSC_VER
  #pragma warning(pop)
  #else
-@@ -880,6 +887,95 @@ void jit_compiler::add(std::unique_ptr<llvm::Module> _module)
+@@ -880,6 +887,188 @@ void jit_compiler::add(std::unique_ptr<llvm::Module> _module)
  	}
  }
  
@@ -396,43 +412,80 @@ index 46a6c3ff6..5f7947a17 100644
 +bool ps4_spu_obj_unpack(const std::vector<char>& packed, char* dst, u32 usize, const u8* key16);
 +void ps4_spu_obj_store(const u8* key16, const char* data, usz size);
 +
++// v02.83 ("spu-obj-early")
++std::vector<char> ps4_spu_obj_read_early(const std::string& file_path, const std::string& sig, const u8* key1_16, u8* key2_16, u32& usize);
++void ps4_spu_obj_alias(const u8* key1_16, const u8* key2_16);
++void ps4_spu_obj_early_hit();
++
 +namespace
 +{
++	void ps4_module_key(u8* key20, const llvm::Module& _module, const std::string& tag)
++	{
++		llvm::SmallVector<char, 0> bitcode;
++		{
++			llvm::raw_svector_ostream out(bitcode);
++			llvm::WriteBitcodeToFile(_module, out);
++		}
++
++		sha1_context ctx;
++		sha1_starts(&ctx);
++		sha1_update(&ctx, reinterpret_cast<const u8*>(bitcode.data()), bitcode.size());
++
++		if (!tag.empty())
++		{
++			sha1_update(&ctx, reinterpret_cast<const u8*>(tag.data()), tag.size());
++		}
++
++		sha1_finish(&ctx, key20);
++	}
++
 +	// The object LLVM made for a module before, found by the SHA-1 of the module's bitcode: the same IR, the same code
 +	class ps4_object_cache final : public llvm::ObjectCache
 +	{
 +		u8 m_key[20]{};
 +		const std::string& m_file;
 +		const std::string m_sig;
++		// v02.83: the object in hand already (found by the key made before the passes)
++		std::unique_ptr<llvm::MemoryBuffer> m_ready;
 +
 +	public:
 +		bool hit = false;
++		bool kept = false;
 +
 +		ps4_object_cache(const llvm::Module& _module, const std::string& file, std::string sig)
 +			: m_file(file)
 +			, m_sig(std::move(sig))
 +		{
-+			llvm::SmallVector<char, 0> bitcode;
-+			{
-+				llvm::raw_svector_ostream out(bitcode);
-+				llvm::WriteBitcodeToFile(_module, out);
-+			}
++			ps4_module_key(m_key, _module, {});
++		}
 +
-+			sha1_context ctx;
-+			sha1_starts(&ctx);
-+			sha1_update(&ctx, reinterpret_cast<const u8*>(bitcode.data()), bitcode.size());
-+			sha1_finish(&ctx, m_key);
++		ps4_object_cache(const std::string& file, std::unique_ptr<llvm::MemoryBuffer> ready)
++			: m_file(file)
++			, m_ready(std::move(ready))
++		{
 +		}
 +
 +		~ps4_object_cache() override = default;
 +
++		const u8* key() const
++		{
++			return m_key;
++		}
++
 +		void notifyObjectCompiled(const llvm::Module*, llvm::MemoryBufferRef obj) override
 +		{
 +			ps4_spu_obj_store(m_key, obj.getBufferStart(), obj.getBufferSize());
++			kept = true;
 +		}
 +
 +		std::unique_ptr<llvm::MemoryBuffer> getObject(const llvm::Module*) override
 +		{
++			if (m_ready)
++			{
++				hit = true;
++				return std::move(m_ready);
++			}
++
 +			u32 usize = 0;
 +			const std::vector<char> packed = ps4_spu_obj_read(m_file, m_sig, m_key, usize);
 +
@@ -454,7 +507,7 @@ index 46a6c3ff6..5f7947a17 100644
 +	};
 +}
 +
-+bool jit_compiler::add_ps4_obj(std::unique_ptr<llvm::Module> _module, const std::string& file, u64* key_ns)
++bool jit_compiler::add_ps4_obj(std::unique_ptr<llvm::Module> _module, const std::string& file, u64* key_ns, const u8* key1)
 +{
 +	const auto t0 = std::chrono::steady_clock::now();
 +	ps4_object_cache cache(*_module, file, fmt::format("LLVM %s %s", LLVM_VERSION_STRING, m_cpu));
@@ -477,7 +530,63 @@ index 46a6c3ff6..5f7947a17 100644
 +		func.deleteBody();
 +	}
 +
++	if (key1 && (cache.hit || cache.kept))
++	{
++		// v02.83: the next start finds this object by the key made before the passes
++		ps4_spu_obj_alias(key1, cache.key());
++	}
++
 +	return cache.hit;
++}
++
++std::unique_ptr<llvm::MemoryBuffer> jit_compiler::ps4_obj_early(const llvm::Module& _module, const std::string& file, const std::string& tag, u8* key1, u64* key_ns)
++{
++	const auto t0 = std::chrono::steady_clock::now();
++	u8 hash[20];
++	ps4_module_key(hash, _module, tag);
++	std::memcpy(key1, hash, 16);
++
++	if (key_ns)
++	{
++		*key_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++	}
++
++	u8 key2[16]{};
++	u32 usize = 0;
++	const std::vector<char> packed = ps4_spu_obj_read_early(file, fmt::format("LLVM %s %s", LLVM_VERSION_STRING, m_cpu), key1, key2, usize);
++
++	if (packed.empty())
++	{
++		return nullptr;
++	}
++
++	auto buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(usize, "spu-obj");
++
++	if (!buf || !ps4_spu_obj_unpack(packed, buf->getBufferStart(), usize, key2))
++	{
++		return nullptr;
++	}
++
++	ps4_spu_obj_early_hit();
++	return buf;
++}
++
++void jit_compiler::add_ps4_obj_ready(std::unique_ptr<llvm::Module> _module, std::unique_ptr<llvm::MemoryBuffer> object)
++{
++	static const std::string none;
++	ps4_object_cache cache(none, std::move(object));
++	m_engine->setObjectCache(&cache);
++
++	const auto ptr = _module.get();
++	m_engine->addModule(std::move(_module));
++	m_engine->generateCodeForModule(ptr);
++	m_engine->setObjectCache(nullptr);
++
++	for (auto& func : ptr->functions())
++	{
++		// Delete IR to lower memory consumption
++		func.deleteBody();
++	}
 +}
 +
  bool jit_compiler::try_add(std::unique_ptr<llvm::Module> _module, std::string& error)
@@ -1919,10 +2028,10 @@ index e694d44e7..7275bd0c6 100644
  	{
 diff --git a/rpcs3/Emu/Cell/SPUHLE.cpp b/rpcs3/Emu/Cell/SPUHLE.cpp
 new file mode 100755
-index 000000000..6a3aa7216
+index 000000000..8f7d88193
 --- /dev/null
 +++ b/rpcs3/Emu/Cell/SPUHLE.cpp
-@@ -0,0 +1,1554 @@
+@@ -0,0 +1,1733 @@
 +#include "stdafx.h"
 +#include "SPUThread.h"
 +#include "SPUInterpreter.h"
@@ -3082,6 +3191,22 @@ index 000000000..6a3aa7216
 +#endif
 +}
 +
++// v02.83 ("spu-obj-early", switch bit 45): the stored object found before LLVM's passes run. A program's IR is hashed
++// twice now: as it stands when the translator and the replacement of its intrinsics are done (key 1), and - as before -
++// after LLVM's passes (key 2), which the object is stored under. Key 1 -> key 2 is remembered in
++// spu-obj-<block size>-ps4-v1.alias next to the objects; a program whose key 1 is known gets its object at once: no
++// passes, no verification, no second key (Tekken 6 on v02.81, every object on disk: the passes were 26 s of the 45 s
++// of thread time a start still took). Key 1 covers what the passes are made of: the build (the package's version and
++// when it was compiled) and the passes switched on, so nothing made by other passes is ever taken for it.
++bool ps4_spu_obj_early_on()
++{
++#ifdef __ORBIS__
++	return !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 8192u);
++#else
++	return false;
++#endif
++}
++
 +namespace
 +{
 +	struct ps4_obj_key
@@ -3134,8 +3259,13 @@ index 000000000..6a3aa7216
 +		bool opened = false;
 +		bool usable = false;
 +
++		// v02.83 ("spu-obj-early"): key 1 -> key 2, and their file (16 bytes of header, then pairs of keys)
++		fs::file alias_file;
++		std::unordered_map<ps4_obj_key, ps4_obj_key, ps4_obj_key_hash> alias;
++		u64 alias_end = 0;
++
 +		// Counters since the last report
-+		std::atomic<u64> hits{0}, misses{0}, bad{0}, stored{0}, bytes_in{0}, bytes_out{0}, bytes_obj{0};
++		std::atomic<u64> hits{0}, misses{0}, bad{0}, stored{0}, bytes_in{0}, bytes_out{0}, bytes_obj{0}, early{0};
 +		std::atomic<u64> ns[8]{};
 +
 +		void open(const std::string& file_path, const std::string& sig)
@@ -3153,6 +3283,9 @@ index 000000000..6a3aa7216
 +				usable = false;
 +				end = 0;
 +				head = {};
++				alias_file.close();
++				alias.clear();
++				alias_end = 0;
 +			}
 +
 +			opened = true;
@@ -3174,6 +3307,7 @@ index 000000000..6a3aa7216
 +
 +			const u64 size = file.size();
 +			std::array<char, 64> have{};
++			bool fresh = false;
 +
 +			if (size < 64 || file.read(have.data(), 64) != 64 || have != head)
 +			{
@@ -3187,6 +3321,7 @@ index 000000000..6a3aa7216
 +				}
 +
 +				end = 64;
++				fresh = true;
 +#ifdef __ORBIS__
 +				ps4_trace(size ? "SPU objects: %s was made by another code generator (%u MiB): emptied" : "SPU objects: new file %s", path.c_str(), static_cast<u32>(size >> 20));
 +#endif
@@ -3227,6 +3362,67 @@ index 000000000..6a3aa7216
 +			}
 +
 +			usable = true;
++			open_alias(fresh);
++		}
++
++		// v02.83: the pairs key 1 -> key 2 of this game's file. `fresh`: the objects' file is new or was emptied
++		void open_alias(bool fresh)
++		{
++			static constexpr char c_magic[16] = "RPS4SALI v1";
++			std::string apath = path;
++
++			if (apath.ends_with(".pack"))
++			{
++				apath.resize(apath.size() - 5);
++			}
++
++			apath += ".alias";
++
++			if (!alias_file.open(apath, fs::read + fs::write + fs::create))
++			{
++				return;
++			}
++
++			const u64 size = alias_file.size();
++			char have[16]{};
++
++			if (fresh || size < 16 || size > (2u << 20) || alias_file.read(have, 16) != 16 || std::memcmp(have, c_magic, 16))
++			{
++				alias_file.trunc(0);
++				alias_file.seek(0);
++
++				if (alias_file.write(c_magic, 16) != 16)
++				{
++					alias_file.close();
++					return;
++				}
++
++				alias_end = 16;
++				return;
++			}
++
++			const u64 count = (size - 16) / 32;
++			std::vector<ps4_obj_key> all(count * 2);
++
++			if (count && alias_file.read(all.data(), count * 32) != count * 32)
++			{
++				alias_file.trunc(16);
++				alias_end = 16;
++				return;
++			}
++
++			for (u64 i = 0; i < count; i++)
++			{
++				// (a later pair for the same key 1 replaces the earlier one)
++				alias[all[i * 2]] = all[i * 2 + 1];
++			}
++
++			alias_end = 16 + count * 32;
++
++			if (alias_end != size)
++			{
++				alias_file.trunc(alias_end);
++			}
 +		}
 +	};
 +
@@ -3288,6 +3484,97 @@ index 000000000..6a3aa7216
 +	found->second.used = true;
 +	usize = found->second.usize;
 +	return out;
++}
++
++// v02.83 ("spu-obj-early"): the stored object of the IR that the IR of key 1 becomes in LLVM's passes, still packed
++// (empty: not known, or its object is gone - the passes run and the usual way finds or makes it), and its key 2
++std::vector<char> ps4_spu_obj_read_early(const std::string& file_path, const std::string& sig, const u8* key1_16, u8* key2_16, u32& usize)
++{
++	std::vector<char> out;
++	auto& s = get_obj_store();
++	ps4_obj_key key1;
++	std::memcpy(&key1, key1_16, 16);
++
++	std::lock_guard lock(s.mutex);
++	s.open(file_path, sig);
++
++	if (!s.usable)
++	{
++		return out;
++	}
++
++	const auto pair = s.alias.find(key1);
++
++	if (pair == s.alias.end())
++	{
++		return out;
++	}
++
++	const auto found = s.index.find(pair->second);
++
++	if (found == s.index.end())
++	{
++		return out;
++	}
++
++	out.resize(found->second.csize);
++	s.file.seek(found->second.offset);
++
++	if (s.file.read(out.data(), out.size()) != out.size())
++	{
++		s.index.erase(found);
++		s.bad++;
++		out.clear();
++		return out;
++	}
++
++	found->second.used = true;
++	usize = found->second.usize;
++	std::memcpy(key2_16, &pair->second, 16);
++	return out;
++}
++
++// Key 1 -> key 2, once the object of key 2 is in the file (found there or just written)
++void ps4_spu_obj_alias(const u8* key1_16, const u8* key2_16)
++{
++	auto& s = get_obj_store();
++	ps4_obj_key key[2];
++	std::memcpy(&key[0], key1_16, 16);
++	std::memcpy(&key[1], key2_16, 16);
++
++	std::lock_guard lock(s.mutex);
++
++	if (!s.usable || !s.alias_file || s.alias_end >= (2u << 20))
++	{
++		return;
++	}
++
++	if (const auto [pair, added] = s.alias.try_emplace(key[0], key[1]); !added)
++	{
++		if (pair->second == key[1])
++		{
++			return;
++		}
++
++		pair->second = key[1];
++	}
++
++	s.alias_file.seek(s.alias_end);
++
++	if (s.alias_file.write(key, 32) != 32)
++	{
++		s.alias_file.trunc(s.alias_end);
++		s.alias_file.close();
++		return;
++	}
++
++	s.alias_end += 32;
++}
++
++// An object taken by its key 1 was unpacked and is in use
++void ps4_spu_obj_early_hit()
++{
++	get_obj_store().early++;
 +}
 +
 +// Unpacks what ps4_spu_obj_read gave; false: damaged (the record is forgotten, the program gets compiled)
@@ -3375,8 +3662,9 @@ index 000000000..6a3aa7216
 +	s.bytes_out += csize;
 +}
 +
-+// Nanoseconds a compile spent in one of its parts: 0 building the IR, 1 the IR passes, 2 verification, 3 the key,
-+// 4 code generation, 5 loading a stored object, 6 linking
++// Nanoseconds a compile spent in one of its parts: 0 building the IR, 1 LLVM's passes, 2 verification, 3 the keys,
++// 4 code generation, 5 loading a stored object, 6 linking, 7 the transforms (the intrinsics replaced; until v02.82
++// counted with the passes)
 +void ps4_spu_obj_time(u32 part, u64 ns)
 +{
 +	get_obj_store().ns[part & 7] += ns;
@@ -3404,15 +3692,15 @@ index 000000000..6a3aa7216
 +	}
 +
 +	const auto sec = [&](u32 i) { return static_cast<double>(s.ns[i].exchange(0)) / 1e9; };
-+	const u64 hits = s.hits.exchange(0), misses = s.misses.exchange(0), bad = s.bad.exchange(0), stored = s.stored.exchange(0);
-+	const double t_ir = sec(0), t_pass = sec(1), t_verify = sec(2), t_key = sec(3), t_gen = sec(4), t_load = sec(5), t_link = sec(6);
++	const u64 hits = s.hits.exchange(0), misses = s.misses.exchange(0), bad = s.bad.exchange(0), stored = s.stored.exchange(0), early = s.early.exchange(0);
++	const double t_ir = sec(0), t_pass = sec(1), t_verify = sec(2), t_key = sec(3), t_gen = sec(4), t_load = sec(5), t_link = sec(6), t_trans = sec(7);
 +
 +#ifdef __ORBIS__
-+	ps4_trace("SPU objects: %llu programs from disk (%.1f MiB read, %.1f MiB of objects), %llu generated (%llu kept, %.1f MiB written)%s | thread time: "
-+		"building the IR %.1f s, IR passes %.1f, verification %.1f, key %.1f, code generation %.1f, loading stored objects %.1f, linking %.1f | file %.1f MiB, %u programs",
-+		static_cast<unsigned long long>(hits), s.bytes_in.exchange(0) / 1048576., s.bytes_obj.exchange(0) / 1048576., static_cast<unsigned long long>(misses),
-+		static_cast<unsigned long long>(stored), s.bytes_out.exchange(0) / 1048576., bad ? fmt::format(", %u damaged", bad).c_str() : "",
-+		t_ir, t_pass, t_verify, t_key, t_gen, t_load, t_link, s.end / 1048576., static_cast<u32>(s.index.size()));
++	ps4_trace("SPU objects: %llu programs from disk (%llu of them before the IR passes; %.1f MiB read, %.1f MiB of objects), %llu generated (%llu kept, %.1f MiB written)%s | thread time: "
++		"building the IR %.1f s, transforms %.1f, IR passes %.1f, verification %.1f, keys %.1f, code generation %.1f, loading stored objects %.1f, linking %.1f | file %.1f MiB, %u programs, %u known before the passes",
++		static_cast<unsigned long long>(hits), static_cast<unsigned long long>(early), s.bytes_in.exchange(0) / 1048576., s.bytes_obj.exchange(0) / 1048576.,
++		static_cast<unsigned long long>(misses), static_cast<unsigned long long>(stored), s.bytes_out.exchange(0) / 1048576., bad ? fmt::format(", %u damaged", bad).c_str() : "",
++		t_ir, t_trans, t_pass, t_verify, t_key, t_gen, t_load, t_link, s.end / 1048576., static_cast<u32>(s.index.size()), static_cast<u32>(s.alias.size()));
 +#endif
 +
 +	if (!startup || !s.usable || dead < (64u << 20) || dead * 3 < s.end * 2)
@@ -4991,15 +5279,16 @@ index 000000000..8f90d6634
 +#pragma clang diagnostic pop
 +#endif
 diff --git a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-index c444e5e98..3aadf4ae9 100644
+index c444e5e98..b2c437653 100644
 --- a/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
 +++ b/rpcs3/Emu/Cell/SPULLVMRecompiler.cpp
-@@ -54,12 +54,33 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
+@@ -54,12 +54,38 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
  #include <llvm/Transforms/Scalar/LICM.h>
  #include <llvm/Transforms/Scalar/LoopPassManager.h>
  #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 +#include <llvm/Transforms/Scalar/GVN.h>
 +#include <llvm/Transforms/InstCombine/InstCombine.h>
++#include <llvm/Support/MemoryBuffer.h>
  #ifdef _MSC_VER
  #pragma warning(pop)
  #else
@@ -5018,6 +5307,10 @@ index c444e5e98..3aadf4ae9 100644
 +
 +// PS4 (rpcs3, v02.80): the SPU object store (SPUHLE.cpp; the LLVM side of it is jit_compiler::add_ps4_obj)
 +bool ps4_spu_obj_on();
++bool ps4_spu_obj_early_on(); // v02.83
++#ifdef __ORBIS__
++const char* ps4_build_tag(); // ps4/ps4_main.cpp: the package's version and when it was compiled
++#endif
 +void ps4_spu_obj_time(u32 part, u64 ns);
 +
 +static u64 ps4_now_ns()
@@ -5028,7 +5321,7 @@ index c444e5e98..3aadf4ae9 100644
  #ifdef ARCH_ARM64
  #include "Emu/CPU/Backends/AArch64/AArch64JIT.h"
  
-@@ -224,6 +245,41 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -224,6 +250,41 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	// Function chunk list for processing
  	std::vector<u32> m_function_queue;
  
@@ -5070,7 +5363,7 @@ index c444e5e98..3aadf4ae9 100644
  	// Add or get the function chunk
  	function_info* add_function(u32 addr)
  	{
-@@ -291,6 +347,23 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -291,6 +352,23 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  		return &empl.first->second;
  	}
  
@@ -5094,7 +5387,7 @@ index c444e5e98..3aadf4ae9 100644
  	// Create tail call to the function chunk (non-tail calls are just out of question)
  	void tail_chunk(llvm::FunctionCallee callee, llvm::Value* base_pc = nullptr)
  	{
-@@ -700,10 +773,49 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -700,10 +778,49 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  		return bitcast<f64[4]>(val);
  	}
  
@@ -5144,7 +5437,7 @@ index c444e5e98..3aadf4ae9 100644
  		const auto d = double_as_uint64(val);
  		const auto s = m_ir->CreateAnd(m_ir->CreateLShr(d, 32), 0x80000000);
  		const auto m = m_ir->CreateXor(m_ir->CreateLShr(d, 29), 0x40000000);
-@@ -715,6 +827,20 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -715,6 +832,20 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	{
  		ensure(val && val->getType() == get_type<u32[4]>());
  
@@ -5165,7 +5458,7 @@ index c444e5e98..3aadf4ae9 100644
  		const auto x = m_ir->CreateZExt(val, get_type<u64[4]>());
  
  #ifdef ARCH_X64
-@@ -772,6 +898,18 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
+@@ -772,6 +903,18 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
  	// Expand 32-bit mask for xfloat values to 64-bit, 29 least significant bits are always zero
  	llvm::Value* conv_xfloat_mask(llvm::Value* val)
  	{
@@ -5184,7 +5477,7 @@ index c444e5e98..3aadf4ae9 100644
  		const auto d = m_ir->CreateZExt(val, get_type<u64[4]>());
  		const auto s = m_ir->CreateShl(m_ir->CreateAnd(d, 0x80000000), 32);
  		const auto e = m_ir->CreateLShr(m_ir->CreateAShr(m_ir->CreateShl(d, 33), 4), 1);
-@@ -1669,6 +1807,10 @@ public:
+@@ -1669,6 +1812,10 @@ public:
  		const u32 start0 = _func.entry_point;
  		const usz func_size = _func.data.size();
  
@@ -5195,7 +5488,7 @@ index c444e5e98..3aadf4ae9 100644
  		const auto add_loc = m_spurt->add_empty(std::move(_func));
  
  		if (!add_loc)
-@@ -1703,6 +1845,9 @@ public:
+@@ -1703,6 +1850,9 @@ public:
  			}
  		}
  
@@ -5205,7 +5498,7 @@ index c444e5e98..3aadf4ae9 100644
  		{
  			sha1_context ctx;
  			u8 output[20];
-@@ -1719,6 +1864,54 @@ public:
+@@ -1719,6 +1869,54 @@ public:
  			m_hash_start = hash_start;
  		}
  
@@ -5260,7 +5553,7 @@ index c444e5e98..3aadf4ae9 100644
  #ifdef ARCH_ARM64
  		m_use_tbl2 = !g_spu_llvm_compile_context || g_spu_llvm_compile_context->use_tbl2;
  
-@@ -1730,6 +1923,10 @@ public:
+@@ -1730,6 +1928,10 @@ public:
  
  		spu_log.notice("Building function 0x%x... (size %u, %s)", func.entry_point, func.data.size(), m_hash);
  
@@ -5271,7 +5564,7 @@ index c444e5e98..3aadf4ae9 100644
  		m_pos = func.lower_bound;
  		m_base = func.entry_point;
  		m_size = ::size32(func.data) * 4;
-@@ -1740,6 +1937,11 @@ public:
+@@ -1740,6 +1942,11 @@ public:
  
  		std::string function_log;
  
@@ -5283,7 +5576,7 @@ index c444e5e98..3aadf4ae9 100644
  		this->dump(func, function_log);
  		bool to_log_func = false;
  
-@@ -1773,8 +1975,12 @@ public:
+@@ -1773,8 +1980,12 @@ public:
  
  		m_engine->clearAllGlobalMappings();
  
@@ -5297,7 +5590,7 @@ index c444e5e98..3aadf4ae9 100644
  		_module->setTargetTriple(Triple(jit_compiler::triple2()));
  		_module->setDataLayout(m_jit.get_engine().getTargetMachine()->createDataLayout());
  		m_module = _module.get();
-@@ -1784,7 +1990,7 @@ public:
+@@ -1784,7 +1995,7 @@ public:
  		m_ir = &irb;
  
  		// Add entry function (contains only state/code check)
@@ -5306,7 +5599,7 @@ index c444e5e98..3aadf4ae9 100644
  		const auto main_arg2 = main_func->getArg(2);
  		main_func->setCallingConv(CallingConv::GHC);
  		set_function(main_func);
-@@ -2466,6 +2672,57 @@ public:
+@@ -2466,6 +2677,57 @@ public:
  
  		// Increase block counter with statistics
  		m_ir->SetInsertPoint(label_body);
@@ -5364,7 +5657,7 @@ index c444e5e98..3aadf4ae9 100644
  		const auto pbcount = spu_ptr(&spu_thread::block_counter);
  		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), pbcount), m_ir->getInt64(check_iterations)), pbcount);
  
-@@ -3835,6 +4092,8 @@ public:
+@@ -3835,6 +4097,8 @@ public:
  			m_function_table->eraseFromParent();
  		}
  
@@ -5373,7 +5666,7 @@ index c444e5e98..3aadf4ae9 100644
  		// Create the analysis managers.
  		// These must be declared in this order so that they are destroyed in the
  		// correct order due to inter-analysis-manager references.
-@@ -3863,6 +4122,23 @@ public:
+@@ -3863,18 +4127,66 @@ public:
  		fpm.addPass(DSEPass());
  		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
  		fpm.addPass(ADCEPass());
@@ -5397,8 +5690,45 @@ index c444e5e98..3aadf4ae9 100644
  
  		for (auto& f : *m_module)
  		{
-@@ -3875,6 +4151,8 @@ public:
- 			fpm.run(*f, fam);
+ 			run_transforms(f);
+ 		}
+ 
+-		for (const auto& func : m_functions)
++		// PS4 (rpcs3, v02.83, "spu-obj-early", switch bit 45): the key of the IR as it stands now - translated, its
++		// intrinsics replaced, LLVM's passes still to come. If this build has run its passes on this very IR before
++		// and the object of what came out of them is on disk, that object is taken: no passes, no verification, no
++		// second key (Emu/Cell/SPUHLE.cpp). The key covers what the passes are: the build and the passes switched on
++		const u64 ps4_tm1b = ps4_now_ns();
++		// (decided once: a module the passes did not run on must not be compiled as it is)
++		const bool ps4_obj_file_on = !g_cfg.core.spu_debug && ps4_spu_obj_on();
++		const std::string ps4_obj_file = !ps4_obj_file_on ? std::string{} :
++			m_spurt->get_cache_path() + "spu-obj-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-ps4-v1.pack";
++		std::unique_ptr<llvm::MemoryBuffer> ps4_ready;
++		u8 ps4_key1[16]{};
++		bool ps4_has_key1 = false;
++		u64 ps4_key1_ns = 0;
++
++#ifdef __ORBIS__
++		if (ps4_obj_file_on && ps4_spu_obj_early_on())
++		{
++			ps4_ready = m_jit.ps4_obj_early(*_module, ps4_obj_file,
++				fmt::format("%s|EarlyCSE SimplifyCFG DSE LICM ADCE%s", ps4_build_tag(), (s_spu_opt || s_spu_opt_title) ? " InstCombine GVN SimplifyCFG ADCE" : ""),
++				ps4_key1, &ps4_key1_ns);
++			ps4_has_key1 = true;
++		}
++#endif
++
++		const u64 ps4_tm1c = ps4_now_ns();
++
++		if (!ps4_ready)
+ 		{
+-			const auto f = func.second.fn ? func.second.fn : func.second.chunk;
+-			fpm.run(*f, fam);
++			for (const auto& func : m_functions)
++			{
++				const auto f = func.second.fn ? func.second.fn : func.second.chunk;
++				fpm.run(*f, fam);
++			}
  		}
  
 +		const u64 ps4_tm2 = ps4_now_ns();
@@ -5406,7 +5736,7 @@ index c444e5e98..3aadf4ae9 100644
  		if (m_test_state->use_empty())
  		{
  			m_test_state->eraseFromParent();
-@@ -3898,12 +4176,25 @@ public:
+@@ -3898,12 +4210,26 @@ public:
  		std::string& llvm_log = function_log;
  		raw_string_ostream out(llvm_log);
  
@@ -5424,7 +5754,9 @@ index c444e5e98..3aadf4ae9 100644
 +			out << "\n\n";
 +		}
  
- 		if (verifyModule(*_module, &out))
+-		if (verifyModule(*_module, &out))
++		// (v02.83: not the module whose object is in hand - LLVM's passes did not run on it and it is not compiled)
++		if (!ps4_ready && verifyModule(*_module, &out))
  		{
 +#ifdef __ORBIS__
 +			if (!g_cfg.core.spu_debug)
@@ -5435,28 +5767,38 @@ index c444e5e98..3aadf4ae9 100644
  			out.flush();
  			spu_log.error("LLVM: Verification failed at 0x%x:\n%s", func.entry_point, llvm_log);
  
-@@ -3983,23 +4274,48 @@ public:
+@@ -3983,23 +4309,57 @@ public:
  				m_jit.fin();
  			}
  #else
+-			if (g_cfg.core.spu_debug)
 +			const u64 ps4_tm3 = ps4_now_ns();
 +			ps4_spu_obj_time(0, ps4_tm1 - ps4_tm0);
-+			ps4_spu_obj_time(1, ps4_tm2 - ps4_tm1);
++			ps4_spu_obj_time(7, ps4_tm1b - ps4_tm1);
++			ps4_spu_obj_time(3, ps4_key1_ns);
++			// (what looking for the object by the first key took beyond the key: the load of a found one)
++			ps4_spu_obj_time(ps4_ready ? 5 : 3, ps4_tm1c - ps4_tm1b - ps4_key1_ns);
++			ps4_spu_obj_time(1, ps4_tm2 - ps4_tm1c);
 +			ps4_spu_obj_time(2, ps4_tm3 - ps4_tm2);
 +
- 			if (g_cfg.core.spu_debug)
++			if (ps4_ready)
++			{
++				// v02.83 ("spu-obj-early"): the object found before the passes
++				m_jit.add_ps4_obj_ready(std::move(_module), std::move(ps4_ready));
++				ps4_spu_obj_time(5, ps4_now_ns() - ps4_tm3);
++			}
++			else if (!ps4_obj_file_on && g_cfg.core.spu_debug)
  			{
  				// Testing only
  				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
 +				ps4_spu_obj_time(4, ps4_now_ns() - ps4_tm3);
 +			}
-+			else if (ps4_spu_obj_on())
++			else if (ps4_obj_file_on)
 +			{
 +				// PS4 (rpcs3, v02.80, "spu-obj-cache"): the object LLVM made for this very IR at an earlier start, if
 +				// the game's file has it; else it is generated as ever and kept (SPUHLE.cpp, Utilities/JITLLVM.cpp)
 +				u64 key_ns = 0;
-+				const bool stored = m_jit.add_ps4_obj(std::move(_module),
-+					m_spurt->get_cache_path() + "spu-obj-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-ps4-v1.pack", &key_ns);
++				const bool stored = m_jit.add_ps4_obj(std::move(_module), ps4_obj_file, &key_ns, ps4_has_key1 ? ps4_key1 : nullptr);
 +				ps4_spu_obj_time(3, key_ns);
 +				ps4_spu_obj_time(stored ? 5 : 4, ps4_now_ns() - ps4_tm3 - key_ns);
  			}
@@ -5484,7 +5826,7 @@ index c444e5e98..3aadf4ae9 100644
  		// Install unconditionally, possibly replacing existing one from spu_fast
  		add_loc->compiled = fn;
  
-@@ -4593,7 +4909,30 @@ public:
+@@ -4593,7 +4953,30 @@ public:
  		if (res > 1500 && g_cfg.core.spu_loop_detection)
  		{
  			_spu->state += cpu_flag::wait;
@@ -5515,7 +5857,7 @@ index c444e5e98..3aadf4ae9 100644
  			static_cast<void>(_spu->test_stopped());
  		}
  
-@@ -4715,7 +5054,7 @@ public:
+@@ -4715,7 +5098,7 @@ public:
  #if defined(ARCH_X64) || defined(ARCH_ARM64)
  			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
  			{
@@ -5524,7 +5866,7 @@ index c444e5e98..3aadf4ae9 100644
  				const auto timestamp = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::ch_dec_start_timestamp));
  				const auto dec_value = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::ch_dec_value));
  				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
-@@ -4864,7 +5203,17 @@ public:
+@@ -4864,7 +5247,17 @@ public:
  		}
  		}
  
@@ -5543,7 +5885,7 @@ index c444e5e98..3aadf4ae9 100644
  		{
  			switch (op.ra)
  			{
-@@ -5540,7 +5889,7 @@ public:
+@@ -5540,7 +5933,7 @@ public:
  #if defined(ARCH_X64) || defined(ARCH_ARM64)
  			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
  			{
@@ -5552,7 +5894,7 @@ index c444e5e98..3aadf4ae9 100644
  				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
  				const auto tscx = m_ir->CreateMul(m_ir->CreateUDiv(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000));
  				const auto tscm = m_ir->CreateUDiv(m_ir->CreateMul(m_ir->CreateURem(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000)), m_ir->getInt64(utils::get_tsc_freq()));
-@@ -7542,7 +7891,7 @@ public:
+@@ -7542,7 +7935,7 @@ public:
  					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
  					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
  					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
@@ -5561,7 +5903,7 @@ index c444e5e98..3aadf4ae9 100644
  				};
  
  				// Check important constants from CWD-like constant generation instructions
-@@ -8573,7 +8922,7 @@ public:
+@@ -8573,7 +8966,7 @@ public:
  		return fma32x4(a, b, c, a_known, b_known);
  	}
  
@@ -5570,7 +5912,7 @@ index c444e5e98..3aadf4ae9 100644
  	{
  		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
  
-@@ -8595,6 +8944,23 @@ public:
+@@ -8595,6 +8988,23 @@ public:
  			return eval(fmuladd(a, b, c, true));
  		}
  
@@ -5594,7 +5936,7 @@ index c444e5e98..3aadf4ae9 100644
  		// Convert to doubles
  		const auto xa = fpcast<f64[4]>(a);
  		const auto xb = fpcast<f64[4]>(b);
-@@ -8633,7 +8999,7 @@ public:
+@@ -8633,7 +9043,7 @@ public:
  			const auto b_clamp = clamp_smax(b, b_known);
  			
  			a_known.fneg();
@@ -5603,7 +5945,7 @@ index c444e5e98..3aadf4ae9 100644
  		});
  
  		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
-@@ -9002,7 +9368,7 @@ public:
+@@ -9002,7 +9412,7 @@ public:
  				const auto a_clamp = clamp_smax(a, a_known);
  				const auto b_clamp = clamp_smax(b, b_known);
  
@@ -5612,7 +5954,7 @@ index c444e5e98..3aadf4ae9 100644
  			}
  			else
  			{
-@@ -9531,6 +9897,17 @@ public:
+@@ -9531,6 +9941,17 @@ public:
  
  	void LQR(spu_opcode_t op) //
  	{
@@ -8735,8 +9077,417 @@ index e1bdc8852..54d6db826 100644
 +#endif
  	}
  };
+diff --git a/rpcs3/Emu/RSX/Program/SPIRVCommon.cpp b/rpcs3/Emu/RSX/Program/SPIRVCommon.cpp
+index c33f73b7a..f18fafd1e 100644
+--- a/rpcs3/Emu/RSX/Program/SPIRVCommon.cpp
++++ b/rpcs3/Emu/RSX/Program/SPIRVCommon.cpp
+@@ -24,6 +24,348 @@
+ #include "SPIRVCommon.h"
+ #include "Emu/RSX/Program/GLSLTypes.h"
+ 
++#ifdef __ORBIS__
++#include "Crypto/sha1.h"
++#include "Emu/System.h"
++#include "Utilities/File.h"
++
++#include <zstd.h>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <unordered_map>
++
++// ---------------------------------------------------------------------------------------------------------------------
++// PS4 (rpcs3, v02.82): shaders compiled once ("spv-cache", switch bit 44)
++//
++// RPCS3 keeps a game's shader programs as RSX programs (shaders_cache/raw) plus the pipelines made from them, and at
++// every start turns each program into GLSL text again and has glslang compile that text to SPIR-V. On the PS4's CPU
++// that is most of "Preloading cached shaders": Tekken 6 (v02.81) spent 16.6 s there, seven threads at 85%, for its
++// 1,682 pipelines - about 100 s of thread time for a few hundred programs. The SPIR-V is kept now, one file per game:
++// <cache>/vulkan/<title ID>-spv-v1.pack = a 64-byte header (which glslang made it, an epoch number) and records
++// {magic, packed size, size, 0, key[16]} + zstd data (with zstd's checksum), the key the SHA-1 of the GLSL text and
++// of what it is compiled as. The whole input is the key and glslang gives the same words for the same text: a
++// changed shader generator writes other text and finds nothing stale. Another glslang (or epoch) empties the file,
++// so does a file past 128 MiB; a torn end is cut off; a record that does not unpack or is not SPIR-V counts as
++// missing and is made again.
++// ---------------------------------------------------------------------------------------------------------------------
++extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp (4096 = spv-cache off)
++extern void ps4_trace(const char* fmt, ...);
++
++namespace
++{
++	struct ps4_spv_key
++	{
++		u64 lo, hi;
++
++		bool operator==(const ps4_spv_key& r) const
++		{
++			return lo == r.lo && hi == r.hi;
++		}
++	};
++
++	struct ps4_spv_key_hash
++	{
++		usz operator()(const ps4_spv_key& k) const
++		{
++			return static_cast<usz>(k.lo);
++		}
++	};
++
++	struct ps4_spv_rec
++	{
++		u64 offset; // of the data
++		u32 csize;
++		u32 usize;
++	};
++
++	struct ps4_spv_rec_head
++	{
++		u32 magic;
++		u32 csize;
++		u32 usize;
++		u32 zero;
++		u8 key[16];
++	};
++
++	constexpr u32 c_spv_rec_magic = 0x31565053; // "SPV1"
++	constexpr u32 c_spv_epoch = 1; // + 1 when compile_glsl() asks glslang for something else (versions, options, limits)
++	constexpr u64 c_spv_file_max = 128ull << 20;
++	constexpr u32 c_spv_size_max = 16u << 20;
++
++	struct ps4_spv_store
++	{
++		std::mutex mutex;
++		fs::file file;
++		std::string path;
++		std::unordered_map<ps4_spv_key, ps4_spv_rec, ps4_spv_key_hash> index;
++		u64 end = 0; // where the next record goes
++		bool opened = false;
++		bool usable = false;
++
++		// Counters since the last report
++		std::atomic<u64> hits{0}, misses{0}, bad{0}, stored{0}, bytes_in{0}, bytes_out{0}, ns_compile{0}, ns_load{0};
++
++		void open(const std::string& file_path)
++		{
++			if (opened && path == file_path)
++			{
++				return;
++			}
++
++			if (opened)
++			{
++				// Another game in the same process: its own file
++				file.close();
++				index.clear();
++				usable = false;
++				end = 0;
++			}
++
++			opened = true;
++			path = file_path;
++
++			const u32 version = 1, epoch = c_spv_epoch;
++			const auto made_by = glslang::GetVersion();
++			const std::string sig = fmt::format("glslang %d.%d.%d gen %d", made_by.major, made_by.minor, made_by.patch, glslang::GetSpirvGeneratorVersion());
++			std::array<char, 64> head{};
++			std::memcpy(head.data(), "RPS4SSPV", 8);
++			std::memcpy(head.data() + 8, &version, 4);
++			std::memcpy(head.data() + 12, &epoch, 4);
++			std::memcpy(head.data() + 16, sig.data(), std::min<usz>(sig.size(), 47));
++
++			fs::create_path(fs::get_parent_dir(path));
++
++			if (!file.open(path, fs::read + fs::write + fs::create))
++			{
++				ps4_trace("SPIR-V: %s cannot be opened (%s): nothing kept", path.c_str(), fmt::format("%s", fs::g_tls_error).c_str());
++				return;
++			}
++
++			const u64 size = file.size();
++			std::array<char, 64> have{};
++
++			if (size < 64 || size > c_spv_file_max || file.read(have.data(), 64) != 64 || have != head)
++			{
++				file.trunc(0);
++				file.seek(0);
++
++				if (file.write(head.data(), 64) != 64)
++				{
++					file.close();
++					return;
++				}
++
++				end = 64;
++				ps4_trace(size < 64 ? "SPIR-V: new file %s" : size > c_spv_file_max ? "SPIR-V: %s had grown to %u MiB: emptied" :
++					"SPIR-V: %s was made by another shader compiler (%u MiB): emptied", path.c_str(), static_cast<u32>(size >> 20));
++			}
++			else
++			{
++				// The record heads, from the start to the end of the file
++				u64 pos = 64;
++
++				while (pos + sizeof(ps4_spv_rec_head) <= size)
++				{
++					ps4_spv_rec_head h;
++					file.seek(pos);
++
++					if (file.read(&h, sizeof(h)) != sizeof(h) || h.magic != c_spv_rec_magic || h.zero || !h.csize || !h.usize || (h.usize & 3) ||
++						h.usize > c_spv_size_max || pos + sizeof(h) + h.csize > size)
++					{
++						break;
++					}
++
++					ps4_spv_key key;
++					std::memcpy(&key, h.key, 16);
++					index[key] = {pos + sizeof(h), h.csize, h.usize};
++					pos += sizeof(h) + h.csize;
++				}
++
++				end = pos;
++
++				if (pos != size)
++				{
++					file.trunc(pos);
++				}
++
++				ps4_trace("SPIR-V: %s - %u shaders, %.1f MiB%s", path.c_str(), static_cast<u32>(index.size()), end / 1048576., pos != size ? " (a torn end cut off)" : "");
++			}
++
++			usable = true;
++		}
++	};
++
++	ps4_spv_store& get_spv_store()
++	{
++		static ps4_spv_store s;
++		return s;
++	}
++
++	bool ps4_spv_on()
++	{
++		return !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 4096u);
++	}
++
++	u64 ps4_spv_now_ns()
++	{
++		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++	}
++
++	std::string ps4_spv_path()
++	{
++		const std::string title = Emu.GetTitleID();
++		return fmt::format("%svulkan/%s-spv-v1.pack", fs::get_cache_dir(), title.empty() ? "app" : title.c_str());
++	}
++
++	void ps4_spv_make_key(ps4_spv_key& key, const std::string& text, u32 domain, u32 rules)
++	{
++		const u32 what[2] = {domain, rules};
++		u8 hash[20];
++		sha1_context ctx;
++		sha1_starts(&ctx);
++		sha1_update(&ctx, reinterpret_cast<const u8*>(what), sizeof(what));
++		sha1_update(&ctx, reinterpret_cast<const u8*>(text.data()), text.size());
++		sha1_finish(&ctx, hash);
++		std::memcpy(&key, hash, 16);
++	}
++
++	// The stored SPIR-V of this key; false: none (or damaged: forgotten, the shader gets compiled and stored again)
++	bool ps4_spv_load(const ps4_spv_key& key, std::vector<u32>& spv)
++	{
++		auto& s = get_spv_store();
++		std::vector<char> packed;
++		u32 usize = 0;
++
++		{
++			std::lock_guard lock(s.mutex);
++			s.open(ps4_spv_path());
++
++			if (!s.usable)
++			{
++				return false;
++			}
++
++			const auto found = s.index.find(key);
++
++			if (found == s.index.end())
++			{
++				s.misses++;
++				return false;
++			}
++
++			packed.resize(found->second.csize);
++			s.file.seek(found->second.offset);
++
++			if (s.file.read(packed.data(), packed.size()) != packed.size())
++			{
++				s.index.erase(found);
++				s.bad++;
++				return false;
++			}
++
++			usize = found->second.usize;
++		}
++
++		spv.resize(usize / 4);
++		const usz got = ZSTD_decompress(spv.data(), usize, packed.data(), packed.size());
++
++		if (ZSTD_isError(got) || got != usize || spv[0] != 0x07230203)
++		{
++			spv.clear();
++			std::lock_guard lock(s.mutex);
++			s.index.erase(key);
++			s.bad++;
++			return false;
++		}
++
++		s.hits++;
++		s.bytes_in += packed.size();
++		return true;
++	}
++
++	void ps4_spv_keep(const ps4_spv_key& key, const std::vector<u32>& spv)
++	{
++		auto& s = get_spv_store();
++		const usz size = spv.size() * sizeof(u32);
++
++		if (!size || size > c_spv_size_max || spv[0] != 0x07230203)
++		{
++			return;
++		}
++
++		// (a context per shader: nothing next to the compile that came before, and no memory held per thread)
++		ZSTD_CCtx* const cctx = ZSTD_createCCtx();
++
++		if (!cctx)
++		{
++			return;
++		}
++
++		ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 3);
++		ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
++		std::vector<char> packed(ZSTD_compressBound(size));
++		const usz csize = ZSTD_compress2(cctx, packed.data(), packed.size(), spv.data(), size);
++		ZSTD_freeCCtx(cctx);
++
++		if (ZSTD_isError(csize) || !csize)
++		{
++			return;
++		}
++
++		ps4_spv_rec_head h{c_spv_rec_magic, static_cast<u32>(csize), static_cast<u32>(size), 0, {}};
++		std::memcpy(h.key, &key, 16);
++
++		std::lock_guard lock(s.mutex);
++
++		if (!s.usable || s.end + sizeof(h) + csize > c_spv_file_max)
++		{
++			return;
++		}
++
++		s.file.seek(s.end);
++
++		if (s.file.write(&h, sizeof(h)) != sizeof(h) || s.file.write(packed.data(), csize) != csize)
++		{
++			// Disk full, most likely: stop writing, keep what is whole
++			s.file.trunc(s.end);
++			s.usable = false;
++			ps4_trace("SPIR-V: writing %s failed (%s): no more shaders kept in this run", s.path.c_str(), fmt::format("%s", fs::g_tls_error).c_str());
++			return;
++		}
++
++		s.index[key] = {s.end + sizeof(h), static_cast<u32>(csize), static_cast<u32>(size)};
++		s.end += sizeof(h) + csize;
++		s.stored++;
++		s.bytes_out += csize;
++	}
++}
++
++// A line for the trace when the preload of a game's shader cache is over (rsx_cache.h): what it took, and how many of
++// the shaders came from disk
++void ps4_spv_report(u32 pipelines, double load_secs, double compile_secs)
++{
++	auto& s = get_spv_store();
++	std::lock_guard lock(s.mutex);
++	const u64 hits = s.hits.exchange(0), misses = s.misses.exchange(0), bad = s.bad.exchange(0), stored = s.stored.exchange(0);
++	const double t_compile = s.ns_compile.exchange(0) / 1e9, t_load = s.ns_load.exchange(0) / 1e9;
++	const double in = s.bytes_in.exchange(0) / 1048576., out = s.bytes_out.exchange(0) / 1048576.;
++
++	if (!s.opened)
++	{
++		ps4_trace("shader preload: %u pipelines, their programs in %.1f s, the pipelines in %.1f s | SPIR-V: %.1f s of thread time in the shader compiler (spv-cache off)",
++			pipelines, load_secs, compile_secs, t_compile);
++		return;
++	}
++
++	ps4_trace("shader preload: %u pipelines, their programs in %.1f s, the pipelines in %.1f s | SPIR-V: %llu shaders from disk (%.1f MiB read, %.2f s of thread time), "
++		"%llu compiled (%.1f s of thread time; %llu kept, %.1f MiB written)%s | file %.1f MiB, %u shaders",
++		pipelines, load_secs, compile_secs, static_cast<unsigned long long>(hits), in, t_load, static_cast<unsigned long long>(misses + bad), t_compile,
++		static_cast<unsigned long long>(stored), out, bad ? fmt::format(", %u damaged", bad).c_str() : "", s.end / 1048576., static_cast<u32>(s.index.size()));
++}
++#endif
++
+ namespace spirv
+ {
+ 	static TBuiltInResource g_default_config;
+@@ -125,7 +467,8 @@ namespace spirv
+ 		rsc.limits.generalConstantMatrixVectorIndexing = true;
+ 	}
+ 
+-	bool compile_glsl_to_spv(std::vector<u32>& spv, std::string& shader, ::glsl::program_domain domain, ::glsl::glsl_rules rules)
++	// (PS4: compile_glsl_to_spv below asks the game's file of compiled shaders first)
++	static bool compile_glsl(std::vector<u32>& spv, std::string& shader, ::glsl::program_domain domain, ::glsl::glsl_rules rules)
+ 	{
+ 		EShLanguage lang = (domain == ::glsl::glsl_fragment_program)
+ 			? EShLangFragment
+@@ -192,6 +535,45 @@ namespace spirv
+ 		return success;
+ 	}
+ 
++	bool compile_glsl_to_spv(std::vector<u32>& spv, std::string& shader, ::glsl::program_domain domain, ::glsl::glsl_rules rules)
++	{
++#ifdef __ORBIS__
++		// PS4 (rpcs3, v02.82, "spv-cache"): the SPIR-V of this very text from the game's file, if it has been compiled
++		// before; else compiled as ever and kept
++		const u64 t0 = ps4_spv_now_ns();
++
++		if (ps4_spv_on())
++		{
++			ps4_spv_key key;
++			ps4_spv_make_key(key, shader, static_cast<u32>(domain), static_cast<u32>(rules));
++
++			if (ps4_spv_load(key, spv))
++			{
++				get_spv_store().ns_load += ps4_spv_now_ns() - t0;
++				return true;
++			}
++
++			const u64 t1 = ps4_spv_now_ns();
++			spv.clear();
++			const bool ok = compile_glsl(spv, shader, domain, rules);
++			get_spv_store().ns_compile += ps4_spv_now_ns() - t1;
++
++			if (ok)
++			{
++				ps4_spv_keep(key, spv);
++			}
++
++			return ok;
++		}
++
++		const bool ok = compile_glsl(spv, shader, domain, rules);
++		get_spv_store().ns_compile += ps4_spv_now_ns() - t0;
++		return ok;
++#else
++		return compile_glsl(spv, shader, domain, rules);
++#endif
++	}
++
+ 	void initialize_compiler_context()
+ 	{
+ 		glslang::InitializeProcess();
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.cpp b/rpcs3/Emu/RSX/RSXFIFO.cpp
-index bc04cb611..86e043dcd 100644
+index bc04cb611..bf820e337 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.cpp
 +++ b/rpcs3/Emu/RSX/RSXFIFO.cpp
 @@ -11,6 +11,8 @@
@@ -8748,7 +9499,7 @@ index bc04cb611..86e043dcd 100644
  #include <thread>
  
  using spu_rdata_t = std::byte[128];
-@@ -18,6 +20,28 @@ using spu_rdata_t = std::byte[128];
+@@ -18,16 +20,72 @@ using spu_rdata_t = std::byte[128];
  extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
  extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
  
@@ -8777,16 +9528,52 @@ index bc04cb611..86e043dcd 100644
  namespace rsx
  {
  	namespace FIFO
-@@ -26,7 +50,7 @@ namespace rsx
+ 	{
++#ifdef __ORBIS__
++// PS4 (rpcs3, v02.82): RSX FIFO Fetch Accuracy as the reader runs it (FIFO_control members only)
++#define PS4_FIFO_MODE (static_cast<rsx_fifo_mode>(m_ps4_mode))
++#else
++#define PS4_FIFO_MODE (g_cfg.core.rsx_fifo_accuracy.get())
++#endif
++
+ 		FIFO_control::FIFO_control(::rsx::thread* pctrl)
  		{
  			m_thread = pctrl;
  			m_ctrl = pctrl->ctrl;
 -			m_iotable = &pctrl->iomap_table;
 +			m_iotable = &pctrl->fifo_iomap(); // v02.70: local memory when the command buffer is there (RSXContext.h)
++#ifdef __ORBIS__
++			m_ps4_mode = static_cast<u32>(g_cfg.core.rsx_fifo_accuracy.get());
++#endif
++		}
++
++#ifdef __ORBIS__
++		// PS4 (rpcs3, v02.82): the setting is taken over between packets only. On v02.81 the hook's `cfg` switched
++		// Fast -> Atomic while a call of the fast path, begun with Fast, was out at a handler (the flip's frame limit
++		// sleep, say). The next SET_TRANSFORM_CONSTANT handler asked get_current_arg_ptr(), which read "Atomic" from
++		// the setting and handed out the fetch's copy - which Fast never fills (size 0, an old address): a pointer
++		// far outside it, and the RSX thread died reading it (Tekken 6: "Access violation reading location
++		// 0xb9d05b4", the FIFO at the first constant of a five-word constant load). The other way round a packet
++		// begun with Atomic would go on with Fast's m_args_ptr, which Atomic does not keep. Upstream never changes
++		// this setting while a game runs. Now every reader asks m_ps4_mode, and that changes here
++		void FIFO_control::ps4_sync_mode()
++		{
++			const u32 mode = static_cast<u32>(g_cfg.core.rsx_fifo_accuracy.get());
++
++			if (mode == m_ps4_mode || m_remaining_commands) [[likely]]
++			{
++				return;
++			}
++
++			m_ps4_mode = mode;
++			invalidate_cache();      // Atomic fetches anew; Fast does not look at it
++			m_put_seen = m_fifo_pos; // Fast reads PUT again here
  		}
++#endif
  
  		u32 FIFO_control::translate_address(u32 address) const
-@@ -36,15 +60,19 @@ namespace rsx
+ 		{
+@@ -36,15 +94,19 @@ namespace rsx
  
  		void FIFO_control::sync_get() const
  		{
@@ -8813,7 +9600,7 @@ index bc04cb611..86e043dcd 100644
  		}
  
  		void FIFO_control::restore_state(u32 cmd, u32 count, u32 position)
-@@ -53,6 +81,9 @@ namespace rsx
+@@ -53,6 +115,9 @@ namespace rsx
  			m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
  			m_remaining_commands = count;
  			m_fifo_pos = position - (count ? 4 : 0);
@@ -8823,7 +9610,7 @@ index bc04cb611..86e043dcd 100644
  			m_args_ptr = m_iotable->get_addr(m_fifo_pos);
  			m_command_reg = (m_cmd & 0xffff) + m_command_inc * (((m_cmd >> 18) - count) & 0x7ff) - m_command_inc;
  		}
-@@ -61,7 +92,11 @@ namespace rsx
+@@ -61,7 +126,11 @@ namespace rsx
  		{
  			m_fifo_pos += 4;
  
@@ -8835,7 +9622,18 @@ index bc04cb611..86e043dcd 100644
  			{
  				// NOTE: Only supposed to be invoked to wait for a single arg on command[0] (4 bytes)
  				// Wait for put to allow us to procceed execution
-@@ -221,6 +256,7 @@ namespace rsx
+@@ -136,8 +205,8 @@ namespace rsx
+ 				}
+ 
+ 				// Atomic FIFO debug options
+-				const bool force_cache_fill = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::atomic_ordered;
+-				const bool strict_fetch_ordering = g_cfg.core.rsx_fifo_accuracy >= rsx_fifo_mode::atomic_ordered;
++				const bool force_cache_fill = PS4_FIFO_MODE == rsx_fifo_mode::atomic_ordered;
++				const bool strict_fetch_ordering = PS4_FIFO_MODE >= rsx_fifo_mode::atomic_ordered;
+ 
+ 				rsx::reservation_lock<true, 1> rsx_lock(addr1, m_cache_size, true);
+ 				const auto src = vm::_ptr<spu_rdata_t>(addr1);
+@@ -221,6 +290,7 @@ namespace rsx
  		void FIFO_control::set_get(u32 get, u32 spin_cmd)
  		{
  			invalidate_cache();
@@ -8843,7 +9641,7 @@ index bc04cb611..86e043dcd 100644
  
  			m_thread->last_code_jump = m_fifo_pos;
  
-@@ -246,6 +282,15 @@ namespace rsx
+@@ -246,7 +316,22 @@ namespace rsx
  				return {};
  			}
  
@@ -8856,10 +9654,26 @@ index bc04cb611..86e043dcd 100644
 +			}
 +#endif
 +
++#ifdef __ORBIS__
++			// (v02.82: the mode in use, and only when the copy holds this position - a pointer worked out from a
++			// copy that does not points anywhere; the memory itself then, as with Fast: handlers stop at PUT)
++			if (PS4_FIFO_MODE != rsx_fifo_mode::fast && m_fifo_pos - m_cache_addr < m_cache_size)
++#else
  			if (g_cfg.core.rsx_fifo_accuracy)
++#endif
  			{
  				// Return a pointer to the cache storage with confined access
-@@ -312,11 +357,33 @@ namespace rsx
+ 				const u32 cache_offset_in_words = (m_fifo_pos - m_cache_addr) / 4;
+@@ -292,7 +377,7 @@ namespace rsx
+ 
+ 				m_fifo_pos += 4;
+ 
+-				if (g_cfg.core.rsx_fifo_accuracy) [[ unlikely ]]
++				if (PS4_FIFO_MODE != rsx_fifo_mode::fast) [[ unlikely ]]
+ 				{
+ 					std::tie(ok, arg) = fetch_u32(m_fifo_pos);
+ 
+@@ -312,11 +397,33 @@ namespace rsx
  				}
  				else
  				{
@@ -8893,7 +9707,7 @@ index bc04cb611..86e043dcd 100644
  
  					m_args_ptr += 4;
  					arg = vm::read32(m_args_ptr);
-@@ -357,6 +424,19 @@ namespace rsx
+@@ -357,6 +464,19 @@ namespace rsx
  			m_remaining_commands = 0;
  		}
  
@@ -8913,16 +9727,17 @@ index bc04cb611..86e043dcd 100644
  		void FIFO_control::read(register_pair& data)
  		{
  			if (m_remaining_commands)
-@@ -390,9 +470,26 @@ namespace rsx
+@@ -390,9 +510,26 @@ namespace rsx
  				m_memwatch_cmp = 0;
  			}
  
+-			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
 +#ifdef __ORBIS__
 +			// "fifo-fast-read" (v02.37): where the packet header was read from (its argument may follow it)
 +			u32 cmd_addr = umax;
 +#endif
 +
- 			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
++			if (PS4_FIFO_MODE == rsx_fifo_mode::fast) [[ likely ]]
  			{
 +#ifdef __ORBIS__
 +				// "fifo-put-cache": the PUT read before, while this packet lies before it
@@ -8940,7 +9755,7 @@ index bc04cb611..86e043dcd 100644
  
  				if (put == m_fifo_pos)
  				{
-@@ -404,6 +501,11 @@ namespace rsx
+@@ -404,6 +541,11 @@ namespace rsx
  				if (const u32 addr = m_iotable->get_addr(m_fifo_pos); addr + 1)
  				{
  					m_cmd = vm::read32(addr);
@@ -8952,7 +9767,16 @@ index bc04cb611..86e043dcd 100644
  				}
  				else
  				{
-@@ -487,6 +589,21 @@ namespace rsx
+@@ -460,7 +602,7 @@ namespace rsx
+ 				m_remaining_commands = count - 1;
+ 			}
+ 
+-			if (g_cfg.core.rsx_fifo_accuracy)
++			if (PS4_FIFO_MODE != rsx_fifo_mode::fast)
+ 			{
+ 				m_fifo_pos += 4;
+ 
+@@ -487,6 +629,21 @@ namespace rsx
  				return;
  			}
  
@@ -8974,7 +9798,7 @@ index bc04cb611..86e043dcd 100644
  			inc_get(true); // Wait for data block to become available
  
  			// Validate the args ptr if the command attempts to read from it
-@@ -665,7 +782,9 @@ namespace rsx
+@@ -665,7 +822,9 @@ namespace rsx
  		}
  	}
  
@@ -8985,7 +9809,7 @@ index bc04cb611..86e043dcd 100644
  	{
  		FIFO::register_pair command;
  		fifo_ctrl->read(command);
-@@ -684,7 +803,7 @@ namespace rsx
+@@ -684,7 +843,7 @@ namespace rsx
  					performance_counters.state = FIFO::state::nop;
  				}
  
@@ -8994,7 +9818,7 @@ index bc04cb611..86e043dcd 100644
  			}
  			case FIFO::FIFO_EMPTY:
  			{
-@@ -695,21 +814,27 @@ namespace rsx
+@@ -695,21 +854,27 @@ namespace rsx
  				}
  				else
  				{
@@ -9025,7 +9849,7 @@ index bc04cb611..86e043dcd 100644
  			}
  			}
  
-@@ -738,7 +863,7 @@ namespace rsx
+@@ -738,7 +903,7 @@ namespace rsx
  
  				//rsx_log.warning("rsx jump(0x%x) #addr=0x%x, cmd=0x%x, get=0x%x, put=0x%x", offs, m_ioAddress + get, cmd, get, put);
  				fifo_ctrl->set_get(offs, cmd);
@@ -9034,7 +9858,7 @@ index bc04cb611..86e043dcd 100644
  			}
  			if ((cmd & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD)
  			{
-@@ -747,14 +872,14 @@ namespace rsx
+@@ -747,14 +912,14 @@ namespace rsx
  					// Only one layer is allowed in the call stack.
  					rsx_log.error("FIFO: CALL found inside a subroutine (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -9051,7 +9875,7 @@ index bc04cb611..86e043dcd 100644
  			}
  			if ((cmd & RSX_METHOD_RETURN_MASK) == RSX_METHOD_RETURN_CMD)
  			{
-@@ -762,13 +887,13 @@ namespace rsx
+@@ -762,13 +927,13 @@ namespace rsx
  				{
  					rsx_log.error("FIFO: RET found without corresponding CALL (last cmd = 0x%x)", get_fifo_cmd());
  					recover_fifo();
@@ -9067,7 +9891,7 @@ index bc04cb611..86e043dcd 100644
  					{
  						const u32 cmd0 = vm::read32(addr);
  
-@@ -778,14 +903,14 @@ namespace rsx
+@@ -778,14 +943,14 @@ namespace rsx
  							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
  							last_known_code_start = ctrl->get;
  							fifo_ret_addr += 4;
@@ -9084,7 +9908,7 @@ index bc04cb611..86e043dcd 100644
  			}
  
  			// If we reached here, this is likely an error
-@@ -809,6 +934,63 @@ namespace rsx
+@@ -809,6 +974,63 @@ namespace rsx
  			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
  		}
  
@@ -9148,7 +9972,7 @@ index bc04cb611..86e043dcd 100644
  		do
  		{
  			if (capture_current_frame) [[unlikely]]
-@@ -857,7 +1039,7 @@ namespace rsx
+@@ -857,7 +1079,7 @@ namespace rsx
  
  								for (u32 i = 1; i < remaining && fifo_ctrl->get_pos() + i * 4 != (ctrl->put & ~3); i++)
  								{
@@ -9157,7 +9981,7 @@ index bc04cb611..86e043dcd 100644
  
  									commands.push_back(replay_cmd);
  								}
-@@ -910,6 +1092,10 @@ namespace rsx
+@@ -910,6 +1132,10 @@ namespace rsx
  			const u32 reg = (command.reg & 0xffff) >> 2;
  			const u32 value = command.value;
  
@@ -9168,7 +9992,7 @@ index bc04cb611..86e043dcd 100644
  			m_ctx->register_state->decode(reg, value);
  
  			if (auto method = methods[reg])
-@@ -930,6 +1116,1193 @@ namespace rsx
+@@ -930,6 +1156,1198 @@ namespace rsx
  		}
  		while (fifo_ctrl->read_unsafe(command));
  
@@ -9283,7 +10107,8 @@ index bc04cb611..86e043dcd 100644
 +		// leaves every other packet to the normal path, which fetches on as it goes. PUT is the fetch's business: the
 +		// copy never holds anything past the PUT it read. inFamous, v02.79: Fast with the fast path 7.76 fps, Atomic
 +		// 7.37 - and nearly every game runs with Atomic
-+		const bool atomic = g_cfg.core.rsx_fifo_accuracy != rsx_fifo_mode::fast;
++		// (v02.82: the mode the reader is in - it changes between calls of run_FIFO only, see ps4_sync_mode)
++		const bool atomic = f.ps4_mode() != 0;
 +
 +		for (; done < max_packets; done++)
 +		{
@@ -10268,10 +11093,14 @@ index bc04cb611..86e043dcd 100644
 +		const u32 off = g_ps4_rsx_off.load(std::memory_order_relaxed);
 +		const bool batch = !(off & 1);
 +
++		// v02.82: a changed RSX FIFO Fetch Accuracy is taken over here, between packets (FIFO_control::ps4_sync_mode)
++		fifo_ctrl->ps4_sync_mode();
++		const u32 fifo_mode = fifo_ctrl->ps4_mode();
++
 +		// "fifo-thread" (v02.45): the methods from the RSX FIFO thread's ring (GET published there). Not with the
 +		// PS4 optimizations off, frame capture, the FIFO flattener or an RSX FIFO Accuracy other than Fast
 +		if (const bool fe_want = g_ps4_fifo_thread.load(std::memory_order_relaxed) && batch && !capture_current_frame &&
-+			!m_flattener.is_enabled() && !g_cfg.core.rsx_fifo_accuracy; fe_want != m_ps4_fe_active)
++			!m_flattener.is_enabled() && !fifo_mode; fe_want != m_ps4_fe_active)
 +		{
 +			if (fe_want)
 +			{
@@ -10296,8 +11125,8 @@ index bc04cb611..86e043dcd 100644
 +		// packet the fast path stopped at) the normal way
 +		// v02.81 ("fifo-fast-atomic", switch bit 43, starts off): also with RSX FIFO Fetch Accuracy: Atomic, the default
 +		// (not with the ordered modes) - out of the atomic fetch's copy, see ps4_fifo_fast
-+		const bool fast_mode = !g_cfg.core.rsx_fifo_accuracy ||
-+			(g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::atomic && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 2048u));
++		const bool fast_mode = !fifo_mode ||
++			(fifo_mode == static_cast<u32>(rsx_fifo_mode::atomic) && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 2048u));
 +
 +		if (batch && !(off & 32768) && !capture_current_frame && !m_flattener.is_enabled() && fast_mode &&
 +			performance_counters.state == FIFO::state::running)
@@ -10364,7 +11193,7 @@ index bc04cb611..86e043dcd 100644
  }
 +#endif
 diff --git a/rpcs3/Emu/RSX/RSXFIFO.h b/rpcs3/Emu/RSX/RSXFIFO.h
-index 007b71d99..db425bdf5 100644
+index 007b71d99..317444edd 100644
 --- a/rpcs3/Emu/RSX/RSXFIFO.h
 +++ b/rpcs3/Emu/RSX/RSXFIFO.h
 @@ -128,6 +128,10 @@ namespace rsx
@@ -10378,7 +11207,7 @@ index 007b71d99..db425bdf5 100644
  		private:
  			mutable rsx::thread* m_thread;
  			RsxDmaControl* m_ctrl = nullptr;
-@@ -142,11 +146,20 @@ namespace rsx
+@@ -142,11 +146,25 @@ namespace rsx
  			u32 m_remaining_commands = 0;
  			u32 m_args_ptr = 0;
  			u32 m_cmd = ~0u;
@@ -10394,12 +11223,17 @@ index 007b71d99..db425bdf5 100644
 +			const u32* m_ps4_ring_args = nullptr;
 +			u32 m_ps4_ring_pos0 = 0;  // FIFO position of m_ps4_ring_args[0]
 +			u32 m_ps4_ring_count = 0;
++
++			// PS4 (rpcs3, v02.82): RSX FIFO Fetch Accuracy as this reader runs it (rsx_fifo_mode as a number, 0 = Fast).
++			// Everything here asks this, not the setting: the setting can change at any moment (the hook's `cfg`),
++			// this only between packets (ps4_sync_mode)
++			u32 m_ps4_mode = 0;
 +#endif
 +
  		public:
  			FIFO_control(rsx::thread* pctrl);
  			~FIFO_control() = default;
-@@ -173,6 +186,14 @@ namespace rsx
+@@ -173,6 +191,17 @@ namespace rsx
  			void read(register_pair& data);
  			inline bool read_unsafe(register_pair& data);
  			bool skip_methods(u32 count);
@@ -10407,6 +11241,9 @@ index 007b71d99..db425bdf5 100644
 +#ifdef __ORBIS__
 +			// "fifo-thread" (v02.45): a packet from the RSX FIFO thread's copy is being run
 +			bool ps4_ring_mode() const { return m_ps4_ring_args != nullptr; }
++			// v02.82: the mode in use, and taking over the setting (from run_FIFO: no packet open, no handler running)
++			u32 ps4_mode() const { return m_ps4_mode; }
++			void ps4_sync_mode();
 +			// The arguments a method handler may read from the current one on: those before PUT, or all of
 +			// the copied packet's (PUT may have moved on - or wrapped - since it was read)
 +			u32 ps4_read_limit() const;
@@ -13410,6 +14247,50 @@ index 191a111e7..fdc5e7135 100644
  #else
  #include <variant>
  using display_handle_t = std::variant<
+diff --git a/rpcs3/Emu/RSX/rsx_cache.h b/rpcs3/Emu/RSX/rsx_cache.h
+index 8ba8509b2..965b33f7e 100644
+--- a/rpcs3/Emu/RSX/rsx_cache.h
++++ b/rpcs3/Emu/RSX/rsx_cache.h
+@@ -17,6 +17,11 @@
+ #include "util/sysinfo.hpp"
+ #include "util/fnv_hash.hpp"
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3, v02.82, "spv-cache"): Emu/RSX/Program/SPIRVCommon.cpp
++void ps4_spv_report(u32 pipelines, double load_secs, double compile_secs);
++#endif
++
+ namespace rsx
+ {
+ 	template <typename pipeline_storage_type, typename backend_storage>
+@@ -276,13 +281,27 @@ namespace rsx
+ 			unpacked_type unpacked;
+ 			uint nb_workers = g_cfg.video.renderer == video_renderer::vulkan ? utils::get_thread_count() : 1;
+ 
++#ifdef __ORBIS__
++			// PS4 (rpcs3, v02.82): how long the two steps take, for the trace (with what "spv-cache" took from disk)
++			const auto ps4_t0 = std::chrono::steady_clock::now();
++#endif
++
+ 			load_shaders(nb_workers, unpacked, directory_path, entries, entry_count, dlg);
+ 
+ 			// Account for any invalid entries
+ 			entry_count = unpacked.size();
+ 
++#ifdef __ORBIS__
++			const auto ps4_t1 = std::chrono::steady_clock::now();
++#endif
++
+ 			compile_shaders(nb_workers, unpacked, entry_count, dlg, std::forward<Args>(args)...);
+ 
++#ifdef __ORBIS__
++			ps4_spv_report(entry_count, std::chrono::duration<double>(ps4_t1 - ps4_t0).count(),
++				std::chrono::duration<double>(std::chrono::steady_clock::now() - ps4_t1).count());
++#endif
++
+ 			dlg->refresh();
+ 			dlg->close();
+ 		}
 diff --git a/rpcs3/Emu/RSX/rsx_methods.cpp b/rpcs3/Emu/RSX/rsx_methods.cpp
 index 0a5068b39..429906464 100644
 --- a/rpcs3/Emu/RSX/rsx_methods.cpp
@@ -19171,10 +20052,10 @@ index 000000000..1089362bc
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..8963c55ef
+index 000000000..e8c95ab38
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3266 @@
+@@ -0,0 +1,3276 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -19649,6 +20530,8 @@ index 000000000..8963c55ef
 +	{"spu-obj-cache", 2199023255552ull, "the machine code LLVM makes for an SPU program is kept on disk under the hash of the program's IR and loaded at the next start instead of generated again: the 20-200 s of SPU compiling at every game start are mostly that. spu-obj-<block size>-ps4-v1.pack next to the game's SPU cache (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
 +	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. STARTS OFF until it has been run on a console: /data/rpcs3/yes-fifo-fast-atomic.txt at the start or \"opt fifo-fast-atomic on\" (RSXFIFO.cpp)"},
++	{"spu-obj-early", 35184372088832ull, "spu-obj-cache finds a program's stored object before LLVM's passes run, by the hash of the IR as translated (and of this build and its passes); which IR that becomes in the passes is remembered in spu-obj-<block size>-ps4-v1.alias. No passes, no verification and no second hash for a program whose object is on disk: they were most of what a start with every object on disk still took (Tekken 6, v02.81: 26 s of 45 s thread time) (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
++	{"spv-cache", 17592186044416ull, "the SPIR-V glslang makes from a shader's GLSL text is kept on disk per game under the hash of the text and read back at the next start instead of compiled again: most of \"Preloading cached shaders\" is that compile (Tekken 6, v02.81: 16.6 s with seven threads for 1,682 pipelines). <cache>/vulkan/<title ID>-spv-v1.pack (Emu/RSX/Program/SPIRVCommon.cpp)"},
 +	{"vp-upload-compare", 536870912, "transform program uploads: the fast check compares the right halves (it found nearly every upload different, so a vertex program loaded again counted as changed) (nv4097.cpp)"},
 +	{"program-memo-states", 268435456, "program memo: up to 4 compiled programs per ucode, one per state it was used with: a draw with another state than the last finds its program without a search (RSXThread.cpp)"},
 +	{"texture-memo-range", 2147483648u, "texture memo: a remembered texture used again after texture cache changes that all touched other memory, instead of only while the texture cache is unchanged (texture_cache_utils.h change log, VKDraw.cpp)"},
@@ -21946,6 +22829,14 @@ index 000000000..8963c55ef
 +			}
 +		}).detach();
 +	}
++}
++
++// v02.83: what tells this build from every other - the package's version and when this file was compiled (its object
++// is made anew for every package). Part of the keys "spu-obj-early" finds stored SPU code by before LLVM's passes
++const char* ps4_build_tag()
++{
++	static const std::string tag = ps4::app_version() + " " __DATE__ " " __TIME__;
++	return tag.c_str();
 +}
 +
 +std::string ps4::app_version()

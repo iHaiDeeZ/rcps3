@@ -1054,7 +1054,7 @@ the minutes at every start; a fast path for the FIFO in Atomic mode.
   the PUT value read, not only inside a subroutine: it is compared with PUT itself (read once per call of the fast
   path), as the normal path compares it. Only matters with RSX FIFO Fetch Accuracy: Fast.
 
-**v02.81** (built 2026-11-29, not yet run on a console):
+**v02.81** (built 2026-11-29; on the console the same day, results below):
 
 - **`fifo-fast-atomic`** (switch bit 43, **starts off**): the FIFO fast path with RSX FIFO Fetch Accuracy: Atomic, the
   default - so far it only ran with Fast. With Atomic the commands come out of the copy `FIFO_control::fetch_u32`
@@ -1078,8 +1078,135 @@ the minutes at every start; a fast path for the FIFO in Atomic mode.
   a handler leaves the FIFO at a packet's last argument when that handler took all the arguments left - the normal
   path would then read that argument as a header. Neither comes on in the middle of a packet on the PS4 so far.
 
-**Tekken 6 as the user plays it** (2026-11-29, v02.79): a fight on the rain stage, "almost 50 FPS". The hook's status
-during that session (read-only): 53.6 fps at 419 draws a frame (main thread 82%, RSX thread 80%, six SPU threads
-56-60%), 55.6 at 236, the Offline Mode menu 51-52 at 610. The Practice fights measured in this file draw 730-1,000 a
-frame and run 38-43 fps: a Practice fight here is not what the user's match costs. To measure once: the same stage in
-Arcade or Versus next to Practice, same build.
+**v02.81 on the console** (base PS4, 2026-11-29; v02.80 was never installed, so this is the first run of both).
+
+`spu-obj-cache` - the start-up compile of the game's SPU cache, from the trace's `SPU objects:` line:
+
+| game (block size, programs) | start | from disk / generated | SPU compile | the game's first SPU thread |
+|---|---|---|---|---|
+| Tekken 6 (Mega, 820) | first, the objects made | 0 / 820 | 35.2 s | 67.3 s after the process start |
+| | second (a restart in the same process) | 811 / 9 | about 8.5 s | 38.6 s after "emulation running" |
+| | third (a new process) | 818 / 2 | 6.7 s | 38.6 s |
+| inFamous (Mega, 3,435; Approximate) | first | 0 / 3,435 | 133.5 s | 145.7 s |
+| | second | 3,435 / 0 | 23.9 s | 36.6 s |
+| Tekken Tag Tournament 2 (Safe, 2,863) | first | 167 / 2,696 | 64.2 s | |
+| Devil May Cry 4 (Mega, 424) | first | 6 / 418 | 30.0 s | |
+| Sonic's Ultimate Genesis Collection (Safe, 894) | first | 0 / 894 | 18.7 s | |
+
+Thread time of the seven workers, in seconds:
+
+| | building the IR | IR passes | verification | key | code generation | loading | linking |
+|---|---|---|---|---|---|---|---|
+| Tekken 6, first | 7.2 | 28.2 | 1.6 | 2.9 | 201.4 | - | 0.2 |
+| Tekken 6, third | 6.8 | 25.9 | 1.5 | 2.8 | 2.5 (two programs) | 5.7 | 0.2 |
+| inFamous, first | 34.8 | 87.3 | 5.4 | 10.2 | 774.4 | - | 0.6 |
+| inFamous, second | 36.6 | 83.2 | 5.0 | 9.8 | - | 21.2 | 0.6 |
+| Tekken Tag Tournament 2, first | 30.0 | 36.3 | 3.6 | 9.8 | 356.1 | 1.0 | 1.0 |
+| Devil May Cry 4, first | 10.8 | 24.0 | 1.2 | 2.1 | 159.4 | - | 0.1 |
+| Genesis Collection, first | 1.8 | 6.2 | 0.4 | 0.8 | 46.0 | - | 0.1 |
+
+- Code generation was 80-85% of a compile, and it is gone from the second start on: inFamous 133.5 -> 23.9 s, Tekken 6
+  35.2 -> 6.7 s. The files: inFamous 14.0 MiB (41.9 MiB of objects), Tekken 6 4.5 MiB (14.0), Tekken Tag Tournament 2
+  5.1 MiB, Devil May Cry 4 3.0 MiB, Genesis Collection 1.7 MiB.
+- inFamous found every one of its 3,435 programs again: the IR is the same from start to start. Tekken 6 missed 9,
+  then 2 - not looked at which; `ps4-spu-spec2.dat` (the learned shuffle masks, part of the IR) was written in the
+  runs before, the likely reason. "From disk" on a first start (167 in Tekken Tag Tournament 2) are programs whose IR
+  is the same as that of one made earlier in the same start.
+- With every object on disk, LLVM's passes are more than half of what is left (53-57% of the thread time): v02.83's
+  `spu-obj-early`.
+- Frame rate and picture with stored code: inFamous's title shot 7.13 fps (18 reports) on the first start, 6.97 (10
+  reports) on the second (v02.79: 7.19 and 7.35) - the same; the picture the same. Tekken 6: the user played Practice
+  and Arcade for ten minutes on the second start (below).
+- **Tekken 6's start now** (third start): "emulation running" at 2.5 s; the shader preload ("Loading pipeline object n
+  of 1682", seven RSX workers at 83-85%) until 20.2 s; PPU analysed at 21.9; `ppu: initialize` at 24.0; 71 modules
+  loaded 25.1-28.9; the SPU compile 30.8-37.4; the game's threads at 38.6. The 16.6 s of shader preload are the
+  largest piece now: v02.82's `spv-cache`.
+
+`fifo-fast-atomic` (off at the start; switched with `opt`):
+
+| scene | Atomic, off | Atomic, on | |
+|---|---|---|---|
+| inFamous, the title's standing shot (10,168 draws; `tools/liveab.py`, 15 s a side, three rounds) | 7.20, 7.23, 7.20 -> 7.21 fps | 7.40, 7.40, 7.33 -> 7.38 | +2.4%, every pair the same way |
+| Tekken 6, Arcade's character select (~720 draws, RSX thread 94-96%; Atomic set with `cfg`; same tool) | 43.3, 41.7, 42.0 -> 42.3 | 43.2, 43.4, 43.6 -> 43.4 | +2.5% |
+
+- `rsx fifo:` with it on, inFamous: 2,235 fast path calls a frame for 92,482 packets, 3,941 packets the normal way;
+  the calls stopped 455 times at the 64 packets a call takes, at 286 jumps, 144 calls, 159 returns, 179 NOPs, and
+  1,012 times at a packet that reaches past the fetch's copy. Off: no fast path call, 96,417 packets the normal way.
+  Tekken 6: 998 calls for 46,811 packets, 389 the normal way (383 past the copy).
+- One round with Fast next to it in Tekken 6's scene: Fast 45.1-45.4 fps, Atomic off 40.6-41.2, Atomic on 44.2-45.4.
+  In inFamous Fast was 7.76 on v02.79, so about half of what Fast gives arrives with Atomic there. What is left to
+  Atomic: the packets that reach past the copy go the normal way, the fetch itself (a lock and each 128-byte line
+  copied and compared), and a shared lock around every SPU transfer to main memory (`rsx::reservation_lock` in
+  SPUThread.cpp) - not measured apart.
+- The picture: inFamous's title with it on and off, the same but for what moves there (the blinking line of text,
+  lamps). Tekken 6 looked right while it was on.
+- Other games with it on, 2.5 min each from the first picture, nothing pressed, so logos and title screens at the
+  60 fps cap (467-739 packets a frame): Tekken Tag Tournament 2, Devil May Cry 4, Sonic's Ultimate Genesis
+  Collection - no fatal line in the trace, the same frame rate on and off.
+
+**The crash on v02.81, and a rule for every build before v02.82**: never switch `Core/RSX FIFO Fetch Accuracy` with
+the hook's `cfg` while a game runs. A three-way comparison in Tekken 6 (Fast / Atomic off / Atomic on in turn) killed
+the RSX thread at the third switch from Fast to Atomic - in the middle of the user's Arcade fight: `FATAL VM: RSX
+[0x00e634c] Access violation reading location 0xb9d05b4 (unmapped memory)`, the emulation frozen, the game had to be
+started again. RPCS3.log's dump has the FIFO at 0xe64b4: the first constant of a five-word
+`SET_TRANSFORM_CONSTANT_LOAD` packet. What happened: the setting changed while a call of the fast path, begun with
+Fast, was out at a handler (the flip's frame limit sleep is inside one); the next constants handler asked
+`FIFO_control::get_current_arg_ptr()`, which read the *setting* - Atomic now - and handed out the fetch's copy, which
+Fast never fills (size 0, an old address): a pointer far outside it. The other way round a packet begun with Atomic
+would go on with Fast's `m_args_ptr`, which Atomic does not keep. Upstream never changes this setting in a running
+game; the hook's `cfg` could since v02.30 (it went well in inFamous on v02.78/79 and in the two switches before).
+`opt fifo-fast-atomic on|off` does not change the mode and is safe on v02.81.
+
+**v02.82** (built 2026-11-29, never installed: v02.83 carries it):
+
+- **The FIFO mode is taken over between packets only**: `FIFO_control::m_ps4_mode` is what every reader asks (`read`,
+  `read_unsafe`, `get_current_arg_ptr`, the fetch's ordered modes, the fast path, `run_FIFO`, the FIFO thread's
+  condition); `ps4_sync_mode()` at the top of `run_FIFO` copies the setting when no packet is open, drops the fetch's
+  copy and has Fast read PUT again. `get_current_arg_ptr()` hands out the copy only when it holds the position, else
+  the memory itself (handlers stop at PUT). With that the hook's `cfg` may switch the mode in a running game.
+- **`spv-cache`** (switch bit 44, on): the SPIR-V glslang makes from a shader's GLSL text is kept on disk and read
+  back instead of compiled again. RPCS3 keeps a game's shader programs as RSX programs plus the pipelines made from
+  them, and at every start turns each program into GLSL and compiles that - most of "Preloading cached shaders"
+  (above: 16.6 s in Tekken 6). One file per game, `<cache>/vulkan/<title ID>-spv-v1.pack` (`app-spv-v1.pack` without
+  a game): a 64-byte header (which glslang, an epoch number), records {magic, packed size, size, 0, key[16]} + zstd
+  data with zstd's checksum; the key is the SHA-1 of the GLSL text and of what it is compiled as. The whole input is
+  the key, so text from a changed shader generator finds nothing stale. Another glslang or a file past 128 MiB
+  empties it, a torn end is cut off, a record that does not unpack or is not SPIR-V is made again
+  (`Emu/RSX/Program/SPIRVCommon.cpp`). `/data/rpcs3/no-spv-cache.txt` is v02.81's way.
+  - Trace, when the preload of a game's shader cache is over: `shader preload: N pipelines, their programs in .. s,
+    the pipelines in .. s | SPIR-V: N shaders from disk (.. MiB read, .. s of thread time), M compiled (.. s of thread
+    time; K kept, .. MiB written) | file .. MiB, .. shaders`.
+
+**v02.83** (built 2026-11-29, on both consoles, not yet run):
+
+- **`spu-obj-early`** (switch bit 45, on; needs `spu-obj-cache`): a program's stored object is found before LLVM's
+  passes run. The IR is hashed twice now: as it stands when the translator and the replacement of its intrinsics are
+  done (key 1), and as before after the passes (key 2, which the object is stored under). Key 1 -> key 2 is kept in
+  `spu-obj-<block size>-ps4-v1.alias` next to the objects (16 bytes of header, then pairs of 16-byte keys; emptied
+  with the objects' file or past 2 MiB); a program whose key 1 is known and whose object is there is loaded at once:
+  no passes, no verification, no second hash (`jit_compiler::ps4_obj_early`, `add_ps4_obj_ready`).
+  - Key 1 also covers what the passes are: the build (`ps4_build_tag()`: the package's version and when
+    `ps4_main.cpp` was compiled - its object is made anew for every package) and the passes in use (`spu-opt.txt`
+    adds some). So the first start after every update still runs the passes (and learns the pairs again), the ones
+    after it do not. The intrinsics are replaced before key 1 on purpose: that step registers helper functions with
+    the JIT by name, which a loaded object needs as much as a compiled one.
+  - The `SPU objects:` line now says `N programs from disk (M of them before the IR passes; ...)`, has `transforms`
+    apart from `IR passes` (until v02.82 one number) and `keys` for both hashes, and ends with `.. known before the
+    passes`.
+  - Expected from the tables above: inFamous 23.9 s -> about 11 s, Tekken 6 6.7 -> about 3 s - if the IR before the
+    passes is the same from start to start (`M` tells) and the transforms are a small part of "IR passes".
+  - `/data/rpcs3/no-spu-obj-early.txt` is v02.81's way.
+- To measure after the install: Tekken 6 and inFamous, two starts each (`shader preload:` and `SPU objects:` lines of
+  both, the picture, the frame rate); then the three-way FIFO comparison in Tekken 6 again with many switches - what
+  crashed v02.81.
+
+**Tekken 6 as the user plays it** (2026-11-29). On v02.79, a fight on the rain stage: "almost 50 FPS"; the hook's
+status in that session (read-only): 53.6 fps at 419 draws a frame (main thread 82%, RSX thread 80%, six SPU threads
+56-60%), 55.6 at 236, the Offline Mode menu 51-52 at 610. On v02.81 the user's Share clip (11.5 minutes, RPCS3's own
+performance overlay on) has it per stage: Practice on Lightning Storm (the rain stage; Kazuya against Lars) 42-49
+fps, mostly 45-46; Arcade (Leo): stage 1 against Mokujin 53-55, stage 2 against Zafina (the city) 45-46, stage 3
+against Paul (snow) 41-43.5, stage 4 against Baek (the golden hall) 46-51; the hook at the same time: 46 fps at
+~720 draws (RSX thread 94-95%, main thread 85%), 50-51 at ~515 (RSX 84-92%, main 87-90%). The Practice fights
+measured further up in this file (38-43 fps at 730-1,000 draws) were other characters and stages on older builds:
+the user's Practice fight on the same stage runs faster than those. With RPCS3's overlay in a clip the frame rate of
+any scene the user played can be read afterwards.
