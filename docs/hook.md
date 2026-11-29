@@ -1363,7 +1363,7 @@ compiles the shaders once (`spv-cache` is new) and runs LLVM's passes once (the 
   time (27.2), Tekken 6 2.7 (6.4).
 - Second starts on v02.85: **inFamous's SPU step 8.5 s** (v02.83: 13.5; v02.81: 23.9; without stored code: 133.5), its
   first SPU thread 20.4 s after the process start (26.3); **Tekken 6's first SPU thread at 17.8 s** (20.3; v02.79:
-  67.3), SPU step 3.4 s.
+  67.3), SPU step 3.7 s.
 
 **v02.86** (built 2026-11-29, on both consoles, not yet run): `jit-free-objects` is on (`/data/rpcs3/
 no-jit-free-objects.txt` is v02.83's way again). The eighth-core question is no longer asked at the start (the
