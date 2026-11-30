@@ -1686,7 +1686,42 @@ its 3D scene is steady (1,066-1,069 draws) and limited by the RSX thread, so it 
 game it was not trained on. The comparison is `tools/ab_twin.py` (both builds in turn, two rounds): inFamous' title,
 Tekken 6's menu and fight, Sonic's 3D scene.
 
-**Not measured when this was written.** v02.92 (239,861,760 bytes, md5 ff8b0b322b090884e78a80f7c1bbb73d) is in
-`/data/pkg` on the base PS4 and has to be installed first; whether the PS4 starts a second executable of a package
-at all (`sceSystemServiceLoadExec("/app0/eboot-twin.bin")`) is the first thing that run will show. v02.90's package
-stays next to it until then: it is the way back.
+### The result (v02.92, base PS4, 2026-11-30)
+
+**The PS4 starts a package's second executable**: `boot-exe twin` restarts into `/app0/eboot-twin.bin`, and `info`
+then says `build plain`. Both builds, in turn, two rounds each (`tools/ab_twin.py`; every figure a start of its own,
+8 reports of 5 s, 6 for the menu):
+
+| scene | plain | profile-guided | | RSX thread busy | main thread busy |
+|---|---|---|---|---|---|
+| inFamous, title (10,200 draws) | 7.30, 7.30 fps | 8.57, 8.78 fps | **+19%** | 93% -> 79% | 74% -> 80% |
+| Sonic the Hedgehog, first 3D scene (1,069 draws) - **not in the training** | 27.65, 27.91 | 34.77, 34.6 | **+25%** | 92% -> 90% | 69% -> 85% |
+| Tekken 6, Practice fight (995 draws) | 38.35, 38.23 | 43.09, 43.01 | **+12%** | 96% -> 85% | 76% -> 84% |
+| Tekken 6, Offline Mode menu (597 draws) | 52.02, 50.92 | 53.28, 52.83 | +3% | 86% -> 73% | 88% -> 90% |
+
+Within a start the reports spread by 0.1-0.6 fps (standard deviation); the two starts of a build differ by 0.0-1.1.
+The scenes were reached at the same second in both builds (inFamous' title at 85 s in the first round and 70 s in
+the second, Sonic's scene at 171 s, Tekken 6's menu at 110-111 s and its fight at 211 s).
+
+- **The gain is not tied to the trained games.** Sonic's dump was left out of the profile, and its scene gains the
+  most: what the profile describes is the RSX thread's path through the emulator, which every game takes.
+- **It is the largest where the RSX thread was the limit** (92-96% busy in the plain build), and it moves the limit:
+  in the profile-guided build the PPU main thread is at 80-90% in all four scenes, within a few points of the RSX
+  thread or above it. Tekken 6's menu, which the main thread already limited, gains little. What recompiled PPU code
+  costs ([ppc-ideas.md](ppc-ideas.md)) now counts in more scenes than before.
+- The log of the last optimised start (Tekken 6, both scenes) has no fatal error and no FIFO error; what it has are
+  the demuxer's and decoders' complaints at the skipped film.
+- Sonic's fourth start moved on from its scene after four reports (707 draws, up to 49 fps) and the script's mean
+  came out as +34%: `ab_twin.py` now counts only the reports whose draws stay with the first one's.
+
+How much of it is the profile's inlining and block order and how much the hot functions in one piece was not taken
+apart. Not measured either: Grand Theft Auto IV (its scene waits on recompiled SPU code and differs by 10% from start
+to start), and the PS4 Pro.
+
+**From here on the build that ships is the profile-guided one**: `~/rpcs3-build/build/rpcs3` is configured
+`PS4_PGO=use` with the profile of all eight dumps, Sonic's included (`~/rpcs3-build/pgo/rpcs3.profdata`; built once,
+not run). Its build log names the functions that changed since the training run and are compiled without their
+counts (`grep -c "hash mismatch"`: 2 today, the two functions of ps4_main.cpp that v02.92 changed) - a new training
+run is due when hot ones appear there. v02.92 is the package on both consoles; v02.90's and v02.91's are gone (the
+Pro also holds `rpcs3-ppu-v02.95.pkg`, the test package of the PPU translator work done in another session: a plain
+build, not this line's).

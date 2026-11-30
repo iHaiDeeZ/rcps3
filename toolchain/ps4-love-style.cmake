@@ -62,7 +62,10 @@ elseif (PS4_PGO STREQUAL "use")
         "SHELL:-mllvm -pgso=false"
         "SHELL:-mllvm -inline-cold-callsite-threshold=250"
         "SHELL:-mllvm -inlinecold-threshold=250"
-        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin)
+        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
+    # (-Wbackend-plugin stays on: "Function control flow change detected (hash mismatch)" in the
+    # build log names every function that changed since the training run and is compiled
+    # without its counts - grep -c "hash mismatch" says when a new training run is due.)
     add_compile_definitions(PS4_PGO_USE=1)
     message(STATUS "PS4_PGO: optimised with ${PS4_PGO_DATA}")
 elseif (NOT PS4_PGO STREQUAL "")

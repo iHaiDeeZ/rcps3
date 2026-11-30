@@ -64,12 +64,16 @@ the emulator's own busiest loops, whatever is done with it.
 
 ## 3. The optimised build
 
-    export RPCS3_BUILD=~/rpcs3-build/build/rpcs3-opt
     bash scripts/configure-rpcs3.sh -DPS4_PGO=use -DPS4_PGO_DATA=$HOME/rpcs3-build/pgo/rpcs3.profdata
     bash scripts/build-rpcs3.sh -k 0
 
-(or the normal build folder configured that way, once the profile-guided build is the one that ships). Every object
-depends on the profile and ninja does not know it: after a new profile, `ninja -C $RPCS3_BUILD -t clean` first.
+**The normal build folder (`~/rpcs3-build/build/rpcs3`) is configured this way since 2026-11-30**: the build that
+ships is the profile-guided one, and nothing extra is needed for a new version. Every object depends on the profile
+and ninja does not know it: after a new profile, `ninja -C ~/rpcs3-build/build/rpcs3 -t clean` first. A plain build
+(for a twin, below) gets a folder of its own:
+
+    RPCS3_BUILD=~/rpcs3-build/build/rpcs3-plain bash scripts/configure-rpcs3.sh -DPS4_PGO=
+    RPCS3_BUILD=~/rpcs3-build/build/rpcs3-plain bash scripts/build-rpcs3.sh -k 0
 
 `PS4_PGO=use` is `-fprofile-use` with LLVM's defaults changed where they would cost what the training run did not
 reach - what one game never enters (a texture format, a system call, the PPU interpreter) is another game's every
@@ -80,6 +84,9 @@ frame:
 | `-mllvm -pgso=false` | code that is not hot is compiled for size | compiled as before, -O3 |
 | `-mllvm -inline-cold-callsite-threshold=250` | a call the training run never made is inlined only if tiny (45) | -O3's plain threshold |
 | `-mllvm -inlinecold-threshold=250` | the same for a function it never entered | -O3's plain threshold |
+| `-mllvm -disable-vp=true` | looks for value sites (indirect call targets, memcpy sizes) | none, as in the counting build - without it every function with an indirect call is reported as a stale profile |
+
+(Each `-mllvm <option>` is written `"SHELL:-mllvm <option>"` in the CMake file: CMake drops a repeated `-mllvm`.)
 
 What the profile then adds: more inlining where it is hot, the blocks of a function in the order they run, and - by
 the linker script - the hot functions in one piece. With a profile clang names the section of a hot function
@@ -90,17 +97,18 @@ does: unlikely, exit, start-up, hot (between `__text_hot_start` and `__text_hot_
 `PS4_PGO_USE` is defined: the boot trace says `build: profile-guided`, the hook's `info` `build profile-guided`
 (`plain` for a build without a profile).
 
-Functions that changed since the training run are compiled without their counts (clang says so only with
-`-Wprofile-instr-out-of-date`, which the build switches off); a new training run is due when much of the hot code has
-changed. Back to a build without the profile: `-DPS4_PGO=` at configure.
+Functions that changed since the training run are compiled without their counts, and the build log names each
+(`hash mismatch`, see "When to train again" below). Back to a build without the profile: `-DPS4_PGO=` at configure.
+
+A function's name in the cold part says nothing by itself: `rsx::thread::ps4_fifo_fast` is in `.text.unlikely`
+because it is inlined into `rsx::thread::run_FIFO`, which is hot, and the copy left over is never called.
 
 ## Comparing two builds: the twin
 
 Frame rates differ from start to start by more than a careful optimisation gains, and an install between two
 measurements makes it worse. So a package can carry two executables built from the same source:
 
-    RPCS3_VERSION=XX.YY RPCS3_BUILD=~/rpcs3-build/build/rpcs3-opt RPCS3_TWIN=~/rpcs3-build/build/rpcs3 \
-        bash scripts/package-rpcs3.sh
+    RPCS3_VERSION=XX.YY RPCS3_TWIN=~/rpcs3-build/build/rpcs3-plain bash scripts/package-rpcs3.sh
 
 `eboot.bin` is `RPCS3_BUILD`'s (what the PS4 starts), `eboot-twin.bin` is `RPCS3_TWIN`'s (the package grows by its
 116 MB). The hook's
@@ -123,12 +131,34 @@ reports there; at the end the means of either build's starts and the difference.
 draws: the RSX thread at its limit), `tekken` (Offline Mode menu, Practice fight), `sonic` (the first 3D scene). About
 2.5 minutes a start for inFamous, 3.5 for Sonic, 4.5 for Tekken 6.
 
+## What it is worth (v02.92, base PS4, 2026-11-30)
+
+Plain twin against the profile-guided build, two rounds each (the starts, the threads and what was not measured:
+[hook.md](hook.md), "A profile-guided build"):
+
+| scene | plain | profile-guided | |
+|---|---|---|---|
+| inFamous, title (10,200 draws) | 7.30 fps | 8.68 fps | +19% |
+| Sonic the Hedgehog, first 3D scene (1,069 draws) - not in the training | 27.8 | 34.7 | +25% |
+| Tekken 6, Practice fight | 38.3 | 43.1 | +12% |
+| Tekken 6, Offline Mode menu | 51.5 | 53.1 | +3% |
+
+The more of a scene's frame is the RSX thread, the more it gains; the RSX thread's busy share falls by up to 14
+points and the PPU main thread becomes the busiest or nearly so.
+
 ## The profile in use
 
-v02.92 is built with `~/rpcs3-build/pgo/rpcs3-v02.91-no-sonic.profdata` (a copy is in `out/pgo/` of the repository
-folder, the raw dumps in `out/pgo/raw/`; neither is in git): Tekken 6, inFamous, Grand Theft Auto IV, Tekken Tag
-Tournament 2 (two starts: loading only, and title with demo fight), Devil May Cry 4 (start-up and a static screen)
-and the game list, all taken with v02.91. 94.9 billion counts; a block is hot from 464,279 on (4,399 of 393,669).
+The dumps, all taken with v02.91, are in `out/pgo/raw/` of the repository folder (not in git): Tekken 6, inFamous,
+Grand Theft Auto IV, Sonic the Hedgehog, Tekken Tag Tournament 2 (two starts: loading only, and title with demo
+fight), Devil May Cry 4 (start-up and a static screen) and the game list.
 
-**Sonic the Hedgehog's dump (`sonic.profraw`) is left out on purpose** until the comparison on v02.92 is done: its 3D
-scene is the test of a game the build was not trained on. After that, merge all of them.
+- **v02.92** was built with `rpcs3-v02.91-no-sonic.profdata` - Sonic's dump left out on purpose, as the test of a
+  game the build was not trained on (94.9 billion counts; a block is hot from 464,279 on: 4,399 of 393,669).
+- **Every build after it** uses `~/rpcs3-build/pgo/rpcs3.profdata` = `rpcs3-v02.91-all.profdata`, all eight dumps
+  (copies of both in `out/pgo/`): the normal build folder is configured `PS4_PGO=use` with it.
+
+**When to train again.** A function that changed since the training run is compiled without its counts, and the
+build log says so, once per function: `function control flow change detected (hash mismatch)`
+(`grep -c "hash mismatch" ~/rpcs3-build/logs/<build log>`; 2 after v02.92's changes to ps4_main.cpp). A handful in
+start-up or hook code means nothing; when functions of the RSX path, the Vulkan backend or the lv2 calls show up
+there, install an instrumented build and run the training again.
