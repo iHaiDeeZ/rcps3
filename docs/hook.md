@@ -1561,13 +1561,24 @@ the overlays' forced flips with the home menu up), on roughly every other such f
 path. The fault has been in the fast path since v02.42 (Fast mode as well; Tekken 6 stays under 2,000 draws); v02.84
 put that path into every Atomic game.
 
-**v02.90** (built 2026-11-30, on both consoles, not yet run): **`fifo-fast-end`** (switch bit 48, on;
+**v02.90** (built 2026-11-30; verified on the console the same day, below): **`fifo-fast-end`** (switch bit 48, on;
 `/data/rpcs3/no-fifo-fast-end.txt` is v02.89's way) - the fast path puts the position past the packet's last
 argument before it stops for the flattener or a frame capture, and the trace counts the case (`rsx fifo: the
 flattener (or a frame capture) came on in the handler of a packet's last argument (0x.., command 0x.., argument 0x..):
 the fast path ends the packet before the normal path takes over - N times so far`). `fifo-fast-atomic` is on by
-default again; the base PS4 still has my `/data/rpcs3/no-fifo-fast-atomic.txt` until two starts of the path above
-with `opt fifo-fast-atomic on` have shown that line and no error.
+default again.
+
+**v02.90 on the console** (2026-11-30): two starts of the same path with `opt fifo-fast-atomic on`, 2.8 minutes in
+the game scene each. The case came five times - `rsx fifo: the flattener (or a frame capture) came on in the handler
+of a packet's last argument (0x166030, command 0x0004e944, argument 0x0)` once in the first start, and in the second
+`(0x1be030, ... argument 0x0)`, `(0x2f30, ... argument 0x1)` and on to `argument 0x1 ... 4 times so far` - **and no
+FIFO error in either**: buffer 1, which was the jump to offset 0, is stepped over. `/data/rpcs3/
+no-fifo-fast-atomic.txt` is gone from the base PS4 again (only the user's `db-xfloat-approximate-BCUS98119.txt` is
+there), so the Atomic fast path runs by default.
+
+Left alone in its first scene Grand Theft Auto IV does not stand still: the draws go between 885 and 3,326 a frame
+within three minutes, and after ~170 s the game puts up its 93-draw loading screen and starts the scene again. A
+frame rate "of the game scene" is the first minute's (1,500-2,300 draws), and starts differ by a tenth even there.
 
 **SPU Block Size Mega is the base PS4's default** (the user's decision, 2026-11-29): `cfg Core/SPU Block Size = Mega`
 and `cfg-save` at the game list. It holds for every game whose database entry or own config names no block size - of
