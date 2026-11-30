@@ -1878,11 +1878,29 @@ nearest caller (the stub pushes nothing), so `sched_yield` and `ioctl` name the 
 
 **Settings for one start** - `/data/rpcs3/test-settings.txt`, see docs/pgo.md ("Settings for one start").
 
+**Whether a wake-up wait is over** - the 41% of Sonic's wake-up waits that last the full 500 us (above) have a
+likely cause in how the wait decides it is over: `spu_thread::push_snr` loops while the SPU thread's wait flag is
+set and its PC is what it was. A thread that wakes, handles the signal and is
+back in the same channel read before the writer's `yield` returns shows the same flag and the same PC - the writer
+then waits out the limit for something that has happened. Each SPU thread now counts its returns from a wait
+(`g_ps4_spu_wake_seq`, a cache line per thread, counted in `spu_thread::wakeup_delay` - not in `get_ch_value`, the
+hottest function of the emulator's SPU side, which an edit costs its profile), and the `snr:` line says which it is:
+
+    snr: ... wake-up waits 7512 (217 us average, 3080 timed out - 2950 of those with the thread awake in between;
+         0 ended by its wake count) | mailbox: ...                                   (made-up numbers)
+
+The switch **`spu-wake-seq`** (new, starts off: `opt spu-wake-seq on`, or `/data/rpcs3/yes-spu-wake-seq.txt`) ends
+the wait when that count has moved since the write. That keeps what the wait is for - the PPU thread goes on once
+the SPU thread has woken - where the earlier test (`spu-snr-<title>.txt` "2000 1") simply stopped waiting. If
+instead the timed-out waits have the thread still asleep, the switch does nothing and the question becomes why a
+wake-up takes over 500 us. (A mailbox write's wait, `sys_spu_thread_write_spu_mb`, has the same loop and is left as
+it was: the mailbox read has no such counting point, and it was not what cost the time.)
+
 State on 2026-11-30: built as the test executable `causes` (profile-guided + ThinLTO, `~/rpcs3-build/build/
-rpcs3-t94`), not run on a console yet. The run that is owed, base PS4, about 15 minutes, no install:
+rpcs3-t94`), not run on a console yet. The run that is owed, base PS4, about 17 minutes, no install:
 
     python tools/push_exe.py 192.168.0.90 causes rpcs3-t94
-    python tools/ab_setting.py 192.168.0.90 2 sonic "Video/Multithreaded RSX = true" --exe causes --sample
+    python tools/ab_setting.py 192.168.0.90 2 sonic "Video/Multithreaded RSX = true" --exe causes --sample --opt spu-wake-seq
     python tools/samples_log.py out/samples-sonic-own-1.log --elf <oelf>/v02.93-causes.elf --threads rsx::thread \n        --callers flush_command_queue,ioctl,sync_dma_impl        (the test build's own symbols: push_exe.py saves them)
     python tools/push_exe.py 192.168.0.90 --remove causes
 
@@ -1896,4 +1914,6 @@ is a plain `memcpy` of texture data into a GPU-visible mirror that would not be 
 game's memory directly (RPCS3's "passthrough DMA", `VK_EXT_external_memory_host`, which the port filters out
 because the GNM winsys cannot import host memory); (3) whether Multithreaded RSX, which moves the copies and the
 queue submit to the offloader thread, helps a scene like Sonic's - it was +3.5% in Tekken 6, nothing in inFamous
-(draw-count bound) and -24% in Grand Theft Auto IV, which is why it is off by default on the PS4.
+(draw-count bound) and -24% in Grand Theft Auto IV, which is why it is off by default on the PS4. (4) whether the
+wake-up waits that time out are waits for a thread that had long woken, and what ending them at the wake-up gives
+(`--opt spu-wake-seq`: a live A/B in the scene, 80 s).

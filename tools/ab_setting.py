@@ -11,6 +11,9 @@ tools/ab_twin.py does, and the frame rate, the threads' busy shares and the trac
               one ignores the file; the script sees that in "info" and does not count the start.
   --sample    after each measurement: the sampler for 32 s, and the log (samples.log) fetched to
               out/samples-<scene>-<own|test>-<round>.log (tools/samples_log.py reads it)
+  --opt <name>  in the first start with the game's own settings, after the measurement: a live A/B of that
+              optimization switch in the scene (ps4hook.py's "ab": 20 s phases, on / off / off / on), the trace's
+              "snr:" lines of those phases, and the switch put back as it was
 
 Scenes: infamous, tekken, sonic (ab_twin.py). The order alternates per round. One start a side is not a result.
 At the end, whatever happened: the file is removed and the last game is quit (the app is left at its game list).
@@ -59,12 +62,33 @@ def fetch(ip, remote, local):
     return os.path.getsize(local)
 
 
+def live_opt(r, name, seconds=20, rounds=2):
+    """a live A/B of one optimization switch in the scene the game is in; the switch as it was afterwards"""
+    was = re.search(r"^\s+%s\s+(on|off)\b" % re.escape(name), r.cmd("opt"), re.M)
+    if not was:
+        print("  no switch '%s' in this executable" % name, flush=True)
+        return
+    print("  -- live A/B of %s (it was %s)" % (name, was.group(1)), flush=True)
+    try:
+        ps4hook.ab(r.h, name, seconds, rounds, 60.0)
+    finally:
+        r.cmd("opt %s %s" % (name, was.group(1)))  # (ab leaves it on)
+    lines = [l.strip() for l in r.cmd("trace 400").splitlines() if " snr:" in l or " opt: " + name in l]
+    for l in lines[-(4 * rounds * (seconds // 5) + 2 * rounds + 2):]:
+        print("    " + l[:330], flush=True)
+
+
 def main():
     args = sys.argv[1:]
     exe = "main"
     if "--exe" in args:
         i = args.index("--exe")
         exe = args[i + 1]
+        del args[i:i + 2]
+    opt = None
+    if "--opt" in args:
+        i = args.index("--opt")
+        opt = args[i + 1]
         del args[i:i + 2]
     sample = "--sample" in args
     args = [a for a in args if a != "--sample"]
@@ -107,6 +131,8 @@ def main():
                         lines = [l.strip() for l in tr.splitlines() if " " + key in l]
                         if lines:
                             print("  " + lines[-1][:700], flush=True)
+                    if opt and variant == "own" and rnd == 0:
+                        live_opt(r, opt)
                     if sample:
                         r.cmd("profiler on")
                         time.sleep(32)

@@ -6379,7 +6379,7 @@ index cc03c8e9a..4a5a64077 100644
  	static void dispatch(spu_thread&, void*, u8* rip);
  
 diff --git a/rpcs3/Emu/Cell/SPUThread.cpp b/rpcs3/Emu/Cell/SPUThread.cpp
-index 9c8064979..2e5adb352 100644
+index 9c8064979..954914bbc 100644
 --- a/rpcs3/Emu/Cell/SPUThread.cpp
 +++ b/rpcs3/Emu/Cell/SPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -6560,18 +6560,23 @@ index 9c8064979..2e5adb352 100644
  }
  
 +#ifdef __ORBIS__
-+extern atomic_t<u64> g_ps4_snr_stats[10]; // lv2/sys_spu.cpp
++extern atomic_t<u64> g_ps4_snr_stats[12]; // lv2/sys_spu.cpp
 +extern atomic_t<u32> g_ps4_snr_wake_us;
 +#endif
 +
  void spu_thread::push_snr(u32 number, u32 value)
  {
  	// Get channel
-@@ -2015,11 +2167,37 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -2015,11 +2167,59 @@ void spu_thread::push_snr(u32 number, u32 value)
  	});
  
  	// Check corresponding SNR register settings
 +	const u32 old_spu_pc = this->pc; 
++#ifdef __ORBIS__
++	// PS4 (v02.94): the thread's wake-ups so far, before the write (g_ps4_spu_wake_seq, SPUThread.h)
++	auto& ps4_wake_seq = g_ps4_spu_wake_seq[index % std::size(g_ps4_spu_wake_seq)].count;
++	const u32 ps4_wake_seq_before = ps4_wake_seq;
++#endif
  	auto push_state = channel->push(value, bitor_bit);
  
  	if (push_state.old_count < push_state.count)
@@ -6584,11 +6589,22 @@ index 9c8064979..2e5adb352 100644
 +#ifdef __ORBIS__
 +			const u64 wake_start = get_system_time();
 +			const u64 wake_limit = g_ps4_snr_wake_us;
++			// v02.94 "spu-wake-seq": the wait is over once the thread has woken since the write, whatever it does now
++			extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp
++			const bool ps4_by_seq = !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & 131072u);
 +#else
 +			constexpr u64 wake_limit = 500;
 +#endif
 +			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < wake_limit; current = get_system_time())
 +			{
++#ifdef __ORBIS__
++				if (ps4_by_seq && ps4_wake_seq != ps4_wake_seq_before)
++				{
++					g_ps4_snr_stats[11]++;
++					break;
++				}
++
++#endif
 +				std::this_thread::yield();
 +			}
 +#ifdef __ORBIS__
@@ -6599,13 +6615,19 @@ index 9c8064979..2e5adb352 100644
 +			if (waited >= wake_limit)
 +			{
 +				g_ps4_snr_stats[7]++;
++
++				// (v02.94) ... of which the thread had woken in the meantime
++				if (ps4_wake_seq != ps4_wake_seq_before)
++				{
++					g_ps4_snr_stats[10]++;
++				}
 +			}
 +#endif
 +		}
  	}
  	else if (!push_state.op_done)
  	{
-@@ -2035,6 +2213,10 @@ void spu_thread::push_snr(u32 number, u32 value)
+@@ -2035,6 +2235,10 @@ void spu_thread::push_snr(u32 number, u32 value)
  	{
  		ev.locks--;
  	});
@@ -6616,7 +6638,7 @@ index 9c8064979..2e5adb352 100644
  }
  
  void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
-@@ -3385,6 +3567,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
+@@ -3385,6 +3589,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
  
  bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  {
@@ -6626,7 +6648,7 @@ index 9c8064979..2e5adb352 100644
  	perf_meter<"PUTLLC-"_u64> perf0;
  	perf_meter<"PUTLLC+"_u64> perf1 = perf0;
  
-@@ -3410,10 +3595,16 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3410,10 +3617,16 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  		{
  			if (!g_cfg.core.spu_accurate_reservations && cmp_rdata(to_write, rdata))
  			{
@@ -6643,7 +6665,7 @@ index 9c8064979..2e5adb352 100644
  			return false;
  		}
  
-@@ -3421,6 +3612,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3421,6 +3634,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  		{
  			if (!g_cfg.core.spu_accurate_reservations)
  			{
@@ -6653,7 +6675,7 @@ index 9c8064979..2e5adb352 100644
  				raddr = 0;
  				return true;
  			}
-@@ -3429,10 +3623,16 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3429,10 +3645,16 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  			// For the comparison, load twice for atomicity
  			if (cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res == rtime && cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res.compare_and_swap_test(rtime, rtime + 128))
  			{
@@ -6670,7 +6692,7 @@ index 9c8064979..2e5adb352 100644
  			return false;
  		}
  
-@@ -3455,6 +3655,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3455,6 +3677,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  		if (!_ok)
  		{
  			// Already locked or updated: give up
@@ -6680,7 +6702,7 @@ index 9c8064979..2e5adb352 100644
  			return false;
  		}
  
-@@ -3464,6 +3667,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3464,6 +3689,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  			{
  				mov_rdata(*vm::_ptr<spu_rdata_t>(addr), to_write);
  				res += 64;
@@ -6690,16 +6712,16 @@ index 9c8064979..2e5adb352 100644
  				return true;
  			}
  		}
-@@ -3480,9 +3686,38 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
+@@ -3480,9 +3708,38 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
  				vm::range_lock<128>(range_lock, addr, 128);
  				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
  				range_lock->release(0);
 +#ifdef __ORBIS__
 +				ps4_putllc_count(ok ? 3 : 6);
 +#endif
-+				return ok;
-+			}
-+
+ 				return ok;
+ 			}
+ 
 +#ifdef __ORBIS__
 +			// PS4 (rpcs3, v02.55, "spu-putllc-light", bit 1073741824; on by default from v02.56): several 16-byte parts changed and
 +			// reservations not accurate - the line written under this thread's range lock while the reservation's unique lock
@@ -6720,16 +6742,16 @@ index 9c8064979..2e5adb352 100644
 +				const bool ok = ps4_putllc_parts(super_data, rdata, to_write);
 +				range_lock->release(0);
 +				ps4_putllc_count(ok ? (diff16_pos != umax ? 3 : 5) : 6);
- 				return ok;
- 			}
- 
++				return ok;
++			}
++
 +			ps4_putllc_count(4);
 +#endif
 +
  			// Full lock (heavyweight)
  			// TODO: vm::check_addr
  			vm::writer_lock lock(addr, range_lock);
-@@ -3667,6 +3902,23 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
+@@ -3667,6 +3924,23 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
  			mov_rdata(sdata, *static_cast<const spu_rdata_t*>(to_write));
  			vm::reservation_acquire(addr) += 32;
  		}
@@ -6753,7 +6775,7 @@ index 9c8064979..2e5adb352 100644
  		else if (cpu->state & cpu_flag::pause)
  		{
  			result = 0;
-@@ -4326,7 +4578,16 @@ bool spu_thread::process_mfc_cmd()
+@@ -4326,7 +4600,16 @@ bool spu_thread::process_mfc_cmd()
  						if ([&]() -> bool
  						{
  							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
@@ -6771,7 +6793,7 @@ index 9c8064979..2e5adb352 100644
  							{
  								// Seemingly not
  								getllar_busy_waiting_switch = umax;
-@@ -4743,6 +5004,12 @@ bool spu_thread::process_mfc_cmd()
+@@ -4743,6 +5026,12 @@ bool spu_thread::process_mfc_cmd()
  
  		if (do_putllc(ch_mfc_cmd))
  		{
@@ -6784,7 +6806,7 @@ index 9c8064979..2e5adb352 100644
  			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
  
  			if (is_spurs_task_wait)
-@@ -5833,7 +6100,18 @@ s64 spu_thread::get_ch_value(u32 ch)
+@@ -5833,7 +6122,18 @@ s64 spu_thread::get_ch_value(u32 ch)
  				{
  					if (u32 work_count = g_spu_work_count)
  					{
@@ -6803,8 +6825,21 @@ index 9c8064979..2e5adb352 100644
  
  						if (work_count > true_free)
  						{
+@@ -7186,6 +7486,12 @@ bool spu_thread::try_load_debug_capture()
+ 
+ void spu_thread::wakeup_delay(u32 div) const
+ {
++#ifdef __ORBIS__
++	// PS4 (v02.94): the thread is out of a wait (a channel read's, an event's) - what the writer of a signal
++	// waits for (g_ps4_spu_wake_seq, SPUThread.h). Here and not in get_ch_value: that function is the hottest
++	// of the emulator's SPU side, and an edit costs it its profile until the next training run
++	g_ps4_spu_wake_seq[index % std::size(g_ps4_spu_wake_seq)].count++;
++#endif
+ 	if (g_cfg.core.spu_wakeup_delay_mask & (1u << index))
+ 		thread_ctrl::wait_for_accurate(utils::aligned_div(+g_cfg.core.spu_wakeup_delay, div));
+ }
 diff --git a/rpcs3/Emu/Cell/SPUThread.h b/rpcs3/Emu/Cell/SPUThread.h
-index b1f701743..62e2931f5 100644
+index b1f701743..40b01e150 100644
 --- a/rpcs3/Emu/Cell/SPUThread.h
 +++ b/rpcs3/Emu/Cell/SPUThread.h
 @@ -275,7 +275,7 @@ public:
@@ -6816,6 +6851,26 @@ index b1f701743..62e2931f5 100644
  		}
  	}
  
+@@ -631,6 +631,19 @@ enum class spu_debugger_mode : u32
+ 
+ enum class spu_block_hash : u64 {};
+ 
++#ifdef __ORBIS__
++// PS4 (rpcs3, v02.94): how often each SPU thread has come out of a channel wait, by spu_thread::index (a cache
++// line each; lv2/sys_spu.cpp). The writers of a signal or a mailbox value wait for the thread to wake
++// (spu_thread::push_snr, sys_spu_thread_write_spu_mb) and tell it by the thread's wait flag and PC - which are
++// what they were once the thread has woken, done its work and gone back to the same wait.
++struct alignas(64) ps4_spu_wake_seq_t
++{
++	atomic_t<u32> count{0};
++};
++
++extern ps4_spu_wake_seq_t g_ps4_spu_wake_seq[64];
++#endif
++
+ class spu_thread : public cpu_thread
+ {
+ public:
 diff --git a/rpcs3/Emu/Cell/lv2/lv2.cpp b/rpcs3/Emu/Cell/lv2/lv2.cpp
 index 0308fb5d1..899a67858 100644
 --- a/rpcs3/Emu/Cell/lv2/lv2.cpp
@@ -7539,7 +7594,7 @@ index 58015352f..034271f3a 100644
  #error "Implement"
  #endif
 diff --git a/rpcs3/Emu/Cell/lv2/sys_spu.cpp b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
-index 62d986e05..623a7a502 100644
+index 62d986e05..3b00fafef 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_spu.cpp
 +++ b/rpcs3/Emu/Cell/lv2/sys_spu.cpp
 @@ -1,7 +1,9 @@
@@ -7552,7 +7607,7 @@ index 62d986e05..623a7a502 100644
  #include "Emu/IdManager.h"
  #include "Crypto/unself.h"
  #include "Crypto/unedat.h"
-@@ -24,6 +26,66 @@
+@@ -24,6 +26,70 @@
  
  LOG_CHANNEL(sys_spu);
  
@@ -7560,8 +7615,12 @@ index 62d986e05..623a7a502 100644
 +// PS4 (rpcs3): signal notification (SNR) and mailbox writes for the perf monitor's "snr:" line
 +// (ps4_main.cpp): 0 writes, 1 writes to a full channel (the unread value overwritten or merged),
 +// 2 flow waits, 3 their us, 4 flow waits that timed out, 5 wake-up waits (SPUThread.cpp push_snr),
-+// 6 their us, 7 wake-up waits that timed out, 8 mailbox writes, 9 their wake-up wait us
-+atomic_t<u64> g_ps4_snr_stats[10]{};
++// 6 their us, 7 wake-up waits that timed out, 8 mailbox writes, 9 their wake-up wait us,
++// 10 timed-out wake-up waits in which the thread had woken (v02.94), 11 wake-up waits ended by the thread's wake count
++atomic_t<u64> g_ps4_snr_stats[12]{};
++
++// v02.94: each SPU thread's wake-ups from waits (SPUThread.h; counted in spu_thread::wakeup_delay)
++ps4_spu_wake_seq_t g_ps4_spu_wake_seq[64];
 +
 +// Sonic the Hedgehog writes several values in a row to an SPU's SNR, which holds one: a real SPU reads
 +// each before the next arrives, the emulated one (slower on the PS4's cores) can still be busy with the
@@ -7619,7 +7678,7 @@ index 62d986e05..623a7a502 100644
  template <>
  void fmt_class_string<spu_group_status>::format(std::string& out, u64 arg)
  {
-@@ -1242,6 +1304,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
+@@ -1242,6 +1308,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
  	group->running = max_threads;
  	group->set_terminate = false;
  
@@ -7630,7 +7689,7 @@ index 62d986e05..623a7a502 100644
  	for (auto& thread : group->threads)
  	{
  		if (thread)
-@@ -1261,6 +1327,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
+@@ -1261,6 +1331,10 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
  		}
  	}
  
@@ -7641,7 +7700,7 @@ index 62d986e05..623a7a502 100644
  	// Because SPU_THREAD_GROUP_STATUS_READY is not possible, run event is delivered immediately
  	// TODO: check data2 and data3
  	group->send_run_event(id, 0, 0);
-@@ -1702,6 +1772,10 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
+@@ -1702,6 +1776,10 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
  	}
  	while (false);
  
@@ -7652,7 +7711,7 @@ index 62d986e05..623a7a502 100644
  	ppu.check_state();
  
  	if (!cause)
-@@ -1950,8 +2024,10 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
+@@ -1950,8 +2028,10 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
  	}
  
  	spu_channel_op_state state{};
@@ -7663,7 +7722,7 @@ index 62d986e05..623a7a502 100644
  
  		state = thread->ch_in_mbox.push(value, true);
  	}
-@@ -1965,7 +2041,28 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
+@@ -1965,7 +2045,28 @@ error_code sys_spu_thread_write_spu_mb(ppu_thread& ppu, u32 id, u32 value)
  	if (state.notify)
  	{
  		thread->ch_in_mbox.notify();
@@ -7692,7 +7751,7 @@ index 62d986e05..623a7a502 100644
  
  	return CELL_OK;
  }
-@@ -2030,6 +2127,43 @@ error_code sys_spu_thread_write_snr(ppu_thread& ppu, u32 id, u32 number, u32 val
+@@ -2030,6 +2131,43 @@ error_code sys_spu_thread_write_snr(ppu_thread& ppu, u32 id, u32 number, u32 val
  		return CELL_ESRCH;
  	}
  
@@ -21141,10 +21200,10 @@ index 000000000..162f32622
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..26af61d9e
+index 000000000..6a964955d
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3678 @@
+@@ -0,0 +1,3679 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21226,7 +21285,7 @@ index 000000000..26af61d9e
 +
 +LOG_CHANNEL(sys_log, "SYS");
 +
-+extern atomic_t<u64> g_ps4_snr_stats[10]; // Emu/Cell/lv2/sys_spu.cpp: SPU signal/mailbox writes
++extern atomic_t<u64> g_ps4_snr_stats[12]; // Emu/Cell/lv2/sys_spu.cpp: SPU signal/mailbox writes
 +extern std::atomic<u64> g_ps4_fg_stats[5];  // ps4_vulkan.cpp: frame generation
 +extern std::atomic<u32> g_ps4_fg_on;
 +extern atomic_t<u64> g_ps4_vram_used; // Emu/RSX/VK/VKPresent.cpp: video memory the VMM has allocated
@@ -21777,6 +21836,7 @@ index 000000000..26af61d9e
 +	{"fifo-fast-ring", 4398046511104ull, "RSX FIFO fast path where the position is not before the PUT value read (command lists reached by JUMP): compared with PUT itself, as inside a subroutine and as the normal path does, instead of every packet going the normal way. Needs fifo-fast-call; the fast path itself only runs with RSX FIFO Fetch Accuracy: Fast (RSXFIFO.cpp)"},
 +	{"fifo-fast-atomic", 8796093022208ull, "RSX FIFO fast path with RSX FIFO Fetch Accuracy: Atomic (the default): packets that lie whole in the copy the atomic fetch makes are taken straight from it; the fetch is called as the normal path calls it. inFamous +2.4%, Tekken 6 +1.5 to +2.5% with Atomic; on by default from v02.84 (it started off in v02.88 and v02.89, while the fault that fifo-fast-end mends was looked for) (RSXFIFO.cpp)"},
 +	{"fifo-fast-end", 281474976710656ull, "RSX FIFO fast path: when a handler turns the FIFO flattener on or starts a frame capture at a packet's last argument, the position is put past that argument before the normal path takes over. Off = v02.42 to v02.89: it stayed on the argument and the next read took it for a command - Grand Theft Auto IV's flip (one argument, the display buffer) ends a frame of more than 2,000 draws, the flattener comes on, and buffer 1 was read as a jump to offset 0 (RET found without corresponding CALL, Dead FIFO commands queue state). The trace counts the case: \"rsx fifo: the flattener (or a frame capture) came on ...\" (RSXFIFO.cpp)"},
++	{"spu-wake-seq", 562949953421312ull, "after a signal (SNR) write that wakes an SPU thread, the wait for that thread ends as soon as it has woken (each SPU thread counts its wake-ups): by its wait flag and PC alone a thread that woke, worked and went back to the same wait looks as if it never woke, and the writer waited the full 500 us - 41% of Sonic the Hedgehog's 1,500 such waits a second on v02.93, 29% of its main thread (SPUThread.cpp push_snr and wakeup_delay; a mailbox write's wait is as it was)"},
 +	{"fifo-arg-wait", 140737488355328ull, "RSX FIFO, RSX FIFO Fetch Accuracy: Atomic (the default): a packet whose first argument is not written yet (the game's PUT right after its header) waits for it with the position and the register one step before it, as the reader's next step expects. Off = upstream: the argument is skipped and one word too many is taken, after which arguments are read as commands (Grand Theft Auto IV: \"RET found without corresponding CALL\" and \"Dead FIFO commands queue state\" every ten minutes or so on v02.84-v02.86). The trace counts it: \"rsx fifo: PUT right after a packet's header\" (RSXFIFO.cpp)"},
 +	{"jit-free-objects", 70368744177664ull, "the file image of an object the JIT loaded from a cache (a game's PPU modules, stored SPU programs) is freed once it is linked: MCJIT keeps every image for the life of its engine though its sections were copied out at load - hundreds of MiB of heap in a game with much code (Sonic the Hedgehog ~470 MiB, Tekken 6 ~180 MiB). On from v02.86 (v02.85 with the yes- file: Sonic the Hedgehog got through the scene it died in with 382 MiB of direct memory left; Tekken 6 433 against 616 MiB of heap) (Utilities/JITLLVM.cpp)"},
 +	{"spu-obj-early", 35184372088832ull, "spu-obj-cache finds a program's stored object before LLVM's passes run, by the hash of the IR as translated (and of this build and its passes); which IR that becomes in the passes is remembered in spu-obj-<block size>-ps4-v1.alias. No passes, no verification and no second hash for a program whose object is on disk: they were most of what a start with every object on disk still took (Tekken 6, v02.81: 26 s of 45 s thread time) (Emu/Cell/SPUHLE.cpp, Utilities/JITLLVM.cpp, SPULLVMRecompiler.cpp)"},
@@ -24108,17 +24168,17 @@ index 000000000..26af61d9e
 +
 +				// SPU signal notification and mailbox writes (sys_spu.cpp)
 +				{
-+					u64 v[10];
++					u64 v[12];
 +
-+					for (int i = 0; i < 10; i++)
++					for (int i = 0; i < 12; i++)
 +					{
 +						v[i] = g_ps4_snr_stats[i].exchange(0);
 +					}
 +
 +					if (v[0] || v[8])
 +					{
-+						ps4_trace("snr: %.0f writes/s, %llu to a full channel, flow waits %llu (%.0f us average, %llu timed out), wake-up waits %llu (%.0f us average, %llu timed out) | mailbox: %.0f writes/s, wake-up wait %.0f us average",
-+							v[0] / secs, v[1], v[2], v[2] ? static_cast<double>(v[3]) / v[2] : 0., v[4], v[5], v[5] ? static_cast<double>(v[6]) / v[5] : 0., v[7],
++						ps4_trace("snr: %.0f writes/s, %llu to a full channel, flow waits %llu (%.0f us average, %llu timed out), wake-up waits %llu (%.0f us average, %llu timed out - %llu of those with the thread awake in between; %llu ended by its wake count) | mailbox: %.0f writes/s, wake-up wait %.0f us average",
++							v[0] / secs, v[1], v[2], v[2] ? static_cast<double>(v[3]) / v[2] : 0., v[4], v[5], v[5] ? static_cast<double>(v[6]) / v[5] : 0., v[7], v[10], v[11],
 +							v[8] / secs, v[8] ? static_cast<double>(v[9]) / v[8] : 0.);
 +					}
 +				}
@@ -24558,7 +24618,7 @@ index 000000000..26af61d9e
 +		// (v02.88 and v02.89: fifo-fast-atomic started off again - Grand Theft Auto IV's dead FIFO came with it. The
 +		// fault was the fast path's own, in either mode, since v02.42; v02.90's fifo-fast-end puts it right, and the
 +		// path for Atomic is on by default again)
-+		if (std::string_view(opt.name) == "(none at present)" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
++		if (std::string_view(opt.name) == "spu-wake-seq" && !fs::is_file(ps4::c_data_root + "/yes-" + opt.name + ".txt"))
 +		{
 +			s_ps4_opt_user_off |= opt.bit;
 +			ps4_trace("opt: %s off (new, starts off: yes-%s.txt or \"opt %s on\" switches it on)", opt.name, opt.name, opt.name);
