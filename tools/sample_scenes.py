@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ps4hook
 from pgo_train import Lost, Run, tekken_to_offline_menu
 
-SECONDS = 15
+SECONDS = int(os.environ.get("SAMPLE_SECONDS", "15"))  # the sampler's own log gets a window every 10 s
 
 
 def sample(r, label):
