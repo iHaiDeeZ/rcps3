@@ -1737,3 +1737,58 @@ the limit. The table and the build recipe are in [pgo.md](pgo.md). The normal bu
 now, and **v02.93 is that build**: its executable ran Sonic's scene from `/data` first (38.52 fps, `info`: `build
 profile-guided+lto`), then it was packaged and put on both consoles in place of v02.92's package. Against the plain
 build of the same morning, measured hours apart: Sonic's scene 27.8 -> 38.5 fps, Tekken 6's fight 38.3 -> 43.3.
+
+## Where the time goes on v02.93, and what a "system library" sample is (base PS4, 2026-11-30)
+
+v02.93 (profile-guided, ThinLTO) installed; `tools/sample_scenes.py` plays each game into its scene and samples
+every thread for 15 s (the sampler itself costs frames: Sonic 35 instead of 38.5 fps while it runs).
+
+**System library samples have names now.** The app runs with `libkernel_sys.sprx` (not `libkernel.sprx`: their
+stubs sit at different offsets), loaded at 0x800000000, and a thread that is in the kernel is sampled at its system
+call stub. `tools/libkernel_stubs.py <decrypted libkernel_sys.sprx>` lists the stubs and writes the table
+`ps4hook.py top` reads; a decrypted copy comes from the console's own FTP server (`DECRYPT` is a toggle that stays
+on across sessions - switch it off again; Sony's file stays out of the repository). What the usual addresses are:
+
+| sample | system call | what the thread is doing |
+|---|---|---|
+| 0x800001740 | `sched_yield` | spinning: it yields in a loop and counts as busy |
+| 0x800001860 | `kevent` | asleep on the high-resolution timer (the port's precise sleep) or waiting for an event |
+| 0x800001d00, 0x800003710 | `_umtx_op` | blocked on a lock, a condition or an atomic wait |
+| 0x800000ac0 | `ioctl` | in the GPU driver |
+| 0x800000be0 | `mprotect` | changing page protection |
+| 0x8000035e0 | `sigprocmask` | |
+
+**The game's main thread** (the busiest thread in every scene since v02.92):
+
+| scene | busy | recompiled PPU code | the emulator's own code | in system calls |
+|---|---|---|---|---|
+| Sonic the Hedgehog, 3D scene | 90% | 60.4% | 2.7% | 36.9%: `sched_yield` 29.4%, `_umtx_op` 7.2% |
+| inFamous, title | 75% | 82.6% | 0.9% | 16.6%: `kevent` 15.7% |
+| Tekken 6, Offline Mode menu | 88% | 86.4% | 4.0% | 9.5%: `kevent` 7.5% |
+| Tekken 6, Practice fight | 81% | 83.3% | 2.8% | 14.0%: `kevent` 8.3%, `_umtx_op` 5.5% |
+
+- **The emulator's own code is 1-4% of the main thread.** System calls, lv2 objects and hand-offs are not where
+  its time goes: it is the recompiled game code. What is left to gain on this thread is in the PPU translator
+  ([ppc-ideas.md](ppc-ideas.md)), not around it.
+- **inFamous' title is a loop of the game's own**: 60% of the main thread's samples lie in 150 bytes of PPU code
+  (0x0041cf98-0x0041d02c, with 0x0041fbd0/0x0041fbe0), next to six SPU threads at 66-72%.
+- **Sonic's main thread spins for 29% of its time in `sched_yield`.** Its busy share overstates its work by that
+  much; who yields is not known (the sample is the stub; `Sleep Timers Accuracy` is As Host, so it is not the timed
+  wait's yield loop in `lv2_obj::wait_timeout`). The sampler would have to keep the caller.
+
+**The RSX thread** is the limit in Sonic only:
+
+| scene | busy | idle (`kevent`) | on top |
+|---|---|---|---|
+| Sonic the Hedgehog, 3D scene | 88% | - | `memcpy` 20.0%, `run_FIFO` 15.5%, `ioctl` 8.0%, `emit_geometry` 5.9%, `load_texture_env` 4.4%, `_umtx_op` 3.9% |
+| inFamous, title | 59% | 28.4% | `run_FIFO` 11.0%, `emit_geometry` 9.1% |
+| Tekken 6, Offline Mode menu | 67% | 30.6% | `run_FIFO` 15.7% |
+| Tekken 6, Practice fight | 74% | 17.6% | `run_FIFO` 18.4%, `memcpy` 7.9% |
+
+In inFamous and Tekken 6 it now waits for the game. In Sonic a fifth of it is memory copies (the port's own SSE2
+`memcpy`, 32 bytes a turn: the amount, not the routine) and 8% is the GPU driver's `ioctl` - whose copies and whose
+calls is again the caller's question.
+
+Tekken 6 by the clock no longer finds its menus reliably, and the draw counts the Pro showed are not the base PS4's
+(main menu 587-608 draws here, 680-780 there): `tekken_to_offline_menu` in `tools/pgo_train.py` goes by "over 580
+after the dialog" and by the change to the Offline Mode menu's count.

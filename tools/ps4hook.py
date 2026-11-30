@@ -173,6 +173,44 @@ def parse_samples(text):
     return threads
 
 
+_SYSCALLS = None
+# what a thread in the kernel is doing there, by the system call its sample names (tools/libkernel_stubs.py)
+SYSCALL_GROUPS = {
+    "sched_yield": "yielding in a loop (spinning, not waiting)",
+    "kevent": "waiting (blocked in the kernel)", "_umtx_op": "waiting (blocked in the kernel)",
+    "nanosleep": "waiting (blocked in the kernel)", "osem_wait": "waiting (blocked in the kernel)",
+    "evf_wait": "waiting (blocked in the kernel)", "select": "waiting (blocked in the kernel)",
+    "poll": "waiting (blocked in the kernel)", "sigwait": "waiting (blocked in the kernel)",
+    "ioctl": "device calls (ioctl: the GPU driver)",
+    "mprotect": "page protection / mapping", "mtypeprotect": "page protection / mapping",
+    "mmap": "page protection / mapping", "munmap": "page protection / mapping", "batch_map": "page protection / mapping",
+    "read": "file access", "write": "file access", "pread": "file access", "pwrite": "file access",
+    "open": "file access", "close": "file access", "lseek": "file access", "fstat": "file access", "stat": "file access",
+}
+
+
+def syscall_name(value):
+    """a system library sample ("0x800001740") -> (name, group). libkernel_sys is loaded at 0x800000000; without
+    the table of its stubs (tools/libkernel_stubs.py makes it from a decrypted copy) the address stays as it is."""
+    global _SYSCALLS
+    if _SYSCALLS is None:
+        _SYSCALLS = {}
+        table = os.path.join(os.path.expanduser("~"), ".cache", "ps4hook-rpcs3", "libkernel-stubs.txt")
+        if os.path.exists(table):
+            for line in open(table):
+                p = line.split()
+                if len(p) == 3:
+                    _SYSCALLS[int(p[0], 16)] = p[2]
+    try:
+        a = int(value.split()[0], 16)
+    except ValueError:
+        a = -1
+    name = _SYSCALLS.get(a - 0x800000000) if 0x800000000 <= a < 0x800100000 else None
+    if name:
+        return "[system call] " + name, SYSCALL_GROUPS.get(name, "system calls (other)")
+    return "[system library] " + value, "system libraries (waiting, or code of theirs)"
+
+
 def info_dict(hook):
     return dict(l.split(" ", 1) for l in hook.cmd("info").splitlines() if " " in l)
 
@@ -205,8 +243,9 @@ def top(hook, which, elf=None, lines=25, quiet=False, wait=True):
                 groups["recompiled game code (PPU)" if value.startswith("ppu") else
                        "recompiled game code (SPU)" if value.startswith("spu") else "recompiled helpers"] += count
             else:
-                funcs["[system library] " + value] += count
-                groups["system libraries (mostly waiting)"] += count
+                name, grp = syscall_name(value)
+                funcs[name] += count
+                groups[grp] += count
         report[tname] = (total, funcs, groups)
         if quiet:
             continue

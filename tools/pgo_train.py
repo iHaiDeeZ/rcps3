@@ -170,7 +170,8 @@ def tekken_to_offline_menu(r):
     t0 = time.time(); pressed = 0
     while True:
         up, fps, draws, thr = r.report()
-        if 680 <= draws <= 780:
+        # loaded: 680-780 draws on the Pro, 608 on the base PS4 (other save data); everything before it is under 300
+        if draws >= 580:
             print("  the main menu at %.0f s (%.1f fps, %d draws)" % (up, fps, draws), flush=True)
             break
         if time.time() - t0 > 120:
@@ -181,9 +182,18 @@ def tekken_to_offline_menu(r):
         elif draws <= 205 and time.time() - pressed > 12:
             r.press("cross")      # the dialog: confirm it (once in 12 s: a press during NOW LOADING is lost anyway)
             pressed = time.time()
+    main = draws
     time.sleep(1.5)
     r.press("down", 0.6); r.press("cross", 9)
-    return r.until(520, 660, 45, "the Offline Mode menu")
+    # the Offline Mode menu: 560-640 draws, and not the main menu's count (596 against 608 on the base PS4)
+    t0 = time.time()
+    while time.time() - t0 < 45:
+        up, fps, draws, thr = r.report()
+        if 520 <= draws <= 660 and abs(draws - main) >= 6:
+            print("  the Offline Mode menu at %.0f s (%.1f fps, %d draws)" % (up, fps, draws), flush=True)
+            return True
+    print("  the Offline Mode menu: not reached (%d draws, %.1f fps at %.0f s)" % (draws, fps, up), flush=True)
+    return False
 
 
 def scene_tekken(r):
