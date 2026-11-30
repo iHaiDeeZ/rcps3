@@ -162,6 +162,29 @@ uploaded, not installed - with v02.92 or later installed:
 - From Git Bash a console path as a bare argument is rewritten (`/data/...` becomes `C:/Program Files/Git/data/...`):
   give `--exe` a name, not a path, or set `MSYS_NO_PATHCONV=1`.
 
+### Settings for one start (v02.94)
+
+Some settings only take effect at a game's start (Multithreaded RSX, the SPU block size, the PPU and SPU decoders),
+and a game may have a custom config that is the user's. From v02.94 a start can carry settings of its own without
+any config file being touched:
+
+    /data/rpcs3/test-settings.txt        Video/Multithreaded RSX = true
+                                         Core/SPU Block Size = Mega          (paths as in config.yml, "#" comments)
+
+The next game start reads the file and **deletes it**, applies the lines on top of the game's own settings (global
+config, custom config or database entry) and says so in the trace (`test settings: Video/Multithreaded RSX = true
+for this start (the game's own: false)`) and in the hook's `info` (`test settings ...`). While that game runs
+nothing saves settings - the home menu's changes of that run are not written - and when it stops the settings are
+the game's own again. A file left behind by a script that died can only reach the one next start.
+
+    python tools/ab_setting.py 192.168.0.90 2 sonic "Video/Multithreaded RSX = true" --exe causes --sample
+
+starts the game in turn with its own settings and with the given ones (same executable both times), plays it into
+the scene as `ab_twin.py` does and prints the frame rate, the threads' busy shares and the trace's submit lines;
+`--sample` also runs the sampler for 32 s per start and fetches its log. It ends by removing the file and quitting
+the game. The executable has to be v02.94 or newer (an older one ignores the file - the script sees it in `info`
+and does not count the start).
+
 ## What it is worth (v02.92, base PS4, 2026-11-30)
 
 Plain twin against the profile-guided build, two rounds each (the starts, the threads and what was not measured:

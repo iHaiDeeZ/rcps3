@@ -1827,8 +1827,10 @@ and the thread's PC, which are then what they were).
 for the recorder thread (`ps4_vkt::wait_seq`). The trace counts 50-90 submits a second at 0.35-1 ms each in that
 scene, at 38 frames a second.
 
-**The copies** are named only in part: `vk::sync_dma_impl<true>` (the mirror of guest memory that vertex buffers
-are read from) is 12.6% of the RSX thread's samples inside system calls and copy routines in Tekken 6's fight and
+**The copies** are named only in part: `vk::sync_dma_impl<true>` (`vk::load_dma`: guest memory copied into the
+GPU-visible mirror that texture uploads, blit transfers and de-tiling read from - `VKTexture.cpp`,
+`VKTextureCache.cpp`; not vertex data, as this line said at first) is 12.6% of the RSX thread's samples inside
+system calls and copy routines in Tekken 6's fight and
 4.6% in Sonic, `emit_geometry` and `load_program_env` a few percent - but `memcpy` is 20% of Sonic's RSX thread and
 the log shows a tenth of that. `reportWaits` prints the 20 most frequent chains of four addresses, and a copy's
 chain differs in its stale tail from the next one's: the sampler has to group by the caller alone. (That is a change
@@ -1836,3 +1838,59 @@ to `port/ps4_sampler.cpp`, run as a test build.)
 
 **Tekken 6's fight**: the RSX thread's samples inside system calls are 58% its own idle wait in `run_FIFO`; the
 main thread's are `sys_timer_usleep`-like sleeps (55%) and `sys_event_queue_receive` (26%).
+
+## Who asks for a submit, whole call chains, settings for one start (v02.94's diagnostics)
+
+Three things the v02.93 sampling could not answer, built into the source after v02.93 (emulator tree: `rpcs3/ps4/
+ps4_submit_cause.h`, `VKGSRender.cpp`, `VKPresent.cpp`, `System.cpp`, `ps4_main.cpp`, `ps4_hook.cpp`; here:
+`port/ps4_sampler.cpp`, `tools/samples_log.py`, `tools/ab_setting.py`).
+
+**Why the RSX thread submits its command buffer** - two trace lines every 5 s, also in the hook's `status`:
+
+    submit causes: 71.2/s = frame end 38.1, requests 30.9, RSX thread's own faults 0.0, zcull hints 0.0, zcull reads 0.0,
+                   downloads before a target change 2.2, downloads after a blit 0.0, labels 0.0, hard syncs 0.0, other 0.0
+    flush requests: read faults 30.9/s, write faults 0.0, conditional-render hints 0.0, offloader faults 0.0 |
+                   the faulting threads waited 41.3 ms/s | render target 0xc0a00000+0x384000 1280x720 format 0x85:
+                   154 reads, 0 writes, last at 0xc0a01000 by PPU[0x1000000] main_thread | ...
+    (made-up numbers: the lines' shape)
+
+- `submit causes:` counts `VKGSRender::close_and_submit_command_buffer` by who called it: the frame's own submit, a
+  request served in `do_local_task`, the conditional-render / ZCULL paths, the two "a download is queued in this
+  command buffer" flushes, label releases, hard syncs. The `submits:` line above it counts every `vkQueueSubmit`
+  (the secondary command buffers of downloads too).
+- `flush requests:` says who posts the requests: another thread's fault on memory whose contents are still on the
+  GPU (a section of the texture cache that has to be written back first - the faulting thread then waits for the RSX
+  thread's submit, records the download in a second command buffer, submits that and waits for the GPU), or the
+  conditional-render hint. Per section, the four busiest: its kind (render target, blit target, ...), range, size and
+  format, how often it was read and written, the last address and the thread that faulted. `waited` is the time
+  those threads spent in it.
+
+**Whole call chains** - the sampler's log gets `fold` lines for the thread that keeps call chains (the RSX thread from
+a game's start; `profiler chains <thread>` hands them to another, e.g. `profiler chains main_thread`):
+
+      412 fold elf 0xf98780 0x139b85f 0x1833ea9 0x139b9ba ...      count, the sample's bucket, six callers
+
+`tools/samples_log.py <log>` prints from them the copy routines by caller (the whole 20%, not the tenth the `wait`
+lines showed), and for any function `--callers flush_command_queue,ioctl,sync_dma_impl`: how much of the thread is
+under it, through whom it is reached, and where the time under it goes. A caller counts only where a CALL ends
+right before the address. Inside a system library's call stub the word at the stack pointer is taken as the
+nearest caller (the stub pushes nothing), so `sched_yield` and `ioctl` name the emulator function that called them.
+
+**Settings for one start** - `/data/rpcs3/test-settings.txt`, see docs/pgo.md ("Settings for one start").
+
+State on 2026-11-30: built as the test executable `causes` (profile-guided + ThinLTO, `~/rpcs3-build/build/
+rpcs3-t94`), not run on a console yet. The run that is owed, base PS4, about 15 minutes, no install:
+
+    python tools/push_exe.py 192.168.0.90 causes rpcs3-t94
+    python tools/ab_setting.py 192.168.0.90 2 sonic "Video/Multithreaded RSX = true" --exe causes --sample
+    python tools/samples_log.py out/samples-sonic-own-1.log --threads rsx::thread --callers flush_command_queue,ioctl,sync_dma_impl
+    python tools/push_exe.py 192.168.0.90 --remove causes
+
+What it is to decide: (1) what Sonic's requested submits are for (9.4% of its RSX thread) - a memory read the game
+does every frame, or the conditional-render hint - and whether they can be served without a submit each; (2) whose
+the copies are: vertex data (`emit_geometry`), transform constants (`load_program_env`) or `vk::load_dma` - the last
+is a plain `memcpy` of texture data into a GPU-visible mirror that would not be needed at all if the GPU read the
+game's memory directly (RPCS3's "passthrough DMA", `VK_EXT_external_memory_host`, which the port filters out
+because the GNM winsys cannot import host memory); (3) whether Multithreaded RSX, which moves the copies and the
+queue submit to the offloader thread, helps a scene like Sonic's - it was +3.5% in Tekken 6, nothing in inFamous
+(draw-count bound) and -24% in Grand Theft Auto IV, which is why it is off by default on the PS4.

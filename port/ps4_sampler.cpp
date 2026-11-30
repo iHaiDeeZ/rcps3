@@ -65,6 +65,13 @@ constexpr uint32_t kRing = 4096;
 // too ("  P% incl 0x..." lines: share of samples with that return address on the stack)
 constexpr int kRbpIndex = 9;  // FreeBSD mcontext: onstack, rdi, rsi, rdx, rcx, r8, r9, rax, rbx, rbp
 constexpr int kInclDepth = 16;
+// rpcs3 (v02.94): the same chains kept whole - "  N fold <kind> <leaf> <caller> <its caller> ..." lines (N
+// samples; the leaf as in the lines above, callers as return addresses relative to .text, nearest first).
+// The "incl" lines say how much time is under a function, not through whom it got there: memcpy was 20% of
+// the graphics thread in Sonic the Hedgehog (v02.93) with a tenth of it attributed, because the "wait" lines
+// keep exact four-address chains of raw stack words and print the top 20
+constexpr int kFoldDepth = 6;
+constexpr int kMaxFoldLines = 6000;
 
 struct ThreadSamples {
     std::atomic<pthread_t> thread{};
@@ -87,6 +94,8 @@ std::atomic<int> g_thread_count{0};
 // the inclusive-profile thread and its samples' call chains (return addresses relative to .text)
 std::atomic<ThreadSamples*> g_incl_owner{nullptr};
 uint64_t g_incl[kMaxSamples][kInclDepth];
+// the owner changed (ps4_sampler_chain_thread): the window it is in still holds the previous thread's chains
+std::atomic<bool> g_incl_skip{false};
 
 // Return addresses through the frame-pointer chain, nearest first, while the frames stay inside the
 // thread's stack and move up it (anything else ends the walk: no stray reads)
@@ -95,6 +104,17 @@ void walkFrames(ThreadSamples& t, const uint64_t* regs, uint64_t* out) {
     uintptr_t fp = regs[kRbpIndex];
     const uintptr_t lo = regs[kRspIndex];
     int d = 0;
+    // rpcs3 (v02.94): a system library's call stub pushes nothing - the word at the stack pointer is its
+    // return address, and when the emulator itself made the call (sched_yield, ioctl) that is the nearest
+    // caller; the frame pointer is still that caller's own and names the caller's caller next. Anywhere else
+    // in a system library the word may be anything: offline, only addresses that follow a CALL count
+    // (tools/samples_log.py)
+    const uint64_t rip = regs[kRipIndex];
+    if (rip >= kSystemLibs && rip < 2 * kSystemLibs && t.stack_end && lo >= t.stack_start && lo + 8 <= t.stack_end && !(lo & 7)) {
+        const uint64_t top = *reinterpret_cast<const uint64_t*>(lo);
+        if (top >= text && top < text + kTextWindow)
+            out[d++] = top - text;
+    }
     while (d < kInclDepth && t.stack_end && fp >= lo && fp >= t.stack_start && fp + 16 <= t.stack_end && !(fp & 7)) {
         const uint64_t ret = reinterpret_cast<const uint64_t*>(fp)[1];
         const uintptr_t next = reinterpret_cast<const uint64_t*>(fp)[0];
@@ -238,11 +258,14 @@ void report(int fd, ThreadSamples& t, double window_start) {
     const int n = std::min(t.count.load(std::memory_order_acquire), kMaxSamples);
     memcpy(s, t.samples, sizeof(uint64_t) * n);
     // rpcs3: the call chains too, before the handler may write new samples' chains over them
-    const bool incl = g_incl_owner.load(std::memory_order_relaxed) == &t;
+    bool incl = g_incl_owner.load(std::memory_order_relaxed) == &t;
     static uint64_t chains[kMaxSamples * kInclDepth];
     if (incl)
         memcpy(chains, g_incl, sizeof(uint64_t) * kInclDepth * n);
     t.count.store(0, std::memory_order_release);
+    // v02.94: the thread got the chains during this window - its earlier samples have another thread's
+    if (incl && g_incl_skip.exchange(false))
+        incl = false;
     if (n == 0)
         return;
     const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
@@ -256,6 +279,15 @@ void report(int fd, ThreadSamples& t, double window_start) {
         }
         const bool eboot = s[i] >= text && s[i] < text + kTextWindow;
         s[i] = eboot ? ((s[i] - text) & ~0xFULL) : (s[i] | (1ULL << 63)) & ~0xFULL;
+    }
+    // v02.94: each sample's bucket with its nearest callers, while the samples are still in the chains' order
+    struct Fold { uint64_t pcs[1 + kFoldDepth]; };
+    static Fold folds[kMaxSamples];
+    if (incl) {
+        for (int i = 0; i < n; i++) {
+            folds[i].pcs[0] = s[i];
+            memcpy(&folds[i].pcs[1], &chains[static_cast<size_t>(i) * kInclDepth], sizeof(uint64_t) * kFoldDepth);
+        }
     }
     std::sort(s, s + n);
     struct Entry { uint64_t key; int count; };
@@ -328,6 +360,39 @@ void report(int fd, ThreadSamples& t, double window_start) {
                      static_cast<unsigned long long>(incl_entries[i].key));
             writeLine(fd, line);
         }
+
+        // v02.94: whole chains - equal ones counted, the most frequent first; written in blocks (a line each
+        // was a write() each)
+        std::sort(folds, folds + n, [](const Fold& a, const Fold& b) { return memcmp(a.pcs, b.pcs, sizeof(a.pcs)) < 0; });
+        struct FoldEntry { int first; int count; };
+        static FoldEntry fold_entries[kMaxSamples];
+        int fu = 0;
+        for (int i = 0; i < n;) {
+            int j = i;
+            while (j < n && memcmp(folds[j].pcs, folds[i].pcs, sizeof(folds[i].pcs)) == 0)
+                j++;
+            fold_entries[fu++] = {i, j - i};
+            i = j;
+        }
+        std::sort(fold_entries, fold_entries + fu, [](const FoldEntry& a, const FoldEntry& b) { return a.count > b.count; });
+        static char block[1 << 16];
+        size_t used = 0;
+        for (int i = 0; i < fu && i < kMaxFoldLines; i++) {
+            const uint64_t* p = folds[fold_entries[i].first].pcs;
+            const char* kind = (p[0] >> 63) ? "jit" : (p[0] & kCallerTag) ? "sys" : "elf";
+            const uint64_t leaf = (p[0] >> 63) ? p[0] & ~(1ULL << 63) : p[0] & ~kCallerTag;
+            used += snprintf(block + used, 64, "  %d fold %s 0x%llx", fold_entries[i].count, kind, static_cast<unsigned long long>(leaf));
+            for (int d = 1; d <= kFoldDepth && p[d]; d++)
+                used += snprintf(block + used, 24, " 0x%llx", static_cast<unsigned long long>(p[d]));
+            block[used++] = '\n';
+            if (used > sizeof(block) - 512) {
+                block[used] = 0;
+                writeLine(fd, block);
+                used = 0;
+            }
+        }
+        block[used] = 0;
+        writeLine(fd, block);
     }
 }
 
@@ -1298,6 +1363,31 @@ extern "C" int ps4_sampler_ring(int index, const char** name, uint64_t* out, int
 
 extern "C" int ps4_sampler_on() {
     return g_sampler_on.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+// rpcs3 (v02.94), for the hook's "profiler chains <thread>": which thread's samples keep their call chains
+// (the "incl" and "fold" lines) - the first live one whose name contains `name`. Returns that thread's name,
+// or nullptr when none matches (then nothing changes). The graphics thread has them from its start, and
+// gets them back when a new one registers (a game's start).
+extern "C" const char* ps4_sampler_chain_thread(const char* name) {
+    const int used = g_thread_count.load(std::memory_order_acquire);
+    for (int i = 0; i < used; i++) {
+        ThreadSamples& t = g_threads[i];
+        if (t.thread.load(std::memory_order_acquire) == pthread_t{} || !t.name || !strstr(t.name, name))
+            continue;
+        if (g_incl_owner.load() != &t) {
+            g_incl_skip.store(true);
+            g_incl_owner.store(&t);
+        }
+        return t.name;
+    }
+    return nullptr;
+}
+
+// the thread that has them now ("" while none)
+extern "C" const char* ps4_sampler_chain_owner() {
+    const ThreadSamples* t = g_incl_owner.load();
+    return t && t->name ? t->name : "";
 }
 
 // .text's start (eboot addresses in the hook's replies are relative to it, like samples.log's)

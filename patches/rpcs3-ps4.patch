@@ -14042,13 +14042,17 @@ index 0f387462b..ee1bc117e 100644
 +	PS4_DRAW_ONLY(ps4_draw_tail);
  }
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..11cd5c7be 100644
+index 929b70d9c..bafbb9f87 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-@@ -26,6 +26,14 @@
+@@ -25,6 +25,17 @@
+ 
  #include "util/asm.hpp"
  #include <vulkan/vulkan_core.h>
- 
++#ifdef __ORBIS__
++#include "ps4/ps4_submit_cause.h" // v02.94: the trace's "submit causes:" and "flush requests:" lines
++#endif
++
 +#ifdef __ORBIS__
 +// PS4 (rpcs3, v02.47): the time since the last checkpoint to the "rsx:" line's setup total and to its part of the
 +// draw path ("rsx draw:" line, VKDraw.cpp)
@@ -14056,11 +14060,10 @@ index 929b70d9c..11cd5c7be 100644
 +#else
 +#define PS4_DRAW_SETUP(part) do {} while (0)
 +#endif
-+
+ 
  namespace vk
  {
- 	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
-@@ -790,8 +798,40 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
+@@ -790,8 +801,40 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
  		// I'm avoiding an explicit checkbox for this until I figure out why host labels don't fix all problems with passthrough.
  		backend_config.supports_passthrough_dma = false;
  	}
@@ -14101,7 +14104,7 @@ index 929b70d9c..11cd5c7be 100644
  VKGSRender::~VKGSRender()
  {
  	// Force-release ZCULL-ctrl since it is a pointer to self.
-@@ -866,6 +906,9 @@ VKGSRender::~VKGSRender()
+@@ -866,6 +909,9 @@ VKGSRender::~VKGSRender()
  	m_frame_context_storage.clear();
  
  	// Textures
@@ -14111,7 +14114,7 @@ index 929b70d9c..11cd5c7be 100644
  	m_rtts.destroy();
  	m_texture_cache.destroy();
  
-@@ -875,6 +918,7 @@ VKGSRender::~VKGSRender()
+@@ -875,6 +921,7 @@ VKGSRender::~VKGSRender()
  	// Queries
  	m_occlusion_query_manager.reset();
  	m_cond_render_buffer.reset();
@@ -14119,7 +14122,73 @@ index 929b70d9c..11cd5c7be 100644
  
  	// Command buffer
  	m_primary_cb_list.destroy();
-@@ -1029,6 +1073,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
+@@ -922,9 +969,35 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+ 
+ 	if (result.num_flushable > 0)
+ 	{
++#ifdef __ORBIS__
++		// PS4 (v02.94): who needs the flush - the trace's "flush requests:" line
++		const u64 ps4_fault_start = get_system_time();
++		{
++			u32 ps4_ctx = 0, ps4_start = 0, ps4_length = 0, ps4_width = 0, ps4_height = 0, ps4_format = 0;
++
++			for (const auto* section : result.sections_to_flush)
++			{
++				if (section->is_flushable())
++				{
++					ps4_ctx = static_cast<u32>(section->get_context());
++					ps4_start = section->get_section_range().start;
++					ps4_length = section->get_section_range().length();
++					ps4_width = section->get_width();
++					ps4_height = section->get_height();
++					ps4_format = section->get_gcm_format();
++					break;
++				}
++			}
++
++			ps4_note_flush_fault(address, is_writing, ps4_ctx, ps4_start, ps4_length, ps4_width, ps4_height, ps4_format);
++		}
++#endif
+ 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
+ 		{
+ 			// The offloader thread cannot handle flush requests
++#ifdef __ORBIS__
++			g_ps4_flush_posts[ps4_post_offloader_fault]++;
++#endif
+ 			ensure(!(m_queue_status & flush_queue_state::deadlock));
+ 
+ 			m_offloader_fault_range = g_fxo->get<rsx::dma_manager>().get_fault_range(is_writing);
+@@ -955,6 +1028,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+ 			std::lock_guard lock(m_flush_queue_mutex);
+ 
+ 			m_flush_requests.post(false);
++#ifdef __ORBIS__
++			g_ps4_flush_posts[is_writing ? ps4_post_write_fault : ps4_post_read_fault]++;
++#endif
+ 			m_eng_interrupt_mask |= rsx::backend_interrupt;
+ 			has_queue_ref = true;
+ 		}
+@@ -966,6 +1042,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+ 			}
+ 
+ 			// Flush primary cb queue to sync pending changes (e.g image transitions!)
++#ifdef __ORBIS__
++			g_ps4_submit_cause = ps4_submit_own_fault; // v02.94: "submit causes:"
++#endif
+ 			flush_command_queue();
+ 		}
+ 
+@@ -988,6 +1067,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+ 			// Release RSX thread if it's still locked
+ 			m_flush_requests.remove_one();
+ 		}
++#ifdef __ORBIS__
++		g_ps4_flush_fault_us += get_system_time() - ps4_fault_start;
++#endif
+ 	}
+ 
+ 	return true;
+@@ -1029,6 +1111,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
  {
  	ensure(!vk::is_uninterruptible() && rsx::get_current_renderer()->is_current_thread());
  
@@ -14132,7 +14201,62 @@ index 929b70d9c..11cd5c7be 100644
  	bool texture_cache_relieved = false;
  	if (severity >= rsx::problem_severity::fatal)
  	{
-@@ -1891,7 +1941,9 @@ bool VKGSRender::load_program()
+@@ -1539,6 +1627,14 @@ void VKGSRender::clear_surface(u32 mask)
+ 
+ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
+ {
++#ifdef __ORBIS__
++	// PS4 (v02.94): a hard sync nobody named
++	if (hard_sync && g_ps4_submit_cause == ps4_submit_other)
++	{
++		g_ps4_submit_cause = ps4_submit_hard;
++	}
++#endif
++
+ 	close_and_submit_command_buffer();
+ 
+ 	if (hard_sync)
+@@ -1623,6 +1719,9 @@ bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
+ 	if (host_ctx->has_unflushed_texture_loads())
+ 	{
+ 		vkCmdUpdateBuffer(*m_current_command_buffer, mapping.second->value, mapping.first, 4, &write_data);
++#ifdef __ORBIS__
++		g_ps4_submit_cause = ps4_submit_label; // v02.94: "submit causes:"
++#endif
+ 		flush_command_queue();
+ 	}
+ 	else
+@@ -1698,6 +1797,9 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
+ 		{
+ 			// Schedule a sync on the next loop iteration
+ 			m_flush_requests.post(false);
++#ifdef __ORBIS__
++			g_ps4_flush_posts[ps4_post_cond_hint]++;
++#endif
+ 			m_flush_requests.remove_one();
+ 		}
+ 
+@@ -1718,6 +1820,9 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
+ 
+ 		// Unavoidable hard sync coming up, flush immediately
+ 		// This heavyweight hint should be used with caution
++#ifdef __ORBIS__
++		g_ps4_submit_cause = ps4_submit_zcull_hint; // v02.94: "submit causes:"
++#endif
+ 		std::lock_guard lock(m_flush_queue_mutex);
+ 		flush_command_queue();
+ 
+@@ -1754,6 +1859,9 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
+ 		{
+ 			// TODO: Determine if a hard sync is necessary
+ 			// Pipeline barriers later may do a better job synchronizing than wholly stalling the pipeline
++#ifdef __ORBIS__
++			g_ps4_submit_cause = ps4_submit_request; // v02.94: "submit causes:"
++#endif
+ 			flush_command_queue();
+ 
+ 			m_flush_requests.clear_pending_flag();
+@@ -1891,7 +1999,9 @@ bool VKGSRender::load_program()
  	{
  		vk::enter_uninterruptible();
  
@@ -14142,7 +14266,7 @@ index 929b70d9c..11cd5c7be 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
-@@ -2069,6 +2121,8 @@ void VKGSRender::load_program_env()
+@@ -2069,6 +2179,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -14151,7 +14275,7 @@ index 929b70d9c..11cd5c7be 100644
  	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
  	{
  		// Fragment constants
-@@ -2087,6 +2141,8 @@ void VKGSRender::load_program_env()
+@@ -2087,6 +2199,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -14160,7 +14284,7 @@ index 929b70d9c..11cd5c7be 100644
  	if (update_fragment_env)
  	{
  		m_fragment_env_dynamic_offset = m_fragment_env_ring_info.static_alloc<32>();
-@@ -2162,6 +2218,8 @@ void VKGSRender::load_program_env()
+@@ -2162,6 +2276,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -14169,7 +14293,7 @@ index 929b70d9c..11cd5c7be 100644
  	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
  	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
  	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
-@@ -2185,9 +2243,17 @@ void VKGSRender::load_program_env()
+@@ -2185,9 +2301,17 @@ void VKGSRender::load_program_env()
  
  	if (vk::emulate_conditional_rendering())
  	{
@@ -14190,7 +14314,7 @@ index 929b70d9c..11cd5c7be 100644
  	}
  
  	if (current_vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS)
-@@ -2292,6 +2358,10 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
+@@ -2292,6 +2416,10 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
  	dst->vertex_index_offset = vertex_info.vertex_index_offset;
  	dst->draw_id = id;
  
@@ -14201,7 +14325,7 @@ index 929b70d9c..11cd5c7be 100644
  	dst->xform_constants_offset = vs_constant_id_offset;
  	dst->vs_context_offset = vertex_context_offset;
  
-@@ -2382,6 +2452,10 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
+@@ -2382,16 +2510,34 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
  	prepare_rtts(context);
  }
  
@@ -14212,7 +14336,13 @@ index 929b70d9c..11cd5c7be 100644
  void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore, VkPipelineStageFlags pipeline_stage_flags)
  {
  	ensure(!m_queue_status.test_and_set(flush_queue_state::flushing));
-@@ -2391,7 +2465,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore
++#ifdef __ORBIS__
++	// PS4 (v02.94): counted by cause - the caller named it, else "other" (the trace's "submit causes:" line)
++	g_ps4_submit_causes[std::exchange(g_ps4_submit_cause, ps4_submit_other)]++;
++#endif
+ 
+ 	// Host MM sync before executing anything on the GPU
+ 	rsx::mm_flush();
  
  	// Workaround for deadlock occuring during RSX offloader fault
  	// TODO: Restructure command submission infrastructure to avoid this condition
@@ -14230,7 +14360,17 @@ index 929b70d9c..11cd5c7be 100644
  	const VkBool32 force_flush = !sync_success;
  
  	if (vk::test_status_interrupt(vk::heap_dirty))
-@@ -2725,6 +2809,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+@@ -2601,6 +2747,9 @@ void VKGSRender::prepare_rtts(rsx::framebuffer_creation_context context)
+ 	// Before messing with memory properties, flush command queue if there are dma transfers queued up
+ 	if (m_current_command_buffer->flags & vk::command_buffer::cb_has_dma_transfer)
+ 	{
++#ifdef __ORBIS__
++		g_ps4_submit_cause = ps4_submit_rtt_dma; // v02.94: "submit causes:"
++#endif
+ 		flush_command_queue();
+ 	}
+ 
+@@ -2725,6 +2874,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
  		free(packet);
  		break;
  	}
@@ -14256,7 +14396,27 @@ index 929b70d9c..11cd5c7be 100644
  	default:
  		rsx::thread::renderctl(request_code, args);
  	}
-@@ -2874,10 +2977,47 @@ void VKGSRender::emergency_query_cleanup(vk::command_buffer* commands)
+@@ -2744,6 +2912,9 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
+ 		{
+ 			// A dma transfer has been queued onto this cb
+ 			// This likely means that we're done with the tranfers to the target (writes_likely_completed=1)
++#ifdef __ORBIS__
++			g_ps4_submit_cause = ps4_submit_blit_dma; // v02.94: "submit causes:"
++#endif
+ 			flush_command_queue();
+ 		}
+ 		return true;
+@@ -2817,6 +2988,9 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info*
+ 	{
+ 		if (data.is_current(m_current_command_buffer))
+ 		{
++#ifdef __ORBIS__
++			g_ps4_submit_cause = ps4_submit_zcull_read; // v02.94: "submit causes:"
++#endif
+ 			std::lock_guard lock(m_flush_queue_mutex);
+ 			flush_command_queue();
+ 
+@@ -2874,10 +3048,47 @@ void VKGSRender::emergency_query_cleanup(vk::command_buffer* commands)
  	}
  }
  
@@ -14304,7 +14464,7 @@ index 929b70d9c..11cd5c7be 100644
  	// Flag check whether to calculate all entries or only one
  	bool partial_eval;
  
-@@ -2904,26 +3044,7 @@ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occ
+@@ -2904,26 +3115,7 @@ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occ
  	// Time to aggregate
  	if (!m_cond_render_buffer)
  	{
@@ -14676,21 +14836,22 @@ index c9bed759b..d3c2d1be4 100644
  
  namespace rpcs3
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index c1db90ad0..8f4f4c6db 100644
+index c1db90ad0..ae976ec25 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-@@ -11,6 +11,10 @@
+@@ -11,6 +11,11 @@
  #include "upscalers/nearest_pass.hpp"
  #include "util/asm.hpp"
  #include "util/video_provider.h"
 +#ifdef __ORBIS__
 +#include "VKCommandStream.h"
 +#include "Emu/RSX/RSXOffload.h"
++#include "ps4/ps4_submit_cause.h" // v02.94
 +#endif
  
  extern atomic_t<bool> g_user_asked_for_screenshot;
  extern atomic_t<recording_mode> g_recording_mode;
-@@ -146,16 +150,91 @@ bool VKGSRender::reinitialize_swapchain()
+@@ -146,16 +151,91 @@ bool VKGSRender::reinitialize_swapchain()
  	return true;
  }
  
@@ -14782,7 +14943,7 @@ index c1db90ad0..8f4f4c6db 100644
  		{
  		case VK_SUCCESS:
  			break;
-@@ -221,6 +300,13 @@ void VKGSRender::queue_swap_request()
+@@ -221,6 +301,14 @@ void VKGSRender::queue_swap_request()
  		m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
  		close_and_submit_command_buffer();
  	}
@@ -14790,13 +14951,14 @@ index c1db90ad0..8f4f4c6db 100644
 +	else if (true)
 +	{
 +		// PS4: acquire waited on the CPU for the image to leave the screen; no semaphores
++		g_ps4_submit_cause = ps4_submit_frame_end; // v02.94: "submit causes:"
 +		close_and_submit_command_buffer();
 +	}
 +#endif
  	else
  	{
  		close_and_submit_command_buffer(nullptr,
-@@ -245,6 +331,11 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
+@@ -245,6 +333,11 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
  {
  	ensure(ctx->swap_command_buffer);
  
@@ -14808,7 +14970,7 @@ index c1db90ad0..8f4f4c6db 100644
  	// Perform hard swap here
  	if (ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT) != VK_SUCCESS)
  	{
-@@ -422,8 +513,32 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
+@@ -422,8 +515,32 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
  	return image_to_flip;
  }
  
@@ -14841,7 +15003,7 @@ index c1db90ad0..8f4f4c6db 100644
  	// Check swapchain condition/status
  	if (!m_swapchain->supports_automatic_wm_reports())
  	{
-@@ -592,7 +707,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+@@ -592,7 +709,11 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
  	ensure(m_current_frame->swap_command_buffer == nullptr);
  
  	u64 timeout = m_swapchain->get_swap_image_count() <= 2? 0ull: 100000000ull;
@@ -14853,7 +15015,7 @@ index c1db90ad0..8f4f4c6db 100644
  	{
  		switch (status)
  		{
-@@ -972,6 +1091,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
+@@ -972,6 +1093,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
  		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
  	}
  
@@ -15185,10 +15347,10 @@ index 7cfb22ddc..7bf34dcb5 100644
  		bool test(u32 reg, u32 value) const;
  
 diff --git a/rpcs3/Emu/System.cpp b/rpcs3/Emu/System.cpp
-index c918fd5a5..c5fb5967c 100644
+index c918fd5a5..da57ce200 100644
 --- a/rpcs3/Emu/System.cpp
 +++ b/rpcs3/Emu/System.cpp
-@@ -81,6 +81,13 @@ std::string g_cfg_defaults;
+@@ -81,6 +81,17 @@ std::string g_cfg_defaults;
  atomic_t<u64> g_watchdog_hold_ctr{0};
  
  extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
@@ -15198,11 +15360,15 @@ index c918fd5a5..c5fb5967c 100644
 +// EBOOT.BIN, so the title ID and PARAM.SFO are found as for a disc boot: MGS4's mgs/MGS4.SELF booted
 +// directly had no title ID, v01.91)
 +static std::string s_ps4_spawn_elf;
++// v02.94 (ps4/ps4_main.cpp): settings for one start from /data/rpcs3/test-settings.txt, on top of the game's own
++extern void ps4_apply_test_settings();
++extern void ps4_end_test_settings();
++extern const char* ps4_test_settings();
 +#endif
  extern void spu_load_exec(const spu_exec_object&);
  extern void spu_load_rel_exec(const spu_rel_object&);
  extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_module<lv2_obj>*>* loaded_prx, bool is_fast_compilation);
-@@ -1688,6 +1695,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+@@ -1688,6 +1699,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
  
  			// ISOs that are install discs will error if set to EBOOT.BIN
  			// so this should cover both of them
@@ -15217,7 +15383,19 @@ index c918fd5a5..c5fb5967c 100644
  			if (fs::exists(path + m_game_dir + "/USRDIR/EBOOT.BIN"))
  			{
  				path = path + m_game_dir + "/USRDIR/EBOOT.BIN";
-@@ -2496,6 +2511,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+@@ -1851,6 +1870,11 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+ 				}
+ 			}
+ 
++#ifdef __ORBIS__
++			// PS4 (rpcs3, v02.94): settings for this one start, on top of the game's own
++			ps4_apply_test_settings();
++#endif
++
+ 			// Disable incompatible settings
+ 			fixup_settings(&_psf);
+ 
+@@ -2496,6 +2520,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
  
  		// Open SELF or ELF
  		std::string elf_path = m_path;
@@ -15231,7 +15409,7 @@ index c918fd5a5..c5fb5967c 100644
  
  		if (m_cat == "1P" || m_cat == "PE")
  		{
-@@ -2558,6 +2580,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
+@@ -2558,6 +2589,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
  			return game_boot_result::decryption_error;
  		}
  
@@ -15253,6 +15431,33 @@ index c918fd5a5..c5fb5967c 100644
  		// Check EBOOT.BIN (before updates - disc games)
  		ppu_exec_object ppu_exec;
  		ppu_exec.open(elf_file);
+@@ -5069,6 +5115,26 @@ bool Emulator::IsValidSfb(const std::string& path)
+ 
+ void Emulator::SaveSettings(std::string_view settings, const std::string& title_id)
+ {
++#ifdef __ORBIS__
++	// PS4 (rpcs3, v02.94): one start's test settings never reach a config file. While their game runs nothing is
++	// saved; afterwards they are taken back first and the settings are written as they are then (every caller on
++	// the PS4 passes g_cfg's own text)
++	std::string ps4_clean;
++
++	if (ps4_test_settings()[0])
++	{
++		if (!Emu.IsStopped())
++		{
++			sys_log.warning("Settings not saved: this start runs with test settings (%s)", ps4_test_settings());
++			return;
++		}
++
++		ps4_end_test_settings();
++		ps4_clean = g_cfg.to_string();
++		settings = ps4_clean;
++	}
++#endif
++
+ 	std::string config_name;
+ 
+ 	if (title_id.empty())
 diff --git a/rpcs3/Emu/localized_string_id.h b/rpcs3/Emu/localized_string_id.h
 index 0bbe6fd81..e40e58f97 100644
 --- a/rpcs3/Emu/localized_string_id.h
@@ -19797,10 +20002,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..6c2b492be
+index 000000000..162f32622
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1114 @@
+@@ -0,0 +1,1133 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -19860,6 +20065,8 @@ index 000000000..6c2b492be
 +extern "C" int ps4_sampler_ring(int index, const char** name, u64* out, int max);
 +extern "C" int ps4_sampler_on();
 +extern "C" void ps4_sampler_set_enabled(int on);
++extern "C" const char* ps4_sampler_chain_thread(const char* name); // v02.94 (port/ps4_sampler.cpp)
++extern "C" const char* ps4_sampler_chain_owner();
 +extern "C" int ps4_thread_busy_snapshot(char* out, size_t size, double* age_seconds);
 +extern "C" uptr ps4_text_start();
 +extern "C" void ps4_dump_thread_stacks_matching(const char* path, const char* reason, const char* prefix);
@@ -19877,6 +20084,7 @@ index 000000000..6c2b492be
 +std::string ps4_opt_command(const std::string& args);    // the PS4 optimizations
 +std::string ps4_console_info();                          // base PS4 / Pro, Neo mode, CPU clock
 +const char* ps4_build_kind();                            // plain, profile-guided or instrumented (docs/pgo.md)
++const char* ps4_test_settings();                         // one start's test settings, "" without (ps4_main.cpp, v02.94)
 +std::string ps4_audio_status();                          // cellAudio and PS4 AudioOut counters
 +bool ps4_hook_sleep(u64 us);                             // the high-resolution timer (v02.59)
 +
@@ -20506,6 +20714,7 @@ index 000000000..6c2b492be
 +		"  mark <text>                a marker line in the trace\n"
 +		"Profiling:\n"
 +		"  profiler on|off            the sampler (each sampled thread ~500 times a second)\n"
++		"  profiler chains <thread>   whose samples keep whole call chains in samples.log (the RSX thread's from a game's start)\n"
 +		"  samples [thread|all] [n]   where each sampled thread spent its latest n samples:\n"
 +		"                             e = RPCS3 code (address relative to .text), j = recompiled code, s = system\n"
 +		"  jit [thread|all] [n]       the recompiled PPU/SPU functions each thread ran most\n"
@@ -20554,15 +20763,21 @@ index 000000000..6c2b492be
 +			return "pong\n";
 +		if (verb == "info")
 +		{
-+			return format("version %s\nbuild %s\ngame %s %s\nstate %s\nconsole %s\nprofiler %s\noptimizations %s\nuptime %.0f s\n",
++			std::string info = format("version %s\nbuild %s\ngame %s %s\nstate %s\nconsole %s\nprofiler %s\noptimizations %s\nuptime %.0f s\n",
 +				ps4::app_version().c_str(), ps4_build_kind(), Emu.GetTitleID().c_str(), Emu.GetTitle().c_str(),
 +				Emu.IsRunning() ? "running" : Emu.IsPaused() ? "paused" : Emu.IsStopped() ? "stopped" : "starting",
 +				ps4_console_info().c_str(), ps4_sampler_on() ? "on" : "off", ps4_opt_command("summary").c_str(), now_s());
++
++			// v02.94: a start with test settings says so
++			if (const char* test = ps4_test_settings(); test[0])
++				info += format("test settings %s\n", test);
++
++			return info;
 +		}
 +		if (verb == "status")
 +		{
 +			std::string out;
-+			for (std::string_view prefix : {"perf:", "rsx:", "rsx repeat:", "rsx work:", "rsx draw:", "rsx memo:", "rsx fifo:", "spu:", "submits:", "vk record:", "fifo thread:", "gpu:", "gpu waits:", "audio:", "sync:", "snr:", "precise sleeps:"})
++			for (std::string_view prefix : {"perf:", "rsx:", "rsx repeat:", "rsx work:", "rsx draw:", "rsx memo:", "rsx fifo:", "spu:", "submits:", "submit causes:", "flush requests:", "vk record:", "fifo thread:", "gpu:", "gpu waits:", "audio:", "sync:", "snr:", "precise sleeps:"})
 +			{
 +				if (std::string line = latest_line(prefix); !line.empty())
 +					out += line + "\n";
@@ -20596,7 +20811,16 @@ index 000000000..6c2b492be
 +		{
 +			if (arg(1) == "on" || arg(1) == "off")
 +				ps4_sampler_set_enabled(arg(1) == "on");
-+			return format("profiler %s\n", ps4_sampler_on() ? "on" : "off");
++
++			// v02.94: "profiler chains <thread>" - whose samples keep their whole call chains in samples.log
++			if (arg(1) == "chains" && words.size() > 2)
++			{
++				const char* name = ps4_sampler_chain_thread(arg(2).c_str());
++				return name ? format("call chains of %s from the next window on\n", name) : format("no sampled thread named like %s\n", arg(2).c_str());
++			}
++
++			const char* owner = ps4_sampler_chain_owner();
++			return format("profiler %s\ncall chains of %s\n", ps4_sampler_on() ? "on" : "off", owner[0] ? owner : "no thread");
 +		}
 +		if (verb == "samples")
 +			return samples_reply(arg(1), words.size() > 2 ? std::atoi(arg(2).c_str()) : 4096);
@@ -20917,10 +21141,10 @@ index 000000000..6c2b492be
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..94053955c
+index 000000000..26af61d9e
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3420 @@
+@@ -0,0 +1,3678 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21240,6 +21464,123 @@ index 000000000..94053955c
 +// VKGSRender::present: microseconds it waited for the frame's submit (done by the Multithreaded RSX offloader)
 +std::atomic<u64> g_ps4_submit_stats[3]{}, g_ps4_present_wait_us{0};
 +
++// v02.94: the RSX thread's own submits by cause, and the flush requests behind the requested ones
++// (ps4_submit_cause.h; counted in Emu/RSX/VK/VKGSRender.cpp and VKPresent.cpp)
++#include "ps4_submit_cause.h"
++
++unsigned g_ps4_submit_cause = ps4_submit_other;
++std::atomic<uint32_t> g_ps4_submit_causes[ps4_submit_cause_count]{};
++std::atomic<uint32_t> g_ps4_flush_posts[ps4_post_count]{};
++std::atomic<uint64_t> g_ps4_flush_fault_us{0};
++
++namespace
++{
++	// the sections the faults of the last report period were on (the first eight; the rest is counted)
++	struct ps4_flush_fault
++	{
++		u32 start = 0, length = 0, context = 0, width = 0, height = 0, format = 0;
++		u32 reads = 0, writes = 0, last_address = 0;
++		char thread[40]{};
++	};
++
++	std::mutex s_ps4_flush_fault_mutex;
++	ps4_flush_fault s_ps4_flush_faults[8];
++	u32 s_ps4_flush_faults_elsewhere = 0;
++}
++
++void ps4_note_flush_fault(uint32_t address, bool is_writing, uint32_t context, uint32_t start, uint32_t length, uint32_t width, uint32_t height, uint32_t format)
++{
++	const std::string thread = thread_ctrl::get_name();
++	std::lock_guard lock(s_ps4_flush_fault_mutex);
++	ps4_flush_fault* entry = nullptr;
++
++	for (ps4_flush_fault& fault : s_ps4_flush_faults)
++	{
++		if ((fault.reads || fault.writes) && fault.start == start && fault.length == length && fault.context == context)
++		{
++			entry = &fault;
++			break;
++		}
++	}
++
++	for (ps4_flush_fault& fault : s_ps4_flush_faults)
++	{
++		if (!entry && !fault.reads && !fault.writes)
++		{
++			entry = &fault;
++		}
++	}
++
++	if (!entry)
++	{
++		s_ps4_flush_faults_elsewhere++;
++		return;
++	}
++
++	entry->start = start;
++	entry->length = length;
++	entry->context = context;
++	entry->width = width;
++	entry->height = height;
++	entry->format = format;
++	(is_writing ? entry->writes : entry->reads)++;
++	entry->last_address = address;
++	std::snprintf(entry->thread, sizeof(entry->thread), "%s", thread.c_str());
++}
++
++// those sections, the busiest four first (" | <what> 0x<start>+0x<length> ..."), and the table emptied
++static std::string ps4_flush_fault_report()
++{
++	ps4_flush_fault faults[8];
++	u32 elsewhere = 0;
++	{
++		std::lock_guard lock(s_ps4_flush_fault_mutex);
++
++		for (usz i = 0; i < std::size(faults); i++)
++		{
++			faults[i] = std::exchange(s_ps4_flush_faults[i], ps4_flush_fault{});
++		}
++
++		elsewhere = std::exchange(s_ps4_flush_faults_elsewhere, 0);
++	}
++
++	std::sort(std::begin(faults), std::end(faults), [](const ps4_flush_fault& a, const ps4_flush_fault& b) { return a.reads + a.writes > b.reads + b.writes; });
++	std::string out;
++
++	for (usz i = 0; i < std::size(faults); i++)
++	{
++		const ps4_flush_fault& fault = faults[i];
++
++		if (!fault.reads && !fault.writes)
++		{
++			break;
++		}
++
++		if (i >= 4)
++		{
++			elsewhere += fault.reads + fault.writes;
++			continue;
++		}
++
++		// rsx::texture_upload_context
++		const char* what = fault.context == 8 ? "render target" : fault.context == 4 ? "blit target" : fault.context == 2 ? "blit source" :
++			fault.context == 1 ? "texture" : fault.context == 16 ? "dma" : "section";
++		char line[224];
++		std::snprintf(line, sizeof(line), " | %s 0x%x+0x%x %ux%u format 0x%x: %u reads, %u writes, last at 0x%x by %s", what, fault.start, fault.length,
++			fault.width, fault.height, fault.format, fault.reads, fault.writes, fault.last_address, fault.thread);
++		out += line;
++	}
++
++	if (elsewhere)
++	{
++		char line[64];
++		std::snprintf(line, sizeof(line), " | %u on other sections", elsewhere);
++		out += line;
++	}
++
++	return out;
++}
++
 +// The PS4 optimizations, each of which can be switched off - to measure each one while a game runs, and
 +// for games one might break: /data/rpcs3/no-<name>.txt at start, remote/hook "opt <name> on|off" (v02.28:
 +// "rsx-opt"). All of them at once: Miscellaneous > "PS4 Optimizations" (config.yml, the home menu's
@@ -21510,6 +21851,102 @@ index 000000000..94053955c
 +	}
 +
 +	return cur;
++}
++
++// v02.94: settings for ONE game start, on top of the game's own (the global config, its custom config or its
++// database entry) - to measure a setting that only takes effect at a game's start without touching anybody's
++// config. /data/rpcs3/test-settings.txt: lines "<path as in config.yml> = <value>" ("#" starts a comment). The file
++// is read and DELETED at the next game start (Emulator::Load calls this once the game's settings are in g_cfg):
++// one left behind cannot reach a later start. While that game runs nothing saves settings
++// (Emulator::SaveSettings), and when it has stopped they are taken back. The trace and the hook's "info" name them.
++namespace
++{
++	struct ps4_test_setting
++	{
++		cfg::_base* setting;
++		std::string own; // the game's own value
++	};
++
++	std::vector<ps4_test_setting> s_ps4_test_settings;
++	char s_ps4_test_settings_text[512]{}; // read by the hook's thread
++}
++
++const char* ps4_test_settings()
++{
++	return s_ps4_test_settings_text;
++}
++
++void ps4_apply_test_settings()
++{
++	const std::string path = ps4::c_data_root + "/test-settings.txt";
++
++	if (Emu.GetTitleID().empty() || !fs::is_file(path))
++	{
++		return; // (Big Picture mode's own start leaves the file to the game's)
++	}
++
++	std::string text;
++
++	if (fs::file file{path})
++	{
++		text = file.to_string();
++	}
++
++	fs::remove_file(path);
++	std::string applied;
++
++	for (std::string line : fmt::split(text, {"\r\n", "\n"}))
++	{
++		line = line.substr(0, line.find('#'));
++		const usz eq = line.find(" = ");
++
++		if (eq == umax)
++		{
++			continue;
++		}
++
++		const std::string name = fmt::trim(line.substr(0, eq));
++		const std::string value = fmt::trim(line.substr(eq + 3));
++		cfg::_base* setting = ps4_cfg_find(name);
++
++		if (!setting || setting->get_type() == cfg::type::node)
++		{
++			ps4_trace("test settings: no setting '%s'", name.c_str());
++			continue;
++		}
++
++		std::string own = setting->to_string();
++
++		if (!setting->from_string(value))
++		{
++			ps4_trace("test settings: '%s' not accepted for %s (stays %s)", value.c_str(), name.c_str(), own.c_str());
++			continue;
++		}
++
++		ps4_trace("test settings: %s = %s for this start (the game's own: %s)", name.c_str(), setting->to_string().c_str(), own.c_str());
++		applied += (applied.empty() ? "" : "; ") + name + " = " + setting->to_string();
++		s_ps4_test_settings.push_back({setting, std::move(own)});
++	}
++
++	std::snprintf(s_ps4_test_settings_text, sizeof(s_ps4_test_settings_text), "%s", applied.c_str());
++}
++
++void ps4_end_test_settings()
++{
++	if (s_ps4_test_settings.empty())
++	{
++		return;
++	}
++
++	for (auto it = s_ps4_test_settings.rbegin(); it != s_ps4_test_settings.rend(); ++it)
++	{
++		it->setting->from_string(it->own);
++	}
++
++	ps4_trace("test settings: taken back (%s)", s_ps4_test_settings_text);
++	s_ps4_test_settings.clear();
++	s_ps4_test_settings_text[0] = 0;
++	g_backup_cfg.from_string(g_cfg.to_string());
 +}
 +
 +// "texture-memo,program-memo": the optimizations switched off now ("all" with the master switch off)
@@ -22229,6 +22666,12 @@ index 000000000..94053955c
 +			// mode is already coming back (the game was started from it), this finds it active
 +			queue_main_call([]()
 +			{
++				// v02.94: a start's test settings end with its game
++				if (Emu.IsStopped())
++				{
++					ps4_end_test_settings();
++				}
++
 +				if (!g_big_picture_mode_active && Emu.IsStopped())
 +				{
 +					ps4_trace("game stopped: back to Big Picture mode");
@@ -23746,6 +24189,45 @@ index 000000000..94053955c
 +					const u64 waited = g_ps4_present_wait_us.exchange(0);
 +					ps4_trace("submits: %.1f/s, %.0f us each (longest %llu) | present waited %.0f us per second", n / secs,
 +						static_cast<double>(us) / n, static_cast<unsigned long long>(longest), waited / secs);
++				}
++
++				// v02.94: the RSX thread's own submits by cause, and who asked for the requested ones
++				{
++					u32 causes[ps4_submit_cause_count];
++					u32 submits = 0;
++
++					for (u32 i = 0; i < ps4_submit_cause_count; i++)
++					{
++						submits += causes[i] = g_ps4_submit_causes[i].exchange(0);
++					}
++
++					if (submits)
++					{
++						ps4_trace("submit causes: %.1f/s = frame end %.1f, requests %.1f, RSX thread's own faults %.1f, zcull hints %.1f, zcull reads %.1f, "
++							"downloads before a target change %.1f, downloads after a blit %.1f, labels %.1f, hard syncs %.1f, other %.1f",
++							submits / secs, causes[ps4_submit_frame_end] / secs, causes[ps4_submit_request] / secs, causes[ps4_submit_own_fault] / secs,
++							causes[ps4_submit_zcull_hint] / secs, causes[ps4_submit_zcull_read] / secs, causes[ps4_submit_rtt_dma] / secs,
++							causes[ps4_submit_blit_dma] / secs, causes[ps4_submit_label] / secs, causes[ps4_submit_hard] / secs, causes[ps4_submit_other] / secs);
++					}
++
++					u32 posts[ps4_post_count];
++					u32 posted = 0;
++
++					for (u32 i = 0; i < ps4_post_count; i++)
++					{
++						posted += posts[i] = g_ps4_flush_posts[i].exchange(0);
++					}
++
++					const u64 fault_us = g_ps4_flush_fault_us.exchange(0);
++					const std::string sections = ps4_flush_fault_report();
++
++					if (posted || !sections.empty())
++					{
++						ps4_trace("flush requests: read faults %.1f/s, write faults %.1f, conditional-render hints %.1f, offloader faults %.1f | "
++							"the faulting threads waited %.1f ms/s%s",
++							posts[ps4_post_read_fault] / secs, posts[ps4_post_write_fault] / secs, posts[ps4_post_cond_hint] / secs,
++							posts[ps4_post_offloader_fault] / secs, fault_us / 1000. / secs, sections.c_str());
++					}
 +				}
 +
 +				// v02.41: the threaded command recording (ps4_vulkan.cpp), over these 5 s
@@ -25424,6 +25906,60 @@ index 000000000..65cc4a4eb
 +	}
 +	void ps4_recompiler_status(int /*fd*/) {}
 +}
+diff --git a/rpcs3/ps4/ps4_submit_cause.h b/rpcs3/ps4/ps4_submit_cause.h
+new file mode 100644
+index 000000000..7deed4b79
+--- /dev/null
++++ b/rpcs3/ps4/ps4_submit_cause.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++// PS4 (rpcs3, v02.94): why the RSX thread submits its command buffer, and who asked for it - the trace's
++// "submit causes:" and "flush requests:" lines (ps4_main.cpp, every 5 s). On v02.93 Sonic the Hedgehog's
++// first 3D scene submitted 1.5-2.3 times a frame, 13.5% of the RSX thread, most of it through
++// VKGSRender::do_local_task - and the sampler cannot say who had asked: a request comes from another
++// thread's fault on memory whose contents are still on the GPU, or from a conditional-render hint.
++
++#include <atomic>
++#include <cstdint>
++
++enum ps4_submit_cause : unsigned
++{
++	ps4_submit_other = 0,   // nobody named it
++	ps4_submit_frame_end,   // queue_swap_request: the frame's own
++	ps4_submit_request,     // do_local_task: asked for (the "flush requests:" line says by whom)
++	ps4_submit_own_fault,   // on_access_violation on the RSX thread itself
++	ps4_submit_zcull_hint,  // sync_hint(zcull_sync): the report is read next
++	ps4_submit_zcull_read,  // get_occlusion_query_result: the report's queries are in the open command buffer
++	ps4_submit_rtt_dma,     // prepare_rtts: a download is queued in the command buffer
++	ps4_submit_blit_dma,    // scaled_image_from_memory: the same, after a blit
++	ps4_submit_label,       // release_GCM_label while texture loads are not flushed
++	ps4_submit_hard,        // flush_command_queue(hard_sync): memory pressure, screenshot, native UI, a skipped flip
++	ps4_submit_cause_count
++};
++
++// set by the caller right before the submit; VKGSRender::close_and_submit_command_buffer counts it and puts
++// "other" back. RSX thread only.
++extern unsigned g_ps4_submit_cause;
++extern std::atomic<uint32_t> g_ps4_submit_causes[ps4_submit_cause_count];
++
++enum ps4_flush_post : unsigned
++{
++	ps4_post_read_fault,      // another thread read memory whose contents are still on the GPU
++	ps4_post_write_fault,     // ... or wrote to it
++	ps4_post_cond_hint,       // sync_hint(conditional_render_eval): a report the game is about to read
++	ps4_post_offloader_fault, // the RSX offloader faulted there (served as a deadlock, not as a request)
++	ps4_post_count
++};
++
++extern std::atomic<uint32_t> g_ps4_flush_posts[ps4_post_count];
++
++// microseconds the faulting threads spent in VKGSRender::on_access_violation's flush (request, wait, download)
++extern std::atomic<uint64_t> g_ps4_flush_fault_us;
++
++// One fault that needs a flush: the address, and the first section to be written back - its texture cache
++// context (rsx::texture_upload_context), range, size and format. The busiest sections go into the report.
++void ps4_note_flush_fault(uint32_t address, bool is_writing, uint32_t context, uint32_t start, uint32_t length, uint32_t width, uint32_t height, uint32_t format);
 diff --git a/rpcs3/ps4/ps4_terminate.cpp b/rpcs3/ps4/ps4_terminate.cpp
 new file mode 100755
 index 000000000..1b6143a8e

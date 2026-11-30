@@ -10,9 +10,15 @@ one window every 10 s; a new process starts it afresh) and names what is in it w
                           routine the routine comes first, then its caller. Further out the chain may hold stale
                           values: trust the first one or two.
   "incl"                  for the RSX thread: the share of samples with a function on the call chain (frame pointers)
+  "fold" (v02.94)         for the thread that keeps whole call chains (the RSX thread from a game's start; the
+                          hook's "profiler chains <thread>" gives them to another): every sample with its six
+                          nearest callers. From them, over all windows shown: the copy routines by caller - and
+                          with --callers, for any function: how much of the thread is under it, through whom it
+                          is reached, and where the time under it goes.
 
 --threads rsx,main_thread   only threads whose name contains one of these (default: rsx::thread, main_thread)
 --window 1                  only that window (0 = the first; default: all)
+--callers flush_command_queue,ioctl   the functions to break down by caller (a piece of the name is enough)
 The symbols default to ~/rpcs3-build/oelf/v<version>.elf of the newest version there; --elf names another.
 """
 import collections, glob, os, re, sys
@@ -62,7 +68,7 @@ class Code:
 
 def main():
     args = sys.argv[1:]
-    opt = {"--elf": None, "--threads": "rsx::thread,main_thread", "--window": None, "--top": "14"}
+    opt = {"--elf": None, "--threads": "rsx::thread,main_thread", "--window": None, "--top": "14", "--callers": ""}
     for k in list(opt):
         if k in args:
             i = args.index(k)
@@ -88,6 +94,8 @@ def main():
     show = False
     kind = None
     shown = 0
+    folds = collections.OrderedDict()  # thread -> {"samples", "windows", "rows": (kind, leaf, callers) -> count}
+    cur = ("", 0)
     for line in open(args[0], encoding="utf-8", errors="replace"):
         line = line.rstrip("\n")
         m = re.match(r"== (\d+) s, (.+?): (\d+) samples, (\d+) in eboot code", line)
@@ -96,6 +104,7 @@ def main():
                 seen_first = seen_first or m.group(2)
                 window += 1
             show = any(w in m.group(2) for w in want) and (opt["--window"] is None or int(opt["--window"]) == window)
+            cur = (m.group(2), int(m.group(3)))
             kind = "top"
             shown = 0
             if show:
@@ -112,6 +121,14 @@ def main():
                 waits[wkey] = []
             continue
         if not show:
+            continue
+        m = re.match(r"\s+(\d+) fold (elf|sys|jit) (0x[0-9a-f]+)(.*)", line)
+        if m:
+            d = folds.setdefault(cur[0], {"samples": 0, "windows": set(), "rows": collections.Counter()})
+            if window not in d["windows"]:
+                d["windows"].add(window)
+                d["samples"] += cur[1]
+            d["rows"][(m.group(2), int(m.group(3), 16), tuple(int(x, 16) for x in m.group(4).split()))] += int(m.group(1))
             continue
         m = re.match(r"\s+([\d.]+)% (elf|sys|jit|incl|wait) (.*)", line)
         if not m:
@@ -156,6 +173,65 @@ def main():
         print("-- window %d, %s: who is behind its %d samples inside a system call or a copy routine" % (win, thread, n))
         for chain, pct in merged.most_common(top + 4):
             print("  %5.1f%%  %s" % (pct, "  <-  ".join(chain)))
+
+    # v02.94: whole call chains ("fold" lines) - every frame named, callers only where a CALL ends before them
+    def frames(kind, leaf, callers):
+        if kind == "elf":
+            out = [fn(leaf)]
+        elif kind == "sys":
+            out = [ps4hook.syscall_name("0x%x" % leaf)[0]]
+        else:
+            out = ["recompiled code"]
+        for a in callers:
+            if code is None or code.after_call(a):
+                name = fn(a)
+                if name != out[-1]:
+                    out.append(name)
+        return out
+
+    def table(counter, samples, n, indent="  ", sep="  <-  "):
+        for path, c in counter.most_common(n):
+            if path:
+                print("%s%5.1f%%  %s" % (indent, 100.0 * c / samples, sep.join(path)))
+
+    queries = [q for q in opt["--callers"].split(",") if q]
+    for thread, d in folds.items():
+        samples = max(d["samples"], 1)
+        named = [(frames(*row), c) for row, c in d["rows"].items()]
+        covered = sum(c for fr, c in named)
+        print()
+        print("== %s: whole call chains for %d of %d samples (%.0f%%), %d window(s)" % (
+            thread, covered, samples, 100.0 * covered / samples, len(d["windows"])))
+        by_caller = collections.Counter()
+        deeper = {}
+        for fr, c in named:
+            if fr[0] in copies:
+                key = tuple(fr[:2])
+                by_caller[key] += c
+                deeper.setdefault(key, collections.Counter())[tuple(fr[2:4])] += c
+        total = sum(by_caller.values())
+        print("-- the copy routines: %.1f%% of the thread, by caller (and the callers' callers)" % (100.0 * total / samples))
+        for key, c in by_caller.most_common(top):
+            print("  %5.1f%%  %s" % (100.0 * c / samples, "  <-  ".join(key)))
+            table(deeper[key], samples, 3, "            <-  ")
+        for q in queries:
+            incl = 0
+            above = collections.Counter()
+            below = collections.Counter()
+            for fr, c in named:
+                ks = [k for k, name in enumerate(fr) if q in name]
+                if not ks:
+                    continue
+                k = ks[0]  # the frame nearest to where the sample was
+                incl += c
+                above[tuple(fr[k + 1:k + 4]) or ("(top of the chain)",)] += c
+                below[(fr[k - 1] if k else "(its own code)",) + ((fr[0],) if k > 1 else ())] += c
+            print("-- '%s': on the call chain of %.1f%% of the thread's samples" % (q, 100.0 * incl / samples))
+            if incl:
+                print("   reached through:")
+                table(above, samples, top, "     ")
+                print("   the time under it, by what it calls (and the function the sample was in):")
+                table(below, samples, top, "     ", "  ...  ")
 
 
 if __name__ == "__main__":
