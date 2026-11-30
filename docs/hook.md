@@ -1883,8 +1883,11 @@ rpcs3-t94`), not run on a console yet. The run that is owed, base PS4, about 15 
 
     python tools/push_exe.py 192.168.0.90 causes rpcs3-t94
     python tools/ab_setting.py 192.168.0.90 2 sonic "Video/Multithreaded RSX = true" --exe causes --sample
-    python tools/samples_log.py out/samples-sonic-own-1.log --threads rsx::thread --callers flush_command_queue,ioctl,sync_dma_impl
+    python tools/samples_log.py out/samples-sonic-own-1.log --elf <oelf>/v02.93-causes.elf --threads rsx::thread \n        --callers flush_command_queue,ioctl,sync_dma_impl        (the test build's own symbols: push_exe.py saves them)
     python tools/push_exe.py 192.168.0.90 --remove causes
+
+(`tools/sample_scenes.py <ip> tekken --exe causes` samples another game's scenes in the test build and fetches the
+log the same way.)
 
 What it is to decide: (1) what Sonic's requested submits are for (9.4% of its RSX thread) - a memory read the game
 does every frame, or the conditional-render hint - and whether they can be served without a submit each; (2) whose
