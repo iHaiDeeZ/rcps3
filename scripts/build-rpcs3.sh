@@ -4,4 +4,4 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/ps4-env.sh"
-ninja -C "$PS4_BUILD_ROOT/build/rpcs3" -j"${JOBS:-16}" "$@"
+ninja -C "${RPCS3_BUILD:-$PS4_BUILD_ROOT/build/rpcs3}" -j"${JOBS:-16}" "$@"

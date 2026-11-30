@@ -20913,10 +20913,10 @@ index 000000000..80c8374bf
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..fb3723bc0
+index 000000000..2a5110078
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3323 @@
+@@ -0,0 +1,3376 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21113,6 +21113,22 @@ index 000000000..fb3723bc0
 +// if it is clearly better. (Spinning out the rest of the sleep instead, v01.41, cost CPU for nothing.)
 +extern "C" int32_t ps4_add_hr_timer_event(OrbisKernelEqueue, int32_t, OrbisKernelTimespec*, void*) __asm__("sceKernelAddHRTimerEvent");
 +std::atomic<int> g_hr_sleep_state{0}; // 1: in use (precise, and wanted by the running game)
++
++#ifdef PS4_PGO_GENERATE
++// v02.91 (docs/pgo.md): the instrumented build. Every function of the emulator's own code counts the edges it takes
++// (clang -fprofile-generate); the next build is laid out and inlined by those counts (-fprofile-use). Of compiler-rt's
++// profile runtime only the part that writes the counts into a buffer is linked (scripts/build-pgo-runtime.sh): its
++// file code, its start-up hook and its exit handler are not - the buffer is written to a file here, when the hook's
++// "pgo-dump" asks (a game start through boot / boot-direct is a new process: dump before it)
++extern "C"
++{
++	u64 __llvm_profile_get_size_for_buffer(void);
++	int __llvm_profile_write_buffer(char* buffer);
++	void __llvm_profile_reset_counters(void);
++	// (instrumented code refers to this variable to pull the runtime's start-up object into the link: not wanted)
++	int __llvm_profile_runtime = 0;
++}
++#endif
 +std::atomic<bool> g_hr_sleep_precise{false}; // measured at startup
 +std::atomic<bool> g_hr_sleep_wanted{false};  // /data/rpcs3/precise-sleep-<title ID> exists
 +
@@ -23221,6 +23237,39 @@ index 000000000..fb3723bc0
 +				ps4_trace("cfg: settings saved to config.yml");
 +			}
 +		}
++		else if (cmd == "pgo-dump" || cmd == "pgo-reset")
++		{
++#ifdef PS4_PGO_GENERATE
++			if (cmd == "pgo-reset")
++			{
++				__llvm_profile_reset_counters();
++				ps4_trace("pgo: counters set to zero");
++			}
++			else
++			{
++				// /data/rpcs3/pgo/<name>.profraw (letters, digits, - and _; "rpcs3" without a name)
++				std::string name = t.size() >= 2 ? t[1] : std::string("rpcs3");
++
++				for (char& c : name)
++				{
++					if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'))
++					{
++						c = '_';
++					}
++				}
++
++				const u64 size = __llvm_profile_get_size_for_buffer();
++				std::vector<char> buffer(size);
++				const int failed = __llvm_profile_write_buffer(buffer.data());
++				fs::create_dir(ps4::c_data_root + "/pgo");
++				const std::string path = ps4::c_data_root + "/pgo/" + name + ".profraw";
++				const bool ok = !failed && fs::write_file(path, fs::rewrite, buffer);
++				ps4_trace("pgo: %s, %llu bytes%s", path.c_str(), static_cast<unsigned long long>(size), ok ? "" : " - NOT written");
++			}
++#else
++			ps4_trace("pgo: this build collects no profile (docs/pgo.md)");
++#endif
++		}
 +		else if (cmd == "boost-tip")
 +		{
 +			// the PS4 Pro Boost Mode tip, now, on any console (to look at it)
@@ -23990,6 +24039,10 @@ index 000000000..fb3723bc0
 +	}
 +
 +	ps4_opts_apply();
++
++#ifdef PS4_PGO_GENERATE
++	ps4_trace("pgo: this is the instrumented build - it counts for a profile and runs slower; \"pgo-dump <name>\" writes /data/rpcs3/pgo/<name>.profraw");
++#endif
 +
 +	// (v02.85 asked here whether the app may use the eighth core: no - scePthreadSetaffinity 0x80020001 and the
 +	// kernel's cpuset_setaffinity errno 1, operation not permitted, for mask 80 and ff alike. The hook's "cores test"

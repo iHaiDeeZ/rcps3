@@ -21,6 +21,35 @@ set(PS4_RUNTIME_SOURCES
 # than baseline x86-64 (SSE2).
 add_compile_options(-march=btver2)
 
+# Profile-guided optimisation of the emulator's own code (docs/pgo.md; not the recompiled game
+# code, and not the prebuilt LLVM and Mesa):
+#   -DPS4_PGO=generate                        the instrumented build: every function counts its
+#                                             edges; the hook's "pgo-dump" writes the counts
+#   -DPS4_PGO=use -DPS4_PGO_DATA=<.profdata>  the build laid out and inlined by those counts
+# generate: edge counters only (-disable-vp: no value profiling, so instrumented code calls
+# nothing - the allocator and the signal handlers are instrumented like everything else).
+set(PS4_PGO "" CACHE STRING "Profile-guided optimisation: generate, use or empty")
+set(PS4_PGO_DATA "" CACHE FILEPATH "The merged profile (llvm-profdata) for PS4_PGO=use")
+set(PS4_PGO_RUNTIME "$ENV{HOME}/rpcs3-build/sysroot/lib/libps4_profile.a" CACHE FILEPATH
+    "compiler-rt's profile runtime for the PS4 (scripts/build-pgo-runtime.sh)")
+if (PS4_PGO STREQUAL "generate")
+    if (NOT EXISTS "${PS4_PGO_RUNTIME}")
+        message(FATAL_ERROR "PS4_PGO=generate: no ${PS4_PGO_RUNTIME} (scripts/build-pgo-runtime.sh)")
+    endif ()
+    add_compile_options(-fprofile-generate -mllvm -disable-vp=true)
+    add_compile_definitions(PS4_PGO_GENERATE=1)
+    message(STATUS "PS4_PGO: the instrumented build (it runs slower and writes a profile on \"pgo-dump\")")
+elseif (PS4_PGO STREQUAL "use")
+    if (NOT EXISTS "${PS4_PGO_DATA}")
+        message(FATAL_ERROR "PS4_PGO=use: no profile at PS4_PGO_DATA='${PS4_PGO_DATA}'")
+    endif ()
+    add_compile_options(-fprofile-use=${PS4_PGO_DATA}
+        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin)
+    message(STATUS "PS4_PGO: optimised with ${PS4_PGO_DATA}")
+elseif (NOT PS4_PGO STREQUAL "")
+    message(FATAL_ERROR "PS4_PGO is '${PS4_PGO}': generate, use or empty")
+endif ()
+
 # System libc heap: system modules (Piglet: program links, shader compiles, command buffers)
 # allocate from it, and OpenOrbis' crt1.o leaves its size at the ~12.7 MiB default, which
 # Dolphin exhausts within minutes. Link a copy of crt1.o declaring an explicit sceLibcHeapSize.
@@ -94,6 +123,21 @@ string(REPLACE "*(.data .data.*)"
 		KEEP(*(pb_defaults))
 		__stop_pb_defaults = .;"
     PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
+# PS4_PGO=generate: the profile's sections (counters, per-function records, names) inside .data
+# for the same reason, with the bounds compiler-rt's runtime asks the linker for.
+if (PS4_PGO STREQUAL "generate")
+    set(_ps4_prf "")
+    foreach (sect __llvm_prf_cnts __llvm_prf_data __llvm_prf_names __llvm_prf_vnds __llvm_prf_vns
+                  __llvm_prf_vtab __llvm_prf_bits __llvm_covinit)
+        string(APPEND _ps4_prf "
+		. = ALIGN(8);
+		__start_${sect} = .;
+		KEEP(*(${sect}))
+		__stop_${sect} = .;")
+    endforeach ()
+    string(REPLACE "		__stop_pb_defaults = .;" "		__stop_pb_defaults = .;${_ps4_prf}"
+        PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
+endif ()
 file(WRITE ${PS4_LINK_SCRIPT} "${PS4_LINK_SCRIPT_TEXT}")
 string(REPLACE "${PS4_LINK_SCRIPT_IN}" "${PS4_LINK_SCRIPT}" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
 if (NOT CMAKE_EXE_LINKER_FLAGS MATCHES "ps4-link.x")
@@ -155,6 +199,10 @@ endfunction()
 function(ps4_add_eboot target)
     separate_arguments(_wraps UNIX_COMMAND "${PS4_WRAP_LINK_FLAGS}")
     target_link_options(${target} PRIVATE ${_wraps})
+    if (PS4_PGO STREQUAL "generate")
+        # (ld.lld is called directly: no compiler driver to add the profile runtime)
+        target_link_libraries(${target} PRIVATE ${PS4_PGO_RUNTIME})
+    endif ()
     set(out_dir ${CMAKE_CURRENT_BINARY_DIR}/${target}_eboot)
     add_custom_command(
         OUTPUT ${out_dir}/eboot.bin

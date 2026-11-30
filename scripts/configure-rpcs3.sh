@@ -6,7 +6,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/ps4-env.sh"
 SRC="${RPCS3_SRC:-$PS4_BUILD_ROOT/src/rpcs3}"
-BUILD="$PS4_BUILD_ROOT/build/rpcs3"
+BUILD="${RPCS3_BUILD:-$PS4_BUILD_ROOT/build/rpcs3}" # RPCS3_BUILD: another build folder (the instrumented build of docs/pgo.md)
 SYSROOT="$PS4_BUILD_ROOT/sysroot"
 export PS4_SYSROOT="$SYSROOT"
 export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig"

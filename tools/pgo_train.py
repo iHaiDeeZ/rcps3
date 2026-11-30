@@ -1,0 +1,236 @@
+"""pgo_train.py <console ip> <output folder> [scene ...]
+
+The training run for a profile-guided build (docs/pgo.md): with the instrumented build installed and RPCS3 running,
+starts the games below one after the other, plays each into a scene that is typical for it, and has the emulator write
+its counts ("pgo-dump <scene>" -> /data/rpcs3/pgo/<scene>.profraw) before the next start - a game start is a new
+process, and the counts live in the process. The .profraw files are fetched into <output folder> and deleted on the
+console. Merge them afterwards:  llvm-profdata-21 merge -o rpcs3.profdata <output folder>/*.profraw
+
+Scenes (default: all, about 25 minutes):
+  tekken    Tekken 6: Offline Mode menu, then a Practice fight (RSX FIFO Fast, the fast path, SPU heavy)
+  infamous  inFamous: its title scene, 10,000 draws a frame (the RSX thread at its limit, FIFO Atomic)
+  gta       Grand Theft Auto IV: intro skipped, the first game scene (SPU jobs, call lists, 2,000 draws)
+  sonic     Sonic the Hedgehog: title, menus, a 3D scene (blind Start / Cross presses)
+  ttt2      Tekken Tag Tournament 2: notice, film, menu, the title's demo fight
+  dmc4      Devil May Cry 4: logos and its demo
+The games' disc images are expected in /data/rpcs3/games under the names in ISO below.
+"""
+import ftplib, os, re, socket, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ps4hook
+
+ISO = {
+    "tekken": "Tekken 6 (USA) (En,Ja,Fr,De,Es,It,Ko,Ru).iso",
+    "infamous": "Infamous (USA) (En,Fr,Es) (v02.00).iso",
+    "gta": "Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso",
+    "sonic": "Sonic the Hedgehog (USA) (En,Ja,Fr,De,Es,It).iso",
+    "ttt2": "Tekken Tag Tournament 2 (USA) (En,Ja,Fr,De,Es,It,Ko,Ru).iso",
+    "dmc4": "Devil May Cry 4 (USA).iso",
+}
+
+
+class Lost(Exception):
+    pass
+
+
+def boot(ip, iso):
+    """boot-direct restarts the process: send it on a plain socket, then wait for the hook to come back"""
+    s = socket.create_connection((ip, ps4hook.PORT), timeout=30)
+    try:
+        s.recv(4096)
+    except OSError:
+        pass
+    s.sendall(("boot-direct /data/rpcs3/games/" + iso + "\n").encode())
+    time.sleep(3)
+    s.close()
+    t0 = time.time()
+    while time.time() - t0 < 180:
+        time.sleep(3)
+        try:
+            h = ps4hook.Hook(ip, timeout=60)
+        except OSError:
+            continue
+        m = re.search(r"^uptime +(\d+)", h.cmd("info"), re.M)
+        if m and int(m.group(1)) < 120:
+            return h
+        h.close()
+    raise Lost("the app did not come back after boot-direct")
+
+
+class Run:
+    def __init__(self, ip, scene):
+        self.ip = ip
+        self.h = boot(ip, ISO[scene])
+        self.seen = None
+        self.up = 0.0
+        self.seen_at = time.time()
+
+    def cmd(self, c):
+        try:
+            return self.h.cmd(c)
+        except Exception as e:
+            raise Lost("hook lost (%s)" % type(e).__name__)
+
+    def report(self):
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            time.sleep(1.0)
+            st = self.cmd("status")
+            m = re.search(r"\[\s*([\d.]+)\] perf: ([\d.]+) frames/s.*?\| (.*)", st)
+            if not m or m.group(1) == self.seen:
+                continue
+            up = float(m.group(1))
+            if up < self.up - 20:
+                raise Lost("the app restarted (a game thread died?)")
+            self.seen = m.group(1); self.up = up; self.seen_at = time.time()
+            d = re.search(r"draws/frame median (\d+)", st)
+            return up, float(m.group(2)), int(d.group(1)) if d else 0, m.group(3)
+        raise Lost("no report for 60 s")
+
+    def now(self):
+        return self.up + (time.time() - self.seen_at)
+
+    def wait_up(self, t):
+        while self.now() < t:
+            self.report()
+
+    def until(self, lo, hi, limit, what, presses=()):
+        """reports until the draws are within [lo, hi]; the presses given, in turn, one per report meanwhile"""
+        t0 = time.time(); k = 0; up = fps = draws = 0
+        while time.time() - t0 < limit:
+            up, fps, draws, thr = self.report()
+            if lo <= draws <= hi:
+                print("  %s at %.0f s (%.1f fps, %d draws)" % (what, up, fps, draws), flush=True)
+                return True
+            if presses:
+                self.press(presses[k % len(presses)]); k += 1
+        print("  %s: not reached (%d draws, %.1f fps at %.0f s) - going on" % (what, draws, fps, up), flush=True)
+        return False
+
+    def press(self, b, pause=0.0):
+        self.cmd("press " + b)
+        if pause:
+            time.sleep(pause)
+
+    def stay(self, seconds, what):
+        t0 = time.time(); rows = []
+        while time.time() - t0 < seconds:
+            up, fps, draws, thr = self.report()
+            rows.append((fps, draws))
+        if rows:
+            print("  %s: %.0f s, %.1f fps at %.0f draws" % (what, seconds, sum(r[0] for r in rows) / len(rows),
+                                                          sum(r[1] for r in rows) / len(rows)), flush=True)
+
+    def dump(self, name, out):
+        self.cmd("pgo-dump " + name)
+        time.sleep(4)
+        line = [l for l in self.cmd("trace 40").splitlines() if "pgo:" in l]
+        print("  " + (line[-1].strip()[:150] if line else "no pgo: line in the trace - is this the instrumented build?"), flush=True)
+        f = ftplib.FTP(); f.connect(self.ip, 2121, timeout=120); f.login()
+        path = "/data/rpcs3/pgo/%s.profraw" % name
+        local = os.path.join(out, name + ".profraw")
+        try:
+            with open(local, "wb") as fh:
+                f.retrbinary("RETR " + path, fh.write)
+            f.delete(path)
+            print("  fetched %s (%.1f MiB)" % (local, os.path.getsize(local) / 1048576.0), flush=True)
+        except ftplib.all_errors as e:
+            print("  fetching %s failed: %s" % (path, e), flush=True)
+        f.quit()
+
+    def close(self):
+        try:
+            self.h.close()
+        except Exception:
+            pass
+
+
+def scene_tekken(r):
+    r.wait_up(80)
+    r.press("start", 6); r.press("start", 6); r.press("cross", 10)
+    r.press("down", 0.6); r.press("cross", 9)
+    if r.until(520, 720, 45, "the Offline Mode menu"):
+        r.stay(25, "menu")
+        for k in range(6):
+            r.press("down", 0.5)
+        for k in range(4):
+            r.press("cross", 3)
+        time.sleep(50)
+        if r.until(600, 1400, 80, "the Practice fight"):
+            r.stay(70, "fight")
+
+
+def scene_infamous(r):
+    if r.until(9000, 99999, 300, "the title"):
+        r.stay(60, "title")
+
+
+def scene_gta(r):
+    while True:
+        up, fps, draws, thr = r.report()
+        if (up >= 150 and draws >= 300) or up > 360:
+            break
+    r.report()
+    for n in range(5):
+        r.press("cross")
+        ok = False
+        for k in range(3):
+            up, fps, draws, thr = r.report()
+            if (fps >= 20 and draws < 200) or draws >= 1300:
+                ok = True
+                break
+        if ok:
+            break
+    if r.until(1300, 99999, 120, "the game scene"):
+        r.stay(100, "game scene")
+
+
+def scene_sonic(r):
+    r.wait_up(85)
+    if r.until(900, 99999, 240, "a 3D scene", presses=("start", "cross")):
+        r.stay(60, "3D scene")
+    else:
+        r.stay(20, "menus")
+
+
+def scene_ttt2(r):
+    r.wait_up(70)
+    r.press("cross", 10); r.press("cross", 10); r.press("cross", 14); r.press("start", 20)
+    if r.until(250, 99999, 150, "menu or demo fight"):
+        r.stay(110, "menu / demo fight")
+
+
+def scene_dmc4(r):
+    r.wait_up(60)
+    r.stay(150, "logos and demo")
+
+
+SCENES = {"tekken": scene_tekken, "infamous": scene_infamous, "gta": scene_gta, "sonic": scene_sonic,
+          "ttt2": scene_ttt2, "dmc4": scene_dmc4}
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    ip, out = sys.argv[1], sys.argv[2]
+    scenes = sys.argv[3:] or list(SCENES)
+    os.makedirs(out, exist_ok=True)
+    t0 = time.time()
+    for scene in scenes:
+        print("== %s (%.0f min in)" % (scene, (time.time() - t0) / 60), flush=True)
+        r = None
+        try:
+            r = Run(ip, scene)
+            SCENES[scene](r)
+            r.dump(scene, out)
+        except Lost as e:
+            print("  LOST: %s" % e, flush=True)
+        finally:
+            if r:
+                r.close()
+    print("done in %.0f min" % ((time.time() - t0) / 60), flush=True)
+
+
+if __name__ == "__main__":
+    main()

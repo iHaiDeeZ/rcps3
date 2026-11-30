@@ -7,7 +7,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/ps4-env.sh"
-BUILD="$PS4_BUILD_ROOT/build/rpcs3"
+BUILD="${RPCS3_BUILD:-$PS4_BUILD_ROOT/build/rpcs3}"
 EBOOT="$BUILD/rpcs3/ps4/rpcs3_ps4_eboot/eboot.bin"
 VERSION="${RPCS3_VERSION:-01.00}"
 HOST="ftp://${PS4_HOST:-192.168.0.90}:${PS4_FTP_PORT:-2121}"
