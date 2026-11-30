@@ -6,13 +6,14 @@ its counts ("pgo-dump <scene>" -> /data/rpcs3/pgo/<scene>.profraw) before the ne
 process, and the counts live in the process. The .profraw files are fetched into <output folder> and deleted on the
 console. Merge them afterwards:  llvm-profdata-21 merge -o rpcs3.profdata <output folder>/*.profraw
 
-Scenes (default: all, about 25 minutes):
+Scenes (default: all, about 30 minutes; PGO_TRAIN_VERBOSE=1 prints every 5 s report):
   tekken    Tekken 6: Offline Mode menu, then a Practice fight (RSX FIFO Fast, the fast path, SPU heavy)
   infamous  inFamous: its title scene, 10,000 draws a frame (the RSX thread at its limit, FIFO Atomic)
   gta       Grand Theft Auto IV: intro skipped, the first game scene (SPU jobs, call lists, 2,000 draws)
   sonic     Sonic the Hedgehog: title, menus, a 3D scene (blind Start / Cross presses)
   ttt2      Tekken Tag Tournament 2: notice, film, menu, the title's demo fight
-  dmc4      Devil May Cry 4: logos and its demo
+  dmc4      Devil May Cry 4: start-up and logos, nothing pressed (on v02.91 it then sat at a static screen: its
+            loading and menu code only. No blind presses here - a New Game could write over the save data)
 The games' disc images are expected in /data/rpcs3/games under the names in ISO below.
 """
 import ftplib, os, re, socket, sys, time
@@ -30,18 +31,22 @@ ISO = {
 }
 
 
+VERBOSE = bool(os.environ.get("PGO_TRAIN_VERBOSE"))  # every 5 s report on its own line: the timeline of a start
+
+
 class Lost(Exception):
     pass
 
 
-def boot(ip, iso):
-    """boot-direct restarts the process: send it on a plain socket, then wait for the hook to come back"""
+def boot(ip, iso, exe=None):
+    """boot-direct restarts the process: send it on a plain socket, then wait for the hook to come back.
+    exe: "twin" / "main" - the package's second or first executable (the hook's boot-exe, tools/ab_twin.py)"""
     s = socket.create_connection((ip, ps4hook.PORT), timeout=30)
     try:
         s.recv(4096)
     except OSError:
         pass
-    s.sendall(("boot-direct /data/rpcs3/games/" + iso + "\n").encode())
+    s.sendall((("boot-exe %s " % exe if exe else "boot-direct ") + "/data/rpcs3/games/" + iso + "\n").encode())
     time.sleep(3)
     s.close()
     t0 = time.time()
@@ -59,9 +64,9 @@ def boot(ip, iso):
 
 
 class Run:
-    def __init__(self, ip, scene):
+    def __init__(self, ip, scene, exe=None):
         self.ip = ip
-        self.h = boot(ip, ISO[scene])
+        self.h = boot(ip, ISO[scene], exe)
         self.seen = None
         self.up = 0.0
         self.seen_at = time.time()
@@ -85,7 +90,10 @@ class Run:
                 raise Lost("the app restarted (a game thread died?)")
             self.seen = m.group(1); self.up = up; self.seen_at = time.time()
             d = re.search(r"draws/frame median (\d+)", st)
-            return up, float(m.group(2)), int(d.group(1)) if d else 0, m.group(3)
+            draws = int(d.group(1)) if d else 0
+            if VERBOSE:
+                print("    %6.0f s %6.1f fps %6d draws" % (up, float(m.group(2)), draws), flush=True)
+            return up, float(m.group(2)), draws, m.group(3)
         raise Lost("no report for 60 s")
 
     def now(self):
@@ -195,7 +203,11 @@ def scene_sonic(r):
 
 
 def scene_ttt2(r):
+    # the presses count from the first screen, not from the start: on the instrumented build's first start the
+    # game was still loading at 70 s (nothing drawn until ~120 s) and all four presses went nowhere
     r.wait_up(70)
+    r.until(1, 99999, 200, "the first screen")
+    time.sleep(6)
     r.press("cross", 10); r.press("cross", 10); r.press("cross", 14); r.press("start", 20)
     if r.until(250, 99999, 150, "menu or demo fight"):
         r.stay(110, "menu / demo fight")

@@ -18,6 +18,22 @@ STAGE="$PS4_BUILD_ROOT/build/rpcs3-stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/sce_sys"
 cp "$EBOOT" "$STAGE/eboot.bin"
+# RPCS3_TWIN=<another build folder>: its executable goes in as eboot-twin.bin - the same source built another way
+# (the plain build next to the profile-guided one, docs/pgo.md). The hook's "boot-exe twin <path>" starts a game in
+# it, so two builds are compared on one install, start after start.
+TWIN="${RPCS3_TWIN:-}"
+if [ -n "$TWIN" ]; then
+    [ -f "$TWIN/rpcs3/ps4/rpcs3_ps4_eboot/eboot.bin" ] || { echo "missing the twin's eboot.bin in $TWIN" >&2; exit 1; }
+    cp "$TWIN/rpcs3/ps4/rpcs3_ps4_eboot/eboot.bin" "$STAGE/eboot-twin.bin"
+fi
+# what a build folder is, as the hook's "info" says it ("build ..."): PS4_PGO in its CMakeCache.txt
+kind() {
+    case "$(sed -n 's/^PS4_PGO:[A-Z]*=//p' "$1/CMakeCache.txt")" in
+        use) echo profile-guided ;;
+        generate) echo instrumented ;;
+        *) echo plain ;;
+    esac
+}
 cp "$HERE/../sce_sys/icon0.png" "$STAGE/sce_sys/"
 echo "$VERSION" > "$STAGE/version.txt"
 # RPCS3's per-game recommended settings (scripts/make-config-db.py), applied at boot as on desktop
@@ -46,6 +62,13 @@ cp "$PKG" "$HERE/../out/rpcs3-v$VERSION$SUFFIX.pkg"
 mkdir -p "$PS4_BUILD_ROOT/oelf"
 cp "$BUILD/rpcs3/ps4/rpcs3_ps4_eboot/rpcs3_ps4.oelf" "$PS4_BUILD_ROOT/oelf/v$VERSION.oelf"
 cp "$BUILD/bin/rpcs3_ps4" "$PS4_BUILD_ROOT/oelf/v$VERSION.elf"
+if [ -n "$TWIN" ]; then
+    # two executables: each one's symbols by its kind as well (tools/ps4hook.py picks v<version>-<build>.elf)
+    cp "$BUILD/bin/rpcs3_ps4" "$PS4_BUILD_ROOT/oelf/v$VERSION-$(kind "$BUILD").elf"
+    cp "$TWIN/bin/rpcs3_ps4" "$PS4_BUILD_ROOT/oelf/v$VERSION-$(kind "$TWIN").elf"
+    cp "$TWIN/rpcs3/ps4/rpcs3_ps4_eboot/rpcs3_ps4.oelf" "$PS4_BUILD_ROOT/oelf/v$VERSION-$(kind "$TWIN").oelf"
+    echo "twin: eboot.bin is the $(kind "$BUILD") build, eboot-twin.bin the $(kind "$TWIN") one"
+fi
 if [ "${1:-}" = upload ]; then
     # Only the current rpcs3 package in the installer list (older test builds are rebuildable)
     for old in $(curl -s --max-time 30 --list-only "$HOST/data/pkg/" | grep -E '^IV0000-RPCS00001_00-.*\.pkg$|^rpcs3-v.*\.pkg$' || true); do

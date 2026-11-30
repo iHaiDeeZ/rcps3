@@ -1,12 +1,14 @@
 # Profile-guided build
 
 The emulator's own C++ - the RSX thread's FIFO reader and draw path, the Vulkan backend, the lv2 system calls, the
-SPU channel and MFC code, the port's runtime - compiled with the counts of a real run: the compiler lays the hot
-paths out in a row, inlines where it is hot and stops spending space where it is cold. It does **not** touch the
-recompiled game code (what RPCS3's LLVM recompilers make of PPU and SPU programs at run time), nor the prebuilt LLVM
-and Mesa libraries.
+SPU channel and MFC code, the port's runtime - compiled with the counts of a real run: the compiler inlines more
+where it is hot, puts the blocks of a function in the order they run and the hot functions next to each other. It
+does **not** touch the recompiled game code (what RPCS3's LLVM recompilers make of PPU and SPU programs at run time),
+nor the prebuilt LLVM and Mesa libraries.
 
 Three steps: an instrumented build that counts, a training run on the console, and the build that uses the counts.
+A package can carry the plain build next to the profile-guided one (its *twin*), so that both are measured on one
+install - see "Comparing two builds" below.
 
 ## 0. Once: the profiling runtime
 
@@ -39,29 +41,94 @@ create-fself would cut them off), the runtime linked in, and `PS4_PGO_GENERATE` 
 | `pgo-dump [name]` | writes the counts so far to `/data/rpcs3/pgo/<name>.profraw` (`rpcs3` without a name) |
 | `pgo-reset` | sets the counters to zero |
 
-The boot trace says `pgo: this is the instrumented build ...`. It runs slower; it is for the training run only.
+The boot trace says `pgo: this is the instrumented build ...`, the hook's `info` says `build instrumented`. It runs
+slower (v02.91: Tekken 6's menu 48 instead of 51-52 fps, its Practice fight 31 instead of 41, inFamous' title 5.7
+instead of 7.4; Grand Theft Auto IV's game scene, which waits on recompiled SPU code, the same 6-7): it is for the
+training run only. A dump is 7.6 MB (394,000 counters of 53,700 functions) and takes half a second.
 
 ## 2. The training run
 
-With the instrumented package installed and RPCS3 at its game list:
+With the instrumented package installed and RPCS3 running:
 
     python tools/pgo_train.py 192.168.0.90 <folder for the profiles>
 
-About 25 minutes: Tekken 6 (menu, Practice fight), inFamous (title), Grand Theft Auto IV (game scene), Sonic the
+About 30 minutes: Tekken 6 (menu, Practice fight), inFamous (title), Grand Theft Auto IV (game scene), Sonic the
 Hedgehog, Tekken Tag Tournament 2 (demo fight), Devil May Cry 4 - each started, played into its scene, dumped
 (`pgo-dump <scene>`) and fetched before the next start: a game start is a new process, and the counts are the
-process's. Then, on the PC:
+process's. `PGO_TRAIN_VERBOSE=1` prints every 5 s report (the timeline of each start). Then, on the PC:
 
     llvm-profdata-21 merge -o ~/rpcs3-build/pgo/rpcs3.profdata <folder>/*.profraw
 
+`llvm-profdata-21 show --detailed-summary --topn=40 <profdata>` says what the profile calls hot. It is also a map of
+the emulator's own busiest loops, whatever is done with it.
+
 ## 3. The optimised build
 
-The normal build folder, configured once with the profile; every later build uses it:
-
-    unset RPCS3_BUILD
+    export RPCS3_BUILD=~/rpcs3-build/build/rpcs3-opt
     bash scripts/configure-rpcs3.sh -DPS4_PGO=use -DPS4_PGO_DATA=$HOME/rpcs3-build/pgo/rpcs3.profdata
     bash scripts/build-rpcs3.sh -k 0
+
+(or the normal build folder configured that way, once the profile-guided build is the one that ships). Every object
+depends on the profile and ninja does not know it: after a new profile, `ninja -C $RPCS3_BUILD -t clean` first.
+
+`PS4_PGO=use` is `-fprofile-use` with LLVM's defaults changed where they would cost what the training run did not
+reach - what one game never enters (a texture format, a system call, the PPU interpreter) is another game's every
+frame:
+
+| option | LLVM's default with a profile | here |
+|---|---|---|
+| `-mllvm -pgso=false` | code that is not hot is compiled for size | compiled as before, -O3 |
+| `-mllvm -inline-cold-callsite-threshold=250` | a call the training run never made is inlined only if tiny (45) | -O3's plain threshold |
+| `-mllvm -inlinecold-threshold=250` | the same for a function it never entered | -O3's plain threshold |
+
+What the profile then adds: more inlining where it is hot, the blocks of a function in the order they run, and - by
+the linker script - the hot functions in one piece. With a profile clang names the section of a hot function
+`.text.hot.` and of one the training run never or hardly entered `.text.unlikely.`; the script's single rule for all
+of `.text` would have left each where its object file is, spread over 100 MB. `PS4_PGO=use` orders them as GNU ld
+does: unlikely, exit, start-up, hot (between `__text_hot_start` and `__text_hot_end`), the rest.
+
+`PS4_PGO_USE` is defined: the boot trace says `build: profile-guided`, the hook's `info` `build profile-guided`
+(`plain` for a build without a profile).
 
 Functions that changed since the training run are compiled without their counts (clang says so only with
 `-Wprofile-instr-out-of-date`, which the build switches off); a new training run is due when much of the hot code has
 changed. Back to a build without the profile: `-DPS4_PGO=` at configure.
+
+## Comparing two builds: the twin
+
+Frame rates differ from start to start by more than a careful optimisation gains, and an install between two
+measurements makes it worse. So a package can carry two executables built from the same source:
+
+    RPCS3_VERSION=XX.YY RPCS3_BUILD=~/rpcs3-build/build/rpcs3-opt RPCS3_TWIN=~/rpcs3-build/build/rpcs3 \
+        bash scripts/package-rpcs3.sh
+
+`eboot.bin` is `RPCS3_BUILD`'s (what the PS4 starts), `eboot-twin.bin` is `RPCS3_TWIN`'s (the package grows by its
+116 MB). The hook's
+
+    boot-exe twin <path>        (boot-exe main <path>, or boot-exe <executable> <path>)
+
+starts a game as `boot-direct` does, in the twin: the restart is `sceSystemServiceLoadExec` with that file instead of
+`/app0/eboot.bin`. The boot trace says which build runs (`build: plain | the package has a twin executable ...`), and
+so does `info`. The symbols of both are kept (`~/rpcs3-build/oelf/v<version>-<build>.elf`; `tools/ps4hook.py`
+picks the running one's for `top`).
+
+Both run the same compiled game code: the PPU and SPU object caches are keyed by the code and the settings, not by
+the executable. Only the keys that find an SPU object before LLVM's passes (`spu-obj-early`) hold the build, so the
+first start of a game in either executable takes the 25 s longer that the first start on a new version takes.
+
+    python tools/ab_twin.py 192.168.0.90 <rounds> <scene> [scene ...]
+
+starts both in turn (main, twin, then twin, main in the next round), plays each into the scene and takes the 5 s
+reports there; at the end the means of either build's starts and the difference. Scenes: `infamous` (title, 10,000
+draws: the RSX thread at its limit), `tekken` (Offline Mode menu, Practice fight), `sonic` (the first 3D scene). About
+2.5 minutes a start for inFamous, 3.5 for Sonic, 4.5 for Tekken 6.
+
+## The profile in use
+
+v02.92 is built with `~/rpcs3-build/pgo/rpcs3-v02.91-no-sonic.profdata` (a copy is in `out/pgo/` of the repository
+folder, the raw dumps in `out/pgo/raw/`; neither is in git): Tekken 6, inFamous, Grand Theft Auto IV, Tekken Tag
+Tournament 2 (two starts: loading only, and title with demo fight), Devil May Cry 4 (start-up and a static screen)
+and the game list, all taken with v02.91. 94.9 billion counts; a block is hot from 464,279 on (4,399 of 393,669).
+
+**Sonic the Hedgehog's dump (`sonic.profraw`) is left out on purpose** until the comparison on v02.92 is done: its 3D
+scene is the test of a game the build was not trained on. After that, merge all of them.

@@ -36,15 +36,34 @@ if (PS4_PGO STREQUAL "generate")
     if (NOT EXISTS "${PS4_PGO_RUNTIME}")
         message(FATAL_ERROR "PS4_PGO=generate: no ${PS4_PGO_RUNTIME} (scripts/build-pgo-runtime.sh)")
     endif ()
-    add_compile_options(-fprofile-generate -mllvm -disable-vp=true)
+    add_compile_options(-fprofile-generate "SHELL:-mllvm -disable-vp=true")
     add_compile_definitions(PS4_PGO_GENERATE=1)
     message(STATUS "PS4_PGO: the instrumented build (it runs slower and writes a profile on \"pgo-dump\")")
 elseif (PS4_PGO STREQUAL "use")
     if (NOT EXISTS "${PS4_PGO_DATA}")
         message(FATAL_ERROR "PS4_PGO=use: no profile at PS4_PGO_DATA='${PS4_PGO_DATA}'")
     endif ()
+    # What the training run did not reach must not get slower than in a plain build: what one
+    # game never enters (a texture format, a system call, the PPU interpreter) is another
+    # game's every frame. So, against LLVM's defaults with a profile:
+    #   -pgso=false                          no size optimisation of what is not hot
+    #   -inline-cold-callsite-threshold=250  calls the training run never made (every call in a
+    #   -inlinecold-threshold=250            function it never entered) are inlined by -O3's
+    #                                        plain threshold, 250, not by the cold one, 45
+    # The profile then only adds: more inlining where it is hot, the blocks of a function in
+    # the order they run, and the hot functions next to each other (the linker script below).
+    # ("SHELL:" keeps each -mllvm with its option: CMake drops a repeated "-mllvm" otherwise, and
+    # clang then refuses the options left bare - found by the first trial build.)
+    # -disable-vp=true as in the instrumented build: the profile has no value sites (indirect call
+    # targets, memcpy sizes), and without the option every function with an indirect call warns
+    # "Inconsistent number of value sites ... possibly due to the use of a stale profile".
     add_compile_options(-fprofile-use=${PS4_PGO_DATA}
+        "SHELL:-mllvm -disable-vp=true"
+        "SHELL:-mllvm -pgso=false"
+        "SHELL:-mllvm -inline-cold-callsite-threshold=250"
+        "SHELL:-mllvm -inlinecold-threshold=250"
         -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin)
+    add_compile_definitions(PS4_PGO_USE=1)
     message(STATUS "PS4_PGO: optimised with ${PS4_PGO_DATA}")
 elseif (NOT PS4_PGO STREQUAL "")
     message(FATAL_ERROR "PS4_PGO is '${PS4_PGO}': generate, use or empty")
@@ -136,6 +155,26 @@ if (PS4_PGO STREQUAL "generate")
 		__stop_${sect} = .;")
     endforeach ()
     string(REPLACE "		__stop_pb_defaults = .;" "		__stop_pb_defaults = .;${_ps4_prf}"
+        PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
+endif ()
+# PS4_PGO=use: with a profile clang names the section of the functions it calls hot .text.hot.,
+# of those the training run never (or hardly) entered .text.unlikely. (start-up code is
+# .text.startup. in any build). The script's one rule for all of .text left each where its
+# object file is: the hot code spread over the whole 100 MB of text. In GNU ld's order instead -
+# cold, exit, start-up, hot in one piece, then the rest - so what runs all the time shares
+# pages (the Jaguar's instruction TLB holds 32 + 512 pages of 4 KiB).
+if (PS4_PGO STREQUAL "use")
+    string(FIND "${PS4_LINK_SCRIPT_TEXT}" "*(.text .text.*)" PS4_TEXT_RULE_POS)
+    if (PS4_TEXT_RULE_POS EQUAL -1)
+        message(FATAL_ERROR "Unexpected ${PS4_LINK_SCRIPT_IN}: no '*(.text .text.*)' rule to order")
+    endif ()
+    string(REPLACE "*(.text .text.*)"
+        "*(.text.unlikely .text.unlikely.* .text.exit .text.exit.*)
+		*(.text.startup .text.startup.*)
+		__text_hot_start = .;
+		*(.text.hot .text.hot.*)
+		__text_hot_end = .;
+		*(.text .text.*)"
         PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
 endif ()
 file(WRITE ${PS4_LINK_SCRIPT} "${PS4_LINK_SCRIPT_TEXT}")

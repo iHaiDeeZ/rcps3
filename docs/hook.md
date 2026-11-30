@@ -25,7 +25,7 @@ python tools/ps4hook.py                                   # interactive; "help" 
 
 | Command | What |
 | --- | --- |
-| `info` | version, game, console (`PS4 Pro, Boost Mode on (CPU 2.08 GHz)`: model, Boost Mode, measured CPU clock), profiler, optimizations |
+| `info` | version, build (`plain`, `profile-guided`, `instrumented`: v02.92+, [pgo.md](pgo.md)), game, console (`PS4 Pro, Boost Mode on (CPU 2.08 GHz)`: model, Boost Mode, measured CPU clock), profiler, optimizations |
 | `status` | the latest `perf:`, `rsx:`, `rsx work:`, `submits:`, `gpu waits:`, `audio:`, `sync:` lines |
 | `threads` | every thread at 1% CPU or more in the latest 5 s report |
 | `watch [s]`, `trace [n]`, `mark <text>` | trace lines as they come / the last ones / a marker |
@@ -38,6 +38,8 @@ python tools/ps4hook.py                                   # interactive; "help" 
 | `opt [<name>\|all on\|off]` | the PS4 optimizations; `all off` = the upstream code paths (also Home menu > Settings > Advanced > PS4 Optimizations) |
 | `cfg <path> [= <value>]`, `cfg-save` | any setting by its config.yml path (Audio settings take effect at once); write config.yml |
 | `press`, `hold`, `release`, `stick`, `pad`, `screenshot`, `boot`, `boot-direct`, `quit`, `wait` | as in remote.txt |
+| `boot-exe twin\|main\|<executable> <path>` | as `boot-direct`, in the package's second executable (`/app0/eboot-twin.bin`: the same source built another way), the first, or a path (v02.92+): two builds compared on one install, [pgo.md](pgo.md) |
+| `pgo-dump [name]`, `pgo-reset` | the instrumented build only (v02.91): write the counts to `/data/rpcs3/pgo/<name>.profraw` / set them to zero |
 | `boost-tip` | the PS4 Pro Boost Mode tip, now, on any console (to look at it; v02.35+) |
 | `prio <name> <n>` | running threads whose name starts with `<name>` (`_` = space) to priority n: 256 highest .. 767 lowest (v02.37+). Measured on v02.60 (hang.log): the PPU, SPU, RSX and offloader threads run at 700 (the system's application priority, not 650), RSX Recorder 650, audio/input 600, RSX Flip 450. Never put the SPU threads above the PPU threads: Tekken 6's SPURS kernels then starve the main thread (fight 38 -> 29 fps at 650, 6 fps at 640) |
 | `sched fifo\|rr\|spu\|test` | the scheduling policy of the running threads, live (v02.73+; new threads follow): FIFO (the PS4's default: a thread keeps its core until it blocks or a higher priority comes), round robin for every thread (threads of one priority take turns), round robin for the emulated SPU threads only; `test` measures how long a round robin slice is (two threads on one core, 2 s per policy, `sched test:` lines in the trace; at the game list). At start: SPU threads round robin from v02.74 (`/data/rpcs3/sched-fifo.txt`: FIFO, `sched-rr.txt`: all round robin) |
@@ -1608,3 +1610,83 @@ game's, the global ones with its database entry or its own config over them.
 Where a run went wrong while nobody watched: the process before the current one leaves `/data/rpcs3/
 boot-trace-prev.log` and `/data/rpcs3/cache/RPCS3-prev.log` (its `Input:` lines say when the home menu was opened;
 button presses are not logged).
+
+## A profile-guided build: the instrumented v02.91, the training run, and v02.92 with its plain twin (base PS4, 2026-11-30)
+
+After the FIFO fault the honest answer to "is it faster?" was no: scheduling and waits are at their best, and what is
+left for every game are steps of a few percent. One of them is the compiler itself: the emulator's own C++ (not the
+recompiled game code, not the prebuilt LLVM and Mesa) built with the counts of real runs. How it is set up and built:
+[pgo.md](pgo.md). What happened on the console:
+
+**v02.91, the instrumented build, runs.** It says what it is (`pgo: this is the instrumented build ...`), a dump is
+7.6 MB in half a second, and the PC's `llvm-profdata-21` reads it (53,726 functions, 393,711 counters). What counting
+costs:
+
+| scene | v02.91, counting | plain builds before |
+|---|---|---|
+| game list | 51.6 fps | |
+| Tekken 6, Offline Mode menu (595 draws) | 47.8 fps | 51-52 |
+| Tekken 6, Practice fight (1,005 draws) | 30.6 fps | 40.6-42.0 (837-871 draws) |
+| inFamous, title (10,204 draws) | 5.7 fps | 7.4 |
+| Grand Theft Auto IV, game scene (1,759 draws) | 6.4 fps (7.0 on entering) | 6-7 |
+| Sonic the Hedgehog, first 3D scene (1,069 draws, steady) | 23.2 fps | |
+| Tekken Tag Tournament 2, title and demo fight (350-590 draws) | 31-41 fps in the fight | 35-38 |
+
+Where the emulator's own code is the limit it loses a quarter; where recompiled SPU code is (Grand Theft Auto IV) it
+loses nothing - the same split the sampler shows.
+
+**The training run** (`tools/pgo_train.py`, 21 + 5 + 4 minutes): Tekken 6, inFamous, Grand Theft Auto IV, Sonic the
+Hedgehog, Tekken Tag Tournament 2, Devil May Cry 4, each dumped before the next start, plus one dump at the game list.
+Two scenes did not go as planned:
+
+- **Tekken Tag Tournament 2's presses were timed by the clock** (first at 70 s). The first start of a game on a new
+  build compiles its SPU programs' passes again, and on the counting build nothing was drawn before 120 s: all four
+  presses went nowhere and the game sat at its first notice. Kept as `ttt2-load` (its loading is worth counting too);
+  the script now waits for the first screen, and the second start reached the title at 141 s and the demo fight at
+  166 s.
+- **Devil May Cry 4 sat at a static screen** (2 draws, 60 fps) from 81 s on: nothing is pressed for it, because a
+  blind New Game could write over the save data. Its profile is its start-up and menu code. A real scene needs a
+  scripted way into a level that does not touch the save.
+
+**What the profile says** (`llvm-profdata-21 show --topn`; counts are loop iterations, not time): the largest counts
+in the emulator's own code are loading work - `memcpy` and `memset` (the port's own), zlib's `unzip`,
+`ObjectCache::load`, `lv2_file::op_read`, the SPU analyser's `block_reg_info::evaluate_start_state` - then
+`spu_thread::do_dma_transfer`, `rsx::thread::ps4_fifo_fast`, `do_putllc`, `process_mfc_cmd`,
+`FIFO_control::fetch_u32`. Per game second none of them is large: Grand Theft Auto IV's `memcpy` loop runs 5 million
+times a second. There is no single hot loop left in the C++ to rewrite; the profile's use is layout and inlining over
+many functions. Two things it shows on the side, from Tekken 6 and inFamous together (438 s with their loading): the
+heap wrapper's bookkeeping ran 68-70 million times (`checkHeap`, `accountChunk`, `mspace_usable_size`: 155,000
+allocations and frees a second), and the Vulkan allocation callbacks 52 million times (`ps4_vkt::alloc_fn` /
+`free_fn`: what RADV allocates while it records).
+
+**Building with it - three traps** (the first two found by a trial build with the profiles that were in while the
+training still ran):
+
+- CMake drops a repeated `-mllvm` from `add_compile_options`, clang then refuses the bare options
+  (`unknown argument: '-inline-cold-callsite-threshold=250'`): each as `"SHELL:-mllvm <option>"`.
+- The counting build has no value sites (`-disable-vp`), the build that uses the profile looked for them and called
+  every function with an indirect call a stale profile (hidden by `-Wno-backend-plugin`): `-disable-vp=true` on both
+  sides. With the warnings on, RSXThread.cpp, SPUThread.cpp and VKGSRender.cpp then compile without one - every
+  function's record fits.
+- `rsx::thread::ps4_fifo_fast` sits in `.text.unlikely` - and that is right: it is inlined into `rsx::thread::run_FIFO`,
+  which is hot, and the copy left over is never called. A function's name in the cold part says nothing by itself.
+
+LLVM's defaults with a profile would have compiled for size, and inlined by the cold threshold, whatever the training
+run did not reach. For an emulator that is the wrong trade (another game's every frame), so they are off
+([pgo.md](pgo.md)): what the six games did not touch is compiled as in a plain build.
+
+**The build** takes as long as a plain one (1,749 steps, 304 s). Its text is 75.4 MB against 73.9. The linker script
+puts 13.7 MB of cold and start-up code first, then **the hot piece: 1,347 KiB, 588 functions** - what the games ran
+all the time, in one piece instead of spread over the whole text - then the rest. `check-oelf` passes; the
+executable is 117.4 MB (plain: 115.9).
+
+**v02.92 carries both builds**: `eboot.bin` profile-guided, `eboot-twin.bin` plain, same source
+(`boot-exe twin <path>`, [pgo.md](pgo.md)). **Sonic the Hedgehog's profile was left out of this build on purpose**:
+its 3D scene is steady (1,066-1,069 draws) and limited by the RSX thread, so it shows what the build is worth in a
+game it was not trained on. The comparison is `tools/ab_twin.py` (both builds in turn, two rounds): inFamous' title,
+Tekken 6's menu and fight, Sonic's 3D scene.
+
+**Not measured when this was written.** v02.92 (239,861,760 bytes, md5 ff8b0b322b090884e78a80f7c1bbb73d) is in
+`/data/pkg` on the base PS4 and has to be installed first; whether the PS4 starts a second executable of a package
+at all (`sceSystemServiceLoadExec("/app0/eboot-twin.bin")`) is the first thing that run will show. v02.90's package
+stays next to it until then: it is the way back.

@@ -19797,10 +19797,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..80c8374bf
+index 000000000..6c2b492be
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1110 @@
+@@ -0,0 +1,1114 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -19876,6 +19876,7 @@ index 000000000..80c8374bf
 +std::string ps4_cfg_command(const std::string& args);    // "Video/Strict Rendering Mode = true"
 +std::string ps4_opt_command(const std::string& args);    // the PS4 optimizations
 +std::string ps4_console_info();                          // base PS4 / Pro, Neo mode, CPU clock
++const char* ps4_build_kind();                            // plain, profile-guided or instrumented (docs/pgo.md)
 +std::string ps4_audio_status();                          // cellAudio and PS4 AudioOut counters
 +bool ps4_hook_sleep(u64 us);                             // the high-resolution timer (v02.59)
 +
@@ -20496,7 +20497,8 @@ index 000000000..80c8374bf
 +
 +	const char* c_help =
 +		"Status (one command per line, every reply ends with a line \".\"):\n"
-+		"  info                       version, game, console (Pro / Neo mode, CPU clock), profiler, uptime\n"
++		"  info                       version, build (plain / profile-guided / instrumented), game, console (Pro / Neo mode,\n"
++		"                             CPU clock), profiler, uptime\n"
 +		"  status                     the latest perf / rsx / submit / audio / gpu lines\n"
 +		"  threads                    every thread's CPU time (busy %) in the latest 5 s report\n"
 +		"  watch [seconds]            the trace lines as they come (default 10 s, max 600)\n"
@@ -20526,6 +20528,8 @@ index 000000000..80c8374bf
 +		"                             buttons: cross circle square triangle up down left right l1 r1 l2 r2 l3 r3 start select\n"
 +		"  screenshot [n] [ms]        -> /data/rpcs3/screenshots\n"
 +		"  boot <path> | boot-direct <path> | quit | savestate | wait <ms>\n"
++		"  boot-exe twin|main|<exe> <path>  as boot-direct, in the package's second executable (/app0/eboot-twin.bin: the\n"
++		"                             same source built another way, to compare two builds on one install), the first, or a path\n"
 +		"  rsx-opt, rsx-skip, rsx-draw, capture   as in remote.txt\n"
 +		"  prio <name> <256..767>     running threads whose name starts with <name> (_ = space) to a priority (700 = the emulation)\n"
 +		"  cores test                 the eighth core: may a thread of the app run on it, and how much of it does it get (trace)\n"
@@ -20550,8 +20554,8 @@ index 000000000..80c8374bf
 +			return "pong\n";
 +		if (verb == "info")
 +		{
-+			return format("version %s\ngame %s %s\nstate %s\nconsole %s\nprofiler %s\noptimizations %s\nuptime %.0f s\n",
-+				ps4::app_version().c_str(), Emu.GetTitleID().c_str(), Emu.GetTitle().c_str(),
++			return format("version %s\nbuild %s\ngame %s %s\nstate %s\nconsole %s\nprofiler %s\noptimizations %s\nuptime %.0f s\n",
++				ps4::app_version().c_str(), ps4_build_kind(), Emu.GetTitleID().c_str(), Emu.GetTitle().c_str(),
 +				Emu.IsRunning() ? "running" : Emu.IsPaused() ? "paused" : Emu.IsStopped() ? "stopped" : "starting",
 +				ps4_console_info().c_str(), ps4_sampler_on() ? "on" : "off", ps4_opt_command("summary").c_str(), now_s());
 +		}
@@ -20913,10 +20917,10 @@ index 000000000..80c8374bf
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..2a5110078
+index 000000000..3cbf69e42
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3376 @@
+@@ -0,0 +1,3411 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21113,6 +21117,21 @@ index 000000000..2a5110078
 +// if it is clearly better. (Spinning out the rest of the sleep instead, v01.41, cost CPU for nothing.)
 +extern "C" int32_t ps4_add_hr_timer_event(OrbisKernelEqueue, int32_t, OrbisKernelTimespec*, void*) __asm__("sceKernelAddHRTimerEvent");
 +std::atomic<int> g_hr_sleep_state{0}; // 1: in use (precise, and wanted by the running game)
++
++// v02.92 (docs/pgo.md): how this executable was built - "plain", "profile-guided" (clang -fprofile-use: laid out and
++// inlined by the counts of a training run) or "instrumented" (the build that counts). The boot trace and the hook's
++// "info" say it: a package may carry a second executable (/app0/eboot-twin.bin, the hook's "boot-exe twin <path>"),
++// the same source built another way, so that two builds are compared on one install, start after start.
++const char* ps4_build_kind()
++{
++#if defined(PS4_PGO_GENERATE)
++	return "instrumented";
++#elif defined(PS4_PGO_USE)
++	return "profile-guided";
++#else
++	return "plain";
++#endif
++}
 +
 +#ifdef PS4_PGO_GENERATE
 +// v02.91 (docs/pgo.md): the instrumented build. Every function of the emulator's own code counts the edges it takes
@@ -22991,6 +23010,8 @@ index 000000000..2a5110078
 +	// and its lines run in order (v02.15):
 +	//   boot <path>        restart the app into a game, disc folder or .SAVESTAT.zst (Big Picture first)
 +	//   boot-direct <path> the same, booted as the first thing in the new process
++	//   boot-exe <exe> <path>  as boot-direct, in another executable: "twin" (/app0/eboot-twin.bin, a package's
++	//                      second build of the same source - docs/pgo.md), "main" (/app0/eboot.bin) or a path
 +	//   quit               end the game (back to Big Picture)
 +	//   savestate          save the game's state and end it (savestates/<title>/...SAVESTAT.zst)
 +	//   pad on|off         player 1 may be driven without a controller connected
@@ -23045,18 +23066,33 @@ index 000000000..2a5110078
 +			return std::strtoull(t[i].c_str(), nullptr, 10);
 +		};
 +
-+		if ((cmd == "boot" || cmd == "boot-direct") && t.size() >= 2)
++		if (((cmd == "boot" || cmd == "boot-direct") && t.size() >= 2) || (cmd == "boot-exe" && t.size() >= 3))
 +		{
-+			const std::string path = line.substr(line.find(' ') + 1);
-+			if (fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + (cmd == "boot-direct" ? "\ndirect\n" : "\n")))
++			// boot-exe <exe> <path> (v02.92): as boot-direct, in another executable - "twin" is the package's second one
++			// (/app0/eboot-twin.bin: the same source built another way, to compare two builds on one install; docs/pgo.md)
++			std::string exe = "/app0/eboot.bin";
++			std::string path = line.substr(line.find(' ') + 1);
++
++			if (cmd == "boot-exe")
++			{
++				exe = t[1] == "twin" ? "/app0/eboot-twin.bin" : t[1] == "main" ? exe : t[1];
++				const usz sp = path.find(' ');
++				path = sp == umax ? std::string() : path.substr(sp + 1);
++			}
++
++			if (cmd == "boot-exe" && !fs::is_file(exe))
++			{
++				ps4_trace("remote: boot-exe: no executable %s", exe.c_str());
++			}
++			else if (fs::write_file(ps4::c_data_root + "/launch.txt", fs::rewrite, path + (cmd == "boot" ? "\n" : "\ndirect\n")))
 +			{
 +				// v02.73: with every core held by spinning emulation threads the restart never happened - neither the
 +				// log sync's thread nor the system service's got a core (Grand Theft Auto IV's loading, v02.71: the app
 +				// and the hook stayed stuck until "prio SPU 750" came over remote.txt)
 +				ps4_emulation_out_of_the_way();
 +				ps4_sync_logs(2000);
-+				const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
-+				ps4_trace("remote: sceSystemServiceLoadExec failed: 0x%x", r);
++				const s32 r = sceSystemServiceLoadExec(exe.c_str(), nullptr);
++				ps4_trace("remote: sceSystemServiceLoadExec(%s) failed: 0x%x", exe.c_str(), r);
 +				fs::remove_file(ps4::c_data_root + "/launch.txt");
 +				ps4_watched_set_prio("SPU", 700);
 +				ps4_watched_set_prio("PPU", 700);
@@ -24043,6 +24079,9 @@ index 000000000..2a5110078
 +#ifdef PS4_PGO_GENERATE
 +	ps4_trace("pgo: this is the instrumented build - it counts for a profile and runs slower; \"pgo-dump <name>\" writes /data/rpcs3/pgo/<name>.profraw");
 +#endif
++
++	// v02.92: which build this executable is, and whether the package has a second one to compare it with
++	ps4_trace("build: %s%s", ps4_build_kind(), fs::is_file("/app0/eboot-twin.bin") ? " | the package has a twin executable (hook: boot-exe twin <path>)" : "");
 +
 +	// (v02.85 asked here whether the app may use the eighth core: no - scePthreadSetaffinity 0x80020001 and the
 +	// kernel's cpuset_setaffinity errno 1, operation not permitted, for mask 80 and ff alike. The hook's "cores test"

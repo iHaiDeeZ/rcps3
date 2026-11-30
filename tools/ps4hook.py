@@ -90,12 +90,16 @@ def wsl_path(path):
     return m.group(1).replace("\\", "/") if m else path
 
 
-def find_elf(version):
+def find_elf(version, build=""):
+    """the symbols of the running build: v<version>-<build>.elf where a package has two executables (its twin,
+    docs/pgo.md; <build> as the hook's info says it: plain, profile-guided), else v<version>.elf"""
     v = version.strip().lstrip("v")
     base = r"\\wsl.localhost\Ubuntu\home\shiro\rpcs3-build\oelf" if os.name == "nt" else \
         os.path.expanduser("~/rpcs3-build/oelf")
-    path = os.path.join(base, "v%s.elf" % v)
-    return path if os.path.exists(path) else None
+    for name in ("v%s-%s.elf" % (v, build.strip()), "v%s.elf" % v):
+        if os.path.exists(os.path.join(base, name)):
+            return os.path.join(base, name)
+    return None
 
 
 class Symbols:
@@ -180,7 +184,7 @@ def top(hook, which, elf=None, lines=25, quiet=False, wait=True):
             print("profiler was off: turning it on, sampling 5 s ...")
         hook.cmd("profiler on")
         time.sleep(5.5)
-    elf = elf or find_elf(info.get("version", ""))
+    elf = elf or find_elf(info.get("version", ""), info.get("build", ""))
     syms = Symbols(elf) if elf else None
     if not syms and not quiet:
         print("(no ELF for version %s: --elf <file>)" % info.get("version"))
