@@ -20917,10 +20917,10 @@ index 000000000..6c2b492be
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..3cbf69e42
+index 000000000..94053955c
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3411 @@
+@@ -0,0 +1,3420 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21122,12 +21122,21 @@ index 000000000..3cbf69e42
 +// inlined by the counts of a training run) or "instrumented" (the build that counts). The boot trace and the hook's
 +// "info" say it: a package may carry a second executable (/app0/eboot-twin.bin, the hook's "boot-exe twin <path>"),
 +// the same source built another way, so that two builds are compared on one install, start after start.
++// v02.93: a test build has a name of its own instead (-DPS4_BUILD_LABEL=<name> at configure). Such a build needs no
++// install: its executable is put in /data/rpcs3/exe by FTP and "boot-exe /data/rpcs3/exe/<name>.bin <path>" starts a
++// game in it - the PS4 loads an executable from /data as it does the package's (found on v02.92, 2026-11-30).
 +const char* ps4_build_kind()
 +{
-+#if defined(PS4_PGO_GENERATE)
++#if defined(PS4_BUILD_LABEL)
++	return PS4_BUILD_LABEL;
++#elif defined(PS4_PGO_GENERATE)
 +	return "instrumented";
++#elif defined(PS4_PGO_USE) && defined(PS4_LTO_THIN)
++	return "profile-guided+lto"; // and optimised across source files at link time (ThinLTO, -DPS4_LTO=thin)
 +#elif defined(PS4_PGO_USE)
 +	return "profile-guided";
++#elif defined(PS4_LTO_THIN)
++	return "plain+lto";
 +#else
 +	return "plain";
 +#endif

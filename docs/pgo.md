@@ -124,12 +124,43 @@ Both run the same compiled game code: the PPU and SPU object caches are keyed by
 the executable. Only the keys that find an SPU object before LLVM's passes (`spu-obj-early`) hold the build, so the
 first start of a game in either executable takes the 25 s longer that the first start on a new version takes.
 
-    python tools/ab_twin.py 192.168.0.90 <rounds> <scene> [scene ...]
+    python tools/ab_twin.py 192.168.0.90 <rounds> <scene> [scene ...] [--exe <executable> ...]
 
-starts both in turn (main, twin, then twin, main in the next round), plays each into the scene and takes the 5 s
-reports there; at the end the means of either build's starts and the difference. Scenes: `infamous` (title, 10,000
+starts both in turn (main, twin, then twin, main in the next round; with `--exe`, the executables named: `main`,
+`twin`, or a test build's name, see below), plays each into the scene and takes the 5 s reports there; at the end
+the means of every build's starts and the difference to the first. Scenes: `infamous` (title, 10,000
 draws: the RSX thread at its limit), `tekken` (Offline Mode menu, Practice fight), `sonic` (the first 3D scene). About
-2.5 minutes a start for inFamous, 3.5 for Sonic, 4.5 for Tekken 6.
+2.5 minutes a start for inFamous, 3.5 for Sonic, 4.5 for Tekken 6. The same build repeats to 0.2-0.3% in Tekken 6's
+fight, 0.5-1% in Sonic's scene and Tekken 6's menu, up to 2.5% in inFamous' title: what is to be seen decides the
+scene.
+
+## Test builds without an install
+
+`boot-exe` takes any executable on the console, and the PS4 loads one from `/data` as it loads the package's (found
+on v02.92: `/data/rpcs3/exe/plain.bin` started inFamous, `info` said `build plain`). So a build under test is
+uploaded, not installed - with v02.92 or later installed:
+
+    export RPCS3_BUILD=~/rpcs3-build/build/rpcs3-x1
+    bash scripts/configure-rpcs3.sh -DPS4_PGO=use -DPS4_PGO_DATA=$HOME/rpcs3-build/pgo/rpcs3.profdata \
+        -DPS4_BUILD_LABEL=split-tsp \
+        "-DPS4_EXTRA_COMPILE_OPTIONS=-fsplit-machine-functions;SHELL:-mllvm -enable-ext-tsp-block-placement=1"
+    bash scripts/build-rpcs3.sh -k 0
+    python tools/push_exe.py 192.168.0.90 split-tsp rpcs3-x1        (to /data/rpcs3/exe/split-tsp.bin)
+    python tools/push_exe.py 192.168.0.90 base rpcs3                (the build to compare it with)
+    python tools/ab_twin.py 192.168.0.90 2 tekken sonic --exe base --exe split-tsp
+    python tools/push_exe.py 192.168.0.90 --remove base split-tsp
+
+- `PS4_BUILD_LABEL` is the name the build gives itself in the boot trace and in `info` (`build split-tsp`), so a
+  comparison says which executable ran; `PS4_EXTRA_COMPILE_OPTIONS` are its own compile options (a CMake list, an
+  option with an argument as one `SHELL:` entry).
+- A test executable uses the installed package's `/app0` (version.txt, icons, system modules) and all of
+  `/data/rpcs3`: it differs from an installed build only in where its file is. Compare two uploaded executables
+  rather than an uploaded one with the installed one.
+- Nothing stays switched: a start from the PS4's menu is the installed build, and so is a game started from the game
+  list after a test run (that restart uses `/app0/eboot.bin`).
+- Remove the executables afterwards (117 MB each).
+- From Git Bash a console path as a bare argument is rewritten (`/data/...` becomes `C:/Program Files/Git/data/...`):
+  give `--exe` a name, not a path, or set `MSYS_NO_PATHCONV=1`.
 
 ## What it is worth (v02.92, base PS4, 2026-11-30)
 
@@ -145,6 +176,43 @@ Plain twin against the profile-guided build, two rounds each (the starts, the th
 
 The more of a scene's frame is the RSX thread, the more it gains; the RSX thread's busy share falls by up to 14
 points and the PPU main thread becomes the busiest or nearly so.
+
+## Cold-code splitting, block placement and link-time optimisation (test builds, base PS4, 2026-11-30)
+
+Three builds from the same source and the same profile (all eight dumps), run from `/data/rpcs3/exe` on an installed
+v02.92, two rounds each (`tools/ab_twin.py ... --exe`):
+
+| scene | profile-guided ("base") | + split + ext-TSP ("split-tsp") | + ThinLTO ("lto") |
+|---|---|---|---|
+| Sonic the Hedgehog, 3D scene (1,069 draws) | 34.65 fps (one start; the other took another way) | 34.99, 34.99 (**+1.0%**) | 38.58, 38.58 (**+10.3%** over split-tsp) |
+| Tekken 6, Practice fight | 42.59, 41.85 | 42.50, 43.10 (+1.4%) / 42.88, 42.09 | 43.42, 43.11 (**+1.9%**) |
+| Tekken 6, Offline Mode menu | 52.78, 52.35 | 53.18, 53.40 (+1.4%) / 53.13, 52.05 | 53.58, 53.57 (**+1.9%**) |
+
+(split-tsp was measured twice: against base, and an hour later against lto.)
+
+- **`-fsplit-machine-functions` and ext-TSP block placement: about +1%**, the same sign in every scene part but no
+  larger than what two starts of one build differ by in Tekken 6. The hot piece halves (1,359 -> 652 KiB; 4,907
+  functions have a `.cold` part in `.text.split.*`).
+- **ThinLTO: +10% where the emulator's own code is the limit, +2% where the game's main thread is.** In Sonic the
+  PPU main thread goes from 85% to 93% busy with it (the RSX thread stays at 89-90%); in Tekken 6's fight the RSX
+  thread falls from 84% to 76% while the main thread stays at 84-85%. Text shrinks from 75.0 to 72.9 MB, the
+  executable from 117.4 to 113.8 MB. A build takes 7.5 minutes instead of 5.
+- lld 21 (which ThinLTO needs: PacBrew's lld 12 cannot read clang 21's bitcode) lays the segments out as lld 12 does,
+  `check-oelf` passes, and the PS4 loads the result.
+- Three of 24 starts took a wrong turn (Tekken 6's fight left after 40 s; Sonic's blind presses in another scene,
+  once in each of two builds): `ab_twin.py` counts only reports whose draws are the scene's.
+
+**All of it is in the build that ships from here on**: `PS4_PGO=use` now includes the splitting and the block
+placement, and `-DPS4_LTO=thin` adds ThinLTO:
+
+    bash scripts/configure-rpcs3.sh -DPS4_PGO=use -DPS4_PGO_DATA=$HOME/rpcs3-build/pgo/rpcs3.profdata -DPS4_LTO=thin
+    bash scripts/build-rpcs3.sh -k 0
+
+`configure-rpcs3.sh` passes LLVM 21's `ld.lld-21`, `llvm-ar-21` and `llvm-ranlib-21` with it and configures the
+folder from scratch when the tools change (a build folder remembers its linker outside the cache, and that wins over
+`-D`). The linker gets the profile options again (`--lto-O3 -mllvm -pgso=false ...`), since the optimiser runs there,
+and keeps its work in `<build folder>/thinlto-cache`. Such a build calls itself `profile-guided+lto`. The normal build
+folder is configured this way (built once, 2026-11-30; **not yet run or packaged**).
 
 ## The profile in use
 

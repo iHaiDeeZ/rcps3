@@ -1725,3 +1725,13 @@ counts (`grep -c "hash mismatch"`: 2 today, the two functions of ps4_main.cpp th
 run is due when hot ones appear there. v02.92 is the package on both consoles; v02.90's and v02.91's are gone (the
 Pro also holds `rpcs3-ppu-v02.95.pkg`, the test package of the PPU translator work done in another session: a plain
 build, not this line's).
+
+### The next round the same day: test builds without an install, and link-time optimisation
+
+`boot-exe` with a path starts an executable uploaded to `/data/rpcs3/exe` - the PS4 loads it like the package's - so
+builds are compared without an install ([pgo.md](pgo.md), "Test builds without an install"; `tools/push_exe.py`,
+`tools/ab_twin.py --exe`). Measured that way on the installed v02.92, same source and profile, two rounds each:
+cold-code splitting with ext-TSP block placement gives about +1%; **ThinLTO on top gives +10.3% in Sonic's scene
+(34.99 -> 38.58 fps, both rounds identical) and +1.9% in Tekken 6's fight and menu**, where the game's main thread is
+the limit. The table and the build recipe are in [pgo.md](pgo.md). The normal build folder is configured that way
+now; that build has not been run or packaged yet.

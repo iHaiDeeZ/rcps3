@@ -11,6 +11,23 @@ SYSROOT="$PS4_BUILD_ROOT/sysroot"
 export PS4_SYSROOT="$SYSROOT"
 export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig"
 unset PKG_CONFIG_PATH
+# -DPS4_LTO=thin (link-time optimisation, docs/pgo.md) needs LLVM 21's linker and archiver in place of
+# PacBrew's LLVM 12 ones, which cannot read clang 21's bitcode
+TOOLS=()
+case " $* " in
+    *" -DPS4_LTO=thin "*)
+        TOOLS=(-DCMAKE_LINKER=/usr/bin/ld.lld-21 -DCMAKE_AR=/usr/bin/llvm-ar-21 -DCMAKE_RANLIB=/usr/bin/llvm-ranlib-21) ;;
+esac
+# A build folder remembers its linker and archiver outside the cache (CMakeFiles/<version>/CMake*Compiler.cmake),
+# and that wins over -D: when they change, the folder is configured from scratch (its objects are rebuilt anyway).
+if [ -f "$BUILD/CMakeCache.txt" ]; then
+    want=0; [ ${#TOOLS[@]} -gt 0 ] && want=1
+    has=0; grep -qs 'set(CMAKE_LINKER "/usr/bin/ld.lld-21")' "$BUILD"/CMakeFiles/*/CMakeCXXCompiler.cmake && has=1
+    if [ "$want" != "$has" ]; then
+        echo "configure-rpcs3: the linker and archiver change - configuring $BUILD from scratch"
+        rm -rf "$BUILD/CMakeCache.txt" "$BUILD/CMakeFiles"
+    fi
+fi
 ps4_cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$HERE/../toolchain/ps4-rpcs3.cmake" \
     "-DCMAKE_PROJECT_rpcs3_INCLUDE=$HERE/../toolchain/ps4-love-style.cmake" \
@@ -19,4 +36,4 @@ ps4_cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -DPS4_MESA_BUILD="$PS4_BUILD_ROOT/build/mesa" \
     -DLLVM_DIR="$SYSROOT/llvm/lib/cmake/llvm" \
     -DZLIB_ROOT="$SYSROOT" -DCURL_DIR="$SYSROOT/lib/cmake/CURL" \
-    "$@"
+    "${TOOLS[@]}" "$@"

@@ -66,10 +66,59 @@ elseif (PS4_PGO STREQUAL "use")
     # (-Wbackend-plugin stays on: "Function control flow change detected (hash mismatch)" in the
     # build log names every function that changed since the training run and is compiled
     # without its counts - grep -c "hash mismatch" says when a new training run is due.)
+    # -fsplit-machine-functions: the blocks of a hot function that the training run never took
+    # go to .text.split.* (placed with the cold code below), which halves the hot piece
+    # (1,359 -> 652 KiB); ext-TSP block placement orders what stays for fall-through.
+    # Together +1 to +1.4% in Tekken 6 and Sonic (2026-11-30).
+    add_compile_options(-fsplit-machine-functions "SHELL:-mllvm -enable-ext-tsp-block-placement=1")
     add_compile_definitions(PS4_PGO_USE=1)
     message(STATUS "PS4_PGO: optimised with ${PS4_PGO_DATA}")
 elseif (NOT PS4_PGO STREQUAL "")
     message(FATAL_ERROR "PS4_PGO is '${PS4_PGO}': generate, use or empty")
+endif ()
+
+# Link-time optimisation over all of the emulator's own source files (ThinLTO): -DPS4_LTO=thin.
+# Sonic's 3D scene 34.99 -> 38.58 fps on top of the profile-guided build (2026-11-30). It needs
+# LLVM 21's linker and archiver - PacBrew's are LLVM 12 and cannot read clang 21's bitcode -
+# which scripts/configure-rpcs3.sh passes with it; lld 21 lays the segments out as lld 12 does
+# (check-oelf passes) and the PS4 loads the result. The optimiser then runs in the linker, so
+# the options given to the compiler above are given to the linker again.
+set(PS4_LTO "" CACHE STRING "Link-time optimisation: thin or empty")
+set(PS4_LTO_LINK_OPTIONS "")
+if (PS4_LTO STREQUAL "thin")
+    if (CMAKE_LINKER MATCHES "openorbis/bin/ld.lld" OR CMAKE_AR MATCHES "openorbis/bin/llvm-ar")
+        message(FATAL_ERROR "PS4_LTO=thin needs LLVM 21's tools: -DCMAKE_LINKER=/usr/bin/ld.lld-21 "
+            "-DCMAKE_AR=/usr/bin/llvm-ar-21 -DCMAKE_RANLIB=/usr/bin/llvm-ranlib-21 "
+            "(scripts/configure-rpcs3.sh adds them)")
+    endif ()
+    add_compile_options(-flto=thin)
+    add_compile_definitions(PS4_LTO_THIN=1) # the build calls itself "profile-guided+lto" / "plain+lto"
+    set(PS4_LTO_LINK_OPTIONS
+        "--lto-O3 --thinlto-jobs=all --thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")
+    if (PS4_PGO STREQUAL "use")
+        string(APPEND PS4_LTO_LINK_OPTIONS
+            " -mllvm -pgso=false -mllvm -inline-cold-callsite-threshold=250"
+            " -mllvm -inlinecold-threshold=250 -mllvm -disable-vp=true"
+            " -mllvm -enable-ext-tsp-block-placement=1 -mllvm -split-machine-functions")
+    endif ()
+    message(STATUS "PS4_LTO: ThinLTO, linked by ${CMAKE_LINKER}")
+elseif (NOT PS4_LTO STREQUAL "")
+    message(FATAL_ERROR "PS4_LTO is '${PS4_LTO}': thin or empty")
+endif ()
+
+# A test build (docs/pgo.md, "Test builds without an install"): its own name, which the boot trace
+# and the hook's "info" say instead of plain / profile-guided, and compile options of its own:
+#   -DPS4_BUILD_LABEL=split "-DPS4_EXTRA_COMPILE_OPTIONS=-fsplit-machine-functions;SHELL:-mllvm -x=1"
+# (a CMake list; an option with an argument as one "SHELL:..." entry, see above).
+set(PS4_BUILD_LABEL "" CACHE STRING "A test build's name, shown by the hook's info")
+set(PS4_EXTRA_COMPILE_OPTIONS "" CACHE STRING "A test build's extra compile options (a CMake list)")
+if (NOT PS4_BUILD_LABEL STREQUAL "")
+    add_compile_definitions(PS4_BUILD_LABEL="${PS4_BUILD_LABEL}")
+    message(STATUS "PS4_BUILD_LABEL: this is the test build '${PS4_BUILD_LABEL}'")
+endif ()
+if (NOT PS4_EXTRA_COMPILE_OPTIONS STREQUAL "")
+    add_compile_options(${PS4_EXTRA_COMPILE_OPTIONS})
+    message(STATUS "PS4_EXTRA_COMPILE_OPTIONS: ${PS4_EXTRA_COMPILE_OPTIONS}")
 endif ()
 
 # System libc heap: system modules (Piglet: program links, shader compiles, command buffers)
@@ -172,7 +221,7 @@ if (PS4_PGO STREQUAL "use")
         message(FATAL_ERROR "Unexpected ${PS4_LINK_SCRIPT_IN}: no '*(.text .text.*)' rule to order")
     endif ()
     string(REPLACE "*(.text .text.*)"
-        "*(.text.unlikely .text.unlikely.* .text.exit .text.exit.*)
+        "*(.text.unlikely .text.unlikely.* .text.split .text.split.* .text.exit .text.exit.*)
 		*(.text.startup .text.startup.*)
 		__text_hot_start = .;
 		*(.text.hot .text.hot.*)
@@ -182,6 +231,19 @@ if (PS4_PGO STREQUAL "use")
 endif ()
 file(WRITE ${PS4_LINK_SCRIPT} "${PS4_LINK_SCRIPT_TEXT}")
 string(REPLACE "${PS4_LINK_SCRIPT_IN}" "${PS4_LINK_SCRIPT}" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+# A test build's own raw linker options (ld.lld is called directly) - for link-time optimisation,
+# which also needs LLVM 21's linker and archiver in place of PacBrew's (LLVM 12 cannot read clang
+# 21's bitcode; lld 21 links the plain objects into the same segments, tried 2026-11-30):
+#   -DCMAKE_LINKER=/usr/bin/ld.lld-21 -DCMAKE_AR=/usr/bin/llvm-ar-21 -DCMAKE_RANLIB=/usr/bin/llvm-ranlib-21
+#   -DPS4_EXTRA_COMPILE_OPTIONS=-flto=thin "-DPS4_EXTRA_LINK_OPTIONS=--lto-O3 -mllvm -pgso=false ..."
+if (NOT PS4_LTO_LINK_OPTIONS STREQUAL "")
+    string(APPEND CMAKE_EXE_LINKER_FLAGS " ${PS4_LTO_LINK_OPTIONS}")
+endif ()
+set(PS4_EXTRA_LINK_OPTIONS "" CACHE STRING "A test build's extra ld.lld options (one string)")
+if (NOT PS4_EXTRA_LINK_OPTIONS STREQUAL "")
+    string(APPEND CMAKE_EXE_LINKER_FLAGS " ${PS4_EXTRA_LINK_OPTIONS}")
+    message(STATUS "PS4_EXTRA_LINK_OPTIONS: ${PS4_EXTRA_LINK_OPTIONS}")
+endif ()
 if (NOT CMAKE_EXE_LINKER_FLAGS MATCHES "ps4-link.x")
     string(APPEND CMAKE_EXE_LINKER_FLAGS " --script ${PS4_LINK_SCRIPT}")
 endif ()
