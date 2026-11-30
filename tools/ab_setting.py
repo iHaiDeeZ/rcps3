@@ -22,6 +22,7 @@ import ftplib, io, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ab_twin
+import errhist
 import ps4hook
 from pgo_train import Lost, Run
 
@@ -96,6 +97,12 @@ def main():
         sys.exit(__doc__)
     ip, rounds, scene, settings = args[0], int(args[1]), args[2], args[3:]
     wanted = "; ".join(settings)
+    # the console's own error history: a crashed application leaves a crash report there (tools/errhist.py)
+    try:
+        before = [e["name"] for e in errhist.entries(ip)]
+    except ftplib.all_errors as e:
+        before = None
+        print("error history not read (%s)" % e, flush=True)
     results = {}  # part -> variant -> [means]
     busy = {}     # part -> variant -> the threads' line of the last start
     t0 = time.time()
@@ -161,6 +168,15 @@ def main():
             print("the game is quit: the app is at its game list", flush=True)
         except Exception as e:
             print("quit not sent (%s)" % type(e).__name__, flush=True)
+        if before is not None:
+            try:
+                new = [e for e in errhist.entries(ip) if e["name"] not in before]
+                for e in new:
+                    print("error history: %s UTC %s %s %s%s" % (e["time"], e["code"], e["title"], "CRASH REPORT " if e["crash"] else "", e["text"]), flush=True)
+                if not new:
+                    print("error history: nothing new - no application crashed during the run", flush=True)
+            except ftplib.all_errors as e:
+                print("error history not read (%s)" % e, flush=True)
     print("\n== summary (%.0f min)" % ((time.time() - t0) / 60), flush=True)
     for part, by in results.items():
         for v in ("own", "test"):

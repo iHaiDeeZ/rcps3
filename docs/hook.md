@@ -1907,6 +1907,15 @@ rpcs3-t94`), not run on a console yet. The run that is owed, base PS4, about 17 
 (`tools/sample_scenes.py <ip> tekken --exe causes` samples another game's scenes in the test build and fetches the
 log the same way.)
 
+**Did it crash?** The PS4 keeps its own error history (`/system_data/priv/error/history`, one JSON file per entry,
+the last 100, readable over FTP): an application that crashed leaves a `CE-34878-0` entry with a crash report, one
+that was closed or quit leaves nothing. `python tools/errhist.py <ip>` lists RPCS3's entries and the system's package
+errors with their times (UTC); `--after <entry>` only the newer ones (exit code 1 with a crash report among them).
+`ab_setting.py` reads it before and after a run and says what is new. On the base PS4 the newest entry before the
+owed run is `0000029C` (2026-11-30 05:32:15 UTC: the v02.93 install closed the running v02.92, which the system
+logged as an install error `CE-33237-8` and a crash report in the same second - the installed package is whole:
+120,127,488 bytes, `info` says 02.93).
+
 What it is to decide: (1) what Sonic's requested submits are for (9.4% of its RSX thread) - a memory read the game
 does every frame, or the conditional-render hint - and whether they can be served without a submit each; (2) whose
 the copies are: vertex data (`emit_geometry`), transform constants (`load_program_env`) or `vk::load_dma` - the last
