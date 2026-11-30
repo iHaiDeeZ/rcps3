@@ -1792,3 +1792,47 @@ calls is again the caller's question.
 Tekken 6 by the clock no longer finds its menus reliably, and the draw counts the Pro showed are not the base PS4's
 (main menu 587-608 draws here, 680-780 there): `tekken_to_offline_menu` in `tools/pgo_train.py` goes by "over 580
 after the dialog" and by the change to the Offline Mode menu's count.
+
+### Who is behind it: the call chains the sampler already logs
+
+No new build was needed for the callers: while the hook's profiler runs, the sampler writes a window every 10 s to
+`/data/rpcs3/samples.log`, and for every sample inside a system call or a copy routine it keeps the emulator code
+addresses it finds on the stack (and for the RSX thread the frame-pointer chain: the inclusive profile).
+`tools/samples_log.py` names them with the build's symbols; it counts a stack value as a caller only if a CALL ends
+right before it (the sampler takes any value inside the emulator's 128 MiB, data pointers and stale ones included -
+unfiltered, the nearest "caller" of the RSX thread's sleep was `glslang::TBuiltIns::identifyBuiltIns`).
+`SAMPLE_SECONDS=32 python tools/sample_scenes.py <ip> sonic`, then fetch the log before the next game start.
+
+**Sonic's main thread spins in the wake-up wait after an SPU signal write** - 77% of its samples inside system
+calls come from `spu_thread::push_snr <- sys_spu_thread_write_snr`. The game signals its sound SPU thread (CriSr)
+2,300 times a second; after a write that has to wake the SPU thread, the emulator waits until that thread has left
+its wait - yielding in a loop, for 500 us at most (`g_ps4_snr_wake_us`; "Wait until the thread wakes up (SPU wakes up
+immediately on realhW)"). The trace's `snr:` line: 1,500 such waits a second, 217 us on average, **41% of them run
+into the limit**. Measured with the per-game file the port already has (`/data/rpcs3/spu-snr-<title ID>.txt`,
+"2000 1": the wake-up wait at 1 us), two rounds:
+
+| wake-up wait | Sonic's 3D scene | main thread busy | RSX thread busy | audio line |
+|---|---|---|---|---|
+| 500 us (default) | 38.27, 38.38 fps | 94% | 89% | 0 late blocks, buffer lowest 55% |
+| 1 us | 38.90, 38.83 fps (**+1.4%**) | **65%** | 89% | the same |
+
+A third of a core for 1.4%: the scene is the RSX thread's, the main thread only looked full. Not heard (the audio
+line is all there is), no other game tried; the file is gone again. Why 41% of the waits last the full 500 us is
+open - the SPU thread may have woken and gone back to the same wait before the loop looked (it compares the wait flag
+and the thread's PC, which are then what they were).
+
+**Sonic's RSX thread** (inclusive, frame pointers): `set_begin_end` 57.5%, of which `VKGSRender::end` 35.5% and
+`emit_geometry` 16.7%; **`close_and_submit_command_buffer` 13.5%** - `flush_command_queue` 12.0%, most of it through
+`do_local_task` (9.4%), `vk::queue_submit` 11.7%, RADV's `ac_drm_cs_submit_raw2` 7.5% (the `ioctl`), and 3.4% waiting
+for the recorder thread (`ps4_vkt::wait_seq`). The trace counts 50-90 submits a second at 0.35-1 ms each in that
+scene, at 38 frames a second.
+
+**The copies** are named only in part: `vk::sync_dma_impl<true>` (the mirror of guest memory that vertex buffers
+are read from) is 12.6% of the RSX thread's samples inside system calls and copy routines in Tekken 6's fight and
+4.6% in Sonic, `emit_geometry` and `load_program_env` a few percent - but `memcpy` is 20% of Sonic's RSX thread and
+the log shows a tenth of that. `reportWaits` prints the 20 most frequent chains of four addresses, and a copy's
+chain differs in its stale tail from the next one's: the sampler has to group by the caller alone. (That is a change
+to `port/ps4_sampler.cpp`, run as a test build.)
+
+**Tekken 6's fight**: the RSX thread's samples inside system calls are 58% its own idle wait in `run_FIFO`; the
+main thread's are `sys_timer_usleep`-like sleeps (55%) and `sys_event_queue_receive` (26%).
