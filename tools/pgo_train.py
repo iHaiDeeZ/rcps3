@@ -67,6 +67,12 @@ class Run:
     def __init__(self, ip, scene, exe=None):
         self.ip = ip
         self.h = boot(ip, ISO[scene], exe)
+        try:
+            # the stand-in controller: the hook's presses count only while a controller is connected, and the
+            # console's own switches itself off after idling (two starts on the Pro sat at Tekken 6's film)
+            self.h.cmd("pad on")
+        except Exception:
+            pass
         self.seen = None
         self.up = 0.0
         self.seen_at = time.time()
@@ -154,11 +160,34 @@ class Run:
             pass
 
 
-def scene_tekken(r):
+def tekken_to_offline_menu(r):
+    """Tekken 6 by its screens' draws (seen with hook screenshots on the Pro, 2026-11-30): the opening film (4)
+    -Start-> the battle position dialog (150-205) -Cross-> the main menu, NOW LOADING for 15-20 s (210-260, every
+    press ignored) then loaded (680-780) -Down, Cross-> the Offline Mode menu (560-640). By the clock, Down and
+    Cross landed at the end of that loading - a second early in some starts, which then idled at the main menu."""
     r.wait_up(80)
-    r.press("start", 6); r.press("start", 6); r.press("cross", 10)
+    r.press("start", 6)
+    t0 = time.time(); pressed = 0
+    while True:
+        up, fps, draws, thr = r.report()
+        if 680 <= draws <= 780:
+            print("  the main menu at %.0f s (%.1f fps, %d draws)" % (up, fps, draws), flush=True)
+            break
+        if time.time() - t0 > 120:
+            print("  the main menu: not reached (%d draws, %.1f fps at %.0f s)" % (draws, fps, up), flush=True)
+            return False
+        if draws < 20:
+            r.press("start")      # still the film (or the title): Start again
+        elif draws <= 205 and time.time() - pressed > 12:
+            r.press("cross")      # the dialog: confirm it (once in 12 s: a press during NOW LOADING is lost anyway)
+            pressed = time.time()
+    time.sleep(1.5)
     r.press("down", 0.6); r.press("cross", 9)
-    if r.until(520, 720, 45, "the Offline Mode menu"):
+    return r.until(520, 660, 45, "the Offline Mode menu")
+
+
+def scene_tekken(r):
+    if tekken_to_offline_menu(r):
         r.stay(25, "menu")
         for k in range(6):
             r.press("down", 0.5)

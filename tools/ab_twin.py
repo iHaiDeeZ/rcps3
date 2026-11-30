@@ -27,7 +27,7 @@ take another way through the menus altogether (3 of 24 starts on v02.92 did one 
 import os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pgo_train import Lost, Run
+from pgo_train import Lost, Run, tekken_to_offline_menu
 
 
 def measure(r, n, lo, hi):
@@ -52,10 +52,7 @@ def scene_infamous(r, out):
 
 
 def scene_tekken(r, out):
-    r.wait_up(80)
-    r.press("start", 6); r.press("start", 6); r.press("cross", 10)
-    r.press("down", 0.6); r.press("cross", 9)
-    if r.until(520, 720, 45, "the Offline Mode menu"):
+    if tekken_to_offline_menu(r):  # by the screens' draws, not by the clock (pgo_train.py)
         out("tekken menu", measure(r, 6, 560, 640))
         for k in range(6):
             r.press("down", 0.5)
