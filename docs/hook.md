@@ -1896,33 +1896,101 @@ instead the timed-out waits have the thread still asleep, the switch does nothin
 wake-up takes over 500 us. (A mailbox write's wait, `sys_spu_thread_write_spu_mb`, has the same loop and is left as
 it was: the mailbox read has no such counting point, and it was not what cost the time.)
 
-State on 2026-11-30: built as the test executable `causes` (profile-guided + ThinLTO, `~/rpcs3-build/build/
-rpcs3-t94`), not run on a console yet. The run that is owed, base PS4, about 17 minutes, no install:
+How it is run (the test executable `causes`: profile-guided + ThinLTO, `~/rpcs3-build/build/rpcs3-t94`; base PS4,
+about 17 minutes, no install):
 
     python tools/push_exe.py 192.168.0.90 causes rpcs3-t94
     python tools/ab_setting.py 192.168.0.90 2 sonic "Video/Multithreaded RSX = true" --exe causes --sample --opt spu-wake-seq
-    python tools/samples_log.py out/samples-sonic-own-1.log --elf <oelf>/v02.93-causes.elf --threads rsx::thread \n        --callers flush_command_queue,ioctl,sync_dma_impl        (the test build's own symbols: push_exe.py saves them)
+    wsl python3 tools/samples_log.py out/samples-sonic-own-1.log --elf ~/rpcs3-build/oelf/v02.93-causes.elf \
+        --threads rsx::thread --callers flush_command_queue,close_and_submit_command_buffer,sync_dma_impl
     python tools/push_exe.py 192.168.0.90 --remove causes
 
 (`tools/sample_scenes.py <ip> tekken --exe causes` samples another game's scenes in the test build and fetches the
-log the same way.)
+log the same way. `samples_log.py` runs inside WSL when the `\\wsl.localhost` share does not answer from Windows.
+The symbols of the build that ran on 2026-11-30 are kept as `oelf/v02.93-causes-run1.elf`.)
 
 **Did it crash?** The PS4 keeps its own error history (`/system_data/priv/error/history`, one JSON file per entry,
 the last 100, readable over FTP): an application that crashed leaves a `CE-34878-0` entry with a crash report, one
 that was closed or quit leaves nothing. `python tools/errhist.py <ip>` lists RPCS3's entries and the system's package
 errors with their times (UTC); `--after <entry>` only the newer ones (exit code 1 with a crash report among them).
 `ab_setting.py` reads it before and after a run and says what is new. On the base PS4 the newest entry before the
-owed run is `0000029C` (2026-11-30 05:32:15 UTC, the second v02.93 was installed: an install error `CE-33237-8`
+run was `0000029C`, and it still is after it (2026-11-30 05:32:15 UTC, the second v02.93 was installed: an install error `CE-33237-8`
 "Package : rpcs3-v02.93.pkg" and a crash report for RPCS3 - most likely the install ending the running v02.92, not
 looked into further; the installed package is whole: 120,127,488 bytes, `info` says 02.93).
 
-What it is to decide: (1) what Sonic's requested submits are for (9.4% of its RSX thread) - a memory read the game
-does every frame, or the conditional-render hint - and whether they can be served without a submit each; (2) whose
-the copies are: vertex data (`emit_geometry`), transform constants (`load_program_env`) or `vk::load_dma` - the last
-is a plain `memcpy` of texture data into a GPU-visible mirror that would not be needed at all if the GPU read the
-game's memory directly (RPCS3's "passthrough DMA", `VK_EXT_external_memory_host`, which the port filters out
-because the GNM winsys cannot import host memory); (3) whether Multithreaded RSX, which moves the copies and the
-queue submit to the offloader thread, helps a scene like Sonic's - it was +3.5% in Tekken 6, nothing in inFamous
-(draw-count bound) and -24% in Grand Theft Auto IV, which is why it is off by default on the PS4. (4) whether the
-wake-up waits that time out are waits for a thread that had long woken, and what ending them at the wake-up gives
-(`--opt spu-wake-seq`: a live A/B in the scene, 80 s).
+### The run (test executable `causes`, base PS4, 2026-11-30): what it decided
+
+Sonic the Hedgehog's 3D scene (1,069 draws a frame), two starts with the game's own settings: **37.79 and 38.14
+fps** (sd 0.22 / 0.16), PPU main thread 94% busy, RSX thread 89%, the busiest SPU thread 34%, RSX Recorder 20%.
+The scene is bound by the RSX thread. Both starts gave the same lines and the same shares to a few tenths.
+
+**1. Who asks for the submits: nobody's memory fault - the frame's occlusion queries.**
+
+    submits: 113.9/s, 1073 us each
+    submit causes: 113.9/s = frame end 38.0, requests 38.0, zcull hints 38.0, everything else 0.0
+    flush requests: read faults 0.0/s, write faults 0.0, conditional-render hints 38.0, offloader faults 0.0 |
+                    the faulting threads waited 0.0 ms/s
+
+Exactly three submits a frame: the frame's own, one requested by a conditional-render hint (`sync_hint(
+conditional_render_eval)`: the result of an occlusion query is about to be asked for, so the command buffer holding
+the query goes out early) and one ZCULL sync hint (`sync_hint(zcull_sync)`: the game reads a report). No thread
+faults on memory the GPU still holds; the earlier guess "a memory read the game does every frame" is wrong.
+`close_and_submit_command_buffer` is on the call chain of **13.0%** of the RSX thread's samples (12.8-13.3% over six
+10 s windows; ~1.1 ms a submit), 7.9-8.1% of the thread inside the kernel's submit call itself (`ioctl` under
+`ac_drm_cs_submit_raw2`). Two of the three exist only to have query results early.
+
+**2. Whose the copies are: vertex data.** The copy routines are 19.9 / 20.1% of the RSX thread:
+
+    15.7 / 15.8%   memcpy <- VKGSRender::emit_geometry <- VKGSRender::end        the vertex data of each draw
+     1.5 /  1.7%   memcpy <- vk::sync_dma_impl<true> <- vk::upload_image         texture data into the GPU-visible mirror
+     1.0 /  1.0%   memcpy <- VKGSRender::load_program_env                        transform constants
+     0.4%          memcpy <- rsx::nv308a::color::impl;  0.3% load_program;  the rest below 0.3% each
+
+So "passthrough DMA" (the GPU reading the game's memory directly, which the GNM winsys cannot do) would save 1.5-1.7%
+at most: not worth the winsys work, dropped. The copies that cost are the per-draw vertex uploads.
+
+**3. Multithreaded RSX in Sonic: could not be measured - it stood still, and why.** Both starts with
+`Video/Multithreaded RSX = true` showed no picture (0 draws, 0 fps after 326 s; no crash: the console's error history
+got no entry). The sampler's log of each: the RSX thread 100% in `vk::wait_for_fence` (`fence::wait_flush`: it waits
+for a submit the offloader is to do) under `frame_context_cleanup <- flip <- shader_loading_dialog_native::
+update_msg`, the offloader 100% asleep in a lock wait (`shared_mutex::imp_lock`). The code says why: with
+Multithreaded RSX the frame's present is a job of the offloader (async present, v02.33), done under vk's global
+submit lock (`VKGSRender::renderctl`, `rctrl_ps4_present`); Sonic runs with frame generation
+(`framegen-BLUS30008.txt`), whose own submit inside that present (`ps4_fg::submit`, v02.18) takes the same lock -
+which is not recursive. The offloader waits for itself, the RSX thread for the next frame's submit queued behind
+it. **Multithreaded RSX with frame generation has stood still at the first presented frame in every version from
+v02.33 to v02.93** (nobody ran the two together: Multithreaded RSX is off by default, frame generation is per game).
+Fixed in the emulator tree after the run (`ps4_fg::presenting_under_submit_lock`: the present job names its thread,
+and `submit` leaves the lock alone on that thread) - not yet run on a console. Whether Multithreaded RSX helps a
+scene whose RSX thread spends 15.7% copying vertex data is still open.
+
+**4. The wake-up waits: confirmed, and `spu-wake-seq` ends them.** Live A/B in the scene (20 s phases, on / off /
+off / on; the counts are per 5 s report):
+
+    off:  wake-up waits 7,455-7,746 (210-213 us average, 3,014-3,133 timed out - every one of those with the thread
+          awake in between; 0 ended by its wake count)
+    on:   wake-up waits 9,382-9,630 (11-12 us average, 0 timed out; 6,421-6,558 ended by its wake count)
+
+    off:  38.3 / 37.9 fps    PPU main thread 93-94% busy    RSX thread 89%    all SPU threads 34%
+    on:   38.5 / 38.4 fps    PPU main thread 65% busy       RSX thread 89%    all SPU threads 33-34%
+
+Every wait that ran into the 500 us limit was a wait for a thread that had long woken (610 a second: 0.3 s of the
+main thread per second spent yielding for nothing). With the switch on none times out, the average wait falls from
+212 to 11 us and the main thread is **28 points less busy**. The frame rate moves by +1.0% only, because this scene
+is bound by the RSX thread, not the main thread. What it gives where the main thread is the limit is not measured
+yet - that, and a check that no game loses with it, is what stands between the switch and being the default.
+
+**The tooling in its first run.** The submit counts, the flush-request line, the whole call chains and the test
+settings (applied, named in `info`, the file read and deleted) all worked. Three things did not:
+
+- The test settings were not taken back when the hook's `quit` stopped the game: `info` still named them at the
+  game list. That stop (`GracefulShutdown(false)`) does not ask to quit RPCS3, so the take-back in `try_to_quit` was
+  never reached. Fixed in the emulator tree: the stop callback (`on_stop`) takes them back, however the game ended.
+  (Nothing reached a config file: saving takes them back first.)
+- `samples_log.py --callers` counts a function only where it is among a sample's six nearest callers: for a function
+  high up the chain (`close_and_submit_command_buffer`: 5.3% by `--callers`, 13.0% by the frame-pointer chain) the
+  total is the `incl` line's; `--callers` is for the split by caller and by callee.
+- The PC, not the console, ended the first attempt: 14 minutes in, `time.sleep` failed with `WinError 1450` -
+  another program had the PC at its commit limit (117.6 of 118.7 GiB). `ab_setting.py` now waits anyway when
+  `time.sleep` fails, and `--skip <n>` goes on with a run that was cut short (the remaining three starts were run
+  that way an hour later).

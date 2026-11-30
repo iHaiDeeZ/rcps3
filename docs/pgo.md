@@ -175,7 +175,9 @@ The next game start reads the file and **deletes it**, applies the lines on top 
 config, custom config or database entry) and says so in the trace (`test settings: Video/Multithreaded RSX = true
 for this start (the game's own: false)`) and in the hook's `info` (`test settings ...`). While that game runs
 nothing saves settings - the home menu's changes of that run are not written - and when it stops the settings are
-the game's own again. A file left behind by a script that died can only reach the one next start.
+the game's own again (taken back in the emulator's stop callback, so after the hook's `quit` too - the first test
+build took them back only on a stop that asked to quit RPCS3, and `info` kept naming them at the game list).
+A file left behind by a script that died can only reach the one next start.
 
     python tools/ab_setting.py 192.168.0.90 2 sonic "Video/Multithreaded RSX = true" --exe causes --sample
 

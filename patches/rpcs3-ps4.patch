@@ -14101,15 +14101,20 @@ index 0f387462b..ee1bc117e 100644
 +	PS4_DRAW_ONLY(ps4_draw_tail);
  }
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index 929b70d9c..bafbb9f87 100644
+index 929b70d9c..15778f9e1 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-@@ -25,6 +25,17 @@
+@@ -25,6 +25,22 @@
  
  #include "util/asm.hpp"
  #include <vulkan/vulkan_core.h>
 +#ifdef __ORBIS__
 +#include "ps4/ps4_submit_cause.h" // v02.94: the trace's "submit causes:" and "flush requests:" lines
++
++namespace ps4_fg
++{
++	void presenting_under_submit_lock(bool held); // ps4/ps4_framegen.cpp
++}
 +#endif
 +
 +#ifdef __ORBIS__
@@ -14122,7 +14127,7 @@ index 929b70d9c..bafbb9f87 100644
  
  namespace vk
  {
-@@ -790,8 +801,40 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
+@@ -790,8 +806,40 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
  		// I'm avoiding an explicit checkbox for this until I figure out why host labels don't fix all problems with passthrough.
  		backend_config.supports_passthrough_dma = false;
  	}
@@ -14163,7 +14168,7 @@ index 929b70d9c..bafbb9f87 100644
  VKGSRender::~VKGSRender()
  {
  	// Force-release ZCULL-ctrl since it is a pointer to self.
-@@ -866,6 +909,9 @@ VKGSRender::~VKGSRender()
+@@ -866,6 +914,9 @@ VKGSRender::~VKGSRender()
  	m_frame_context_storage.clear();
  
  	// Textures
@@ -14173,7 +14178,7 @@ index 929b70d9c..bafbb9f87 100644
  	m_rtts.destroy();
  	m_texture_cache.destroy();
  
-@@ -875,6 +921,7 @@ VKGSRender::~VKGSRender()
+@@ -875,6 +926,7 @@ VKGSRender::~VKGSRender()
  	// Queries
  	m_occlusion_query_manager.reset();
  	m_cond_render_buffer.reset();
@@ -14181,7 +14186,7 @@ index 929b70d9c..bafbb9f87 100644
  
  	// Command buffer
  	m_primary_cb_list.destroy();
-@@ -922,9 +969,35 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+@@ -922,9 +974,35 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
  
  	if (result.num_flushable > 0)
  	{
@@ -14217,7 +14222,7 @@ index 929b70d9c..bafbb9f87 100644
  			ensure(!(m_queue_status & flush_queue_state::deadlock));
  
  			m_offloader_fault_range = g_fxo->get<rsx::dma_manager>().get_fault_range(is_writing);
-@@ -955,6 +1028,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+@@ -955,6 +1033,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
  			std::lock_guard lock(m_flush_queue_mutex);
  
  			m_flush_requests.post(false);
@@ -14227,7 +14232,7 @@ index 929b70d9c..bafbb9f87 100644
  			m_eng_interrupt_mask |= rsx::backend_interrupt;
  			has_queue_ref = true;
  		}
-@@ -966,6 +1042,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+@@ -966,6 +1047,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
  			}
  
  			// Flush primary cb queue to sync pending changes (e.g image transitions!)
@@ -14237,7 +14242,7 @@ index 929b70d9c..bafbb9f87 100644
  			flush_command_queue();
  		}
  
-@@ -988,6 +1067,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
+@@ -988,6 +1072,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
  			// Release RSX thread if it's still locked
  			m_flush_requests.remove_one();
  		}
@@ -14247,7 +14252,7 @@ index 929b70d9c..bafbb9f87 100644
  	}
  
  	return true;
-@@ -1029,6 +1111,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
+@@ -1029,6 +1116,12 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
  {
  	ensure(!vk::is_uninterruptible() && rsx::get_current_renderer()->is_current_thread());
  
@@ -14260,7 +14265,7 @@ index 929b70d9c..bafbb9f87 100644
  	bool texture_cache_relieved = false;
  	if (severity >= rsx::problem_severity::fatal)
  	{
-@@ -1539,6 +1627,14 @@ void VKGSRender::clear_surface(u32 mask)
+@@ -1539,6 +1632,14 @@ void VKGSRender::clear_surface(u32 mask)
  
  void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
  {
@@ -14275,7 +14280,7 @@ index 929b70d9c..bafbb9f87 100644
  	close_and_submit_command_buffer();
  
  	if (hard_sync)
-@@ -1623,6 +1719,9 @@ bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
+@@ -1623,6 +1724,9 @@ bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
  	if (host_ctx->has_unflushed_texture_loads())
  	{
  		vkCmdUpdateBuffer(*m_current_command_buffer, mapping.second->value, mapping.first, 4, &write_data);
@@ -14285,7 +14290,7 @@ index 929b70d9c..bafbb9f87 100644
  		flush_command_queue();
  	}
  	else
-@@ -1698,6 +1797,9 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
+@@ -1698,6 +1802,9 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
  		{
  			// Schedule a sync on the next loop iteration
  			m_flush_requests.post(false);
@@ -14295,7 +14300,7 @@ index 929b70d9c..bafbb9f87 100644
  			m_flush_requests.remove_one();
  		}
  
-@@ -1718,6 +1820,9 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
+@@ -1718,6 +1825,9 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
  
  		// Unavoidable hard sync coming up, flush immediately
  		// This heavyweight hint should be used with caution
@@ -14305,7 +14310,7 @@ index 929b70d9c..bafbb9f87 100644
  		std::lock_guard lock(m_flush_queue_mutex);
  		flush_command_queue();
  
-@@ -1754,6 +1859,9 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
+@@ -1754,6 +1864,9 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
  		{
  			// TODO: Determine if a hard sync is necessary
  			// Pipeline barriers later may do a better job synchronizing than wholly stalling the pipeline
@@ -14315,7 +14320,7 @@ index 929b70d9c..bafbb9f87 100644
  			flush_command_queue();
  
  			m_flush_requests.clear_pending_flag();
-@@ -1891,7 +1999,9 @@ bool VKGSRender::load_program()
+@@ -1891,7 +2004,9 @@ bool VKGSRender::load_program()
  	{
  		vk::enter_uninterruptible();
  
@@ -14325,7 +14330,7 @@ index 929b70d9c..bafbb9f87 100644
  		{
  			m_frame_stats.program_cache_lookups_total += 2;
  			if (m_program_cache_hint.has_fragment_program())
-@@ -2069,6 +2179,8 @@ void VKGSRender::load_program_env()
+@@ -2069,6 +2184,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -14334,7 +14339,7 @@ index 929b70d9c..bafbb9f87 100644
  	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
  	{
  		// Fragment constants
-@@ -2087,6 +2199,8 @@ void VKGSRender::load_program_env()
+@@ -2087,6 +2204,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -14343,7 +14348,7 @@ index 929b70d9c..bafbb9f87 100644
  	if (update_fragment_env)
  	{
  		m_fragment_env_dynamic_offset = m_fragment_env_ring_info.static_alloc<32>();
-@@ -2162,6 +2276,8 @@ void VKGSRender::load_program_env()
+@@ -2162,6 +2281,8 @@ void VKGSRender::load_program_env()
  		}
  	}
  
@@ -14352,7 +14357,7 @@ index 929b70d9c..bafbb9f87 100644
  	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
  	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
  	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
-@@ -2185,9 +2301,17 @@ void VKGSRender::load_program_env()
+@@ -2185,9 +2306,17 @@ void VKGSRender::load_program_env()
  
  	if (vk::emulate_conditional_rendering())
  	{
@@ -14373,7 +14378,7 @@ index 929b70d9c..bafbb9f87 100644
  	}
  
  	if (current_vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS)
-@@ -2292,6 +2416,10 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
+@@ -2292,6 +2421,10 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
  	dst->vertex_index_offset = vertex_info.vertex_index_offset;
  	dst->draw_id = id;
  
@@ -14384,7 +14389,7 @@ index 929b70d9c..bafbb9f87 100644
  	dst->xform_constants_offset = vs_constant_id_offset;
  	dst->vs_context_offset = vertex_context_offset;
  
-@@ -2382,16 +2510,34 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
+@@ -2382,16 +2515,34 @@ void VKGSRender::init_buffers(rsx::framebuffer_creation_context context, bool)
  	prepare_rtts(context);
  }
  
@@ -14419,7 +14424,7 @@ index 929b70d9c..bafbb9f87 100644
  	const VkBool32 force_flush = !sync_success;
  
  	if (vk::test_status_interrupt(vk::heap_dirty))
-@@ -2601,6 +2747,9 @@ void VKGSRender::prepare_rtts(rsx::framebuffer_creation_context context)
+@@ -2601,6 +2752,9 @@ void VKGSRender::prepare_rtts(rsx::framebuffer_creation_context context)
  	// Before messing with memory properties, flush command queue if there are dma transfers queued up
  	if (m_current_command_buffer->flags & vk::command_buffer::cb_has_dma_transfer)
  	{
@@ -14429,7 +14434,7 @@ index 929b70d9c..bafbb9f87 100644
  		flush_command_queue();
  	}
  
-@@ -2725,6 +2874,25 @@ void VKGSRender::renderctl(u32 request_code, void* args)
+@@ -2725,6 +2879,28 @@ void VKGSRender::renderctl(u32 request_code, void* args)
  		free(packet);
  		break;
  	}
@@ -14439,8 +14444,11 @@ index 929b70d9c..bafbb9f87 100644
 +		// PS4 (rpcs3, async-present): the frame's submit (queued before this job) is done; present its
 +		// image - ps4_vulkan.cpp queues the flip behind everything submitted. Under the submit lock: the
 +		// RSX thread's own (synchronous) submits use the same queue.
++		// (v02.94: frame generation's own submit inside present must not ask for the lock again - ps4_framegen.cpp)
 +		vk::acquire_global_submit_lock();
++		ps4_fg::presenting_under_submit_lock(true);
 +		const VkResult error = m_swapchain->present(VK_NULL_HANDLE, static_cast<u32>(reinterpret_cast<uptr>(args)));
++		ps4_fg::presenting_under_submit_lock(false);
 +		vk::release_global_submit_lock();
 +
 +		if (error != VK_SUCCESS)
@@ -14455,7 +14463,7 @@ index 929b70d9c..bafbb9f87 100644
  	default:
  		rsx::thread::renderctl(request_code, args);
  	}
-@@ -2744,6 +2912,9 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
+@@ -2744,6 +2920,9 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
  		{
  			// A dma transfer has been queued onto this cb
  			// This likely means that we're done with the tranfers to the target (writes_likely_completed=1)
@@ -14465,7 +14473,7 @@ index 929b70d9c..bafbb9f87 100644
  			flush_command_queue();
  		}
  		return true;
-@@ -2817,6 +2988,9 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info*
+@@ -2817,6 +2996,9 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info*
  	{
  		if (data.is_current(m_current_command_buffer))
  		{
@@ -14475,7 +14483,7 @@ index 929b70d9c..bafbb9f87 100644
  			std::lock_guard lock(m_flush_queue_mutex);
  			flush_command_queue();
  
-@@ -2874,10 +3048,47 @@ void VKGSRender::emergency_query_cleanup(vk::command_buffer* commands)
+@@ -2874,10 +3056,47 @@ void VKGSRender::emergency_query_cleanup(vk::command_buffer* commands)
  	}
  }
  
@@ -14523,7 +14531,7 @@ index 929b70d9c..bafbb9f87 100644
  	// Flag check whether to calculate all entries or only one
  	bool partial_eval;
  
-@@ -2904,26 +3115,7 @@ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occ
+@@ -2904,26 +3123,7 @@ void VKGSRender::begin_conditional_rendering(const std::vector<rsx::reports::occ
  	// Time to aggregate
  	if (!m_cond_render_buffer)
  	{
@@ -17541,10 +17549,10 @@ index 000000000..e079dc774
 +}
 diff --git a/rpcs3/ps4/ps4_framegen.cpp b/rpcs3/ps4/ps4_framegen.cpp
 new file mode 100644
-index 000000000..e7720fe63
+index 000000000..8fcc203a6
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_framegen.cpp
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,547 @@
 +// rpcs3: frame generation on the PS4 (see ps4_framegen.h).
 +//
 +// Per presented frame: its luma at half, quarter and eighth size (two frames' pyramids in turn).
@@ -17567,9 +17575,12 @@ index 000000000..e7720fe63
 +#include "ps4_framegen_spv.h"
 +
 +#include <algorithm>
++#include <atomic>
 +#include <cstdio>
++#include <functional>
 +#include <initializer_list>
 +#include <memory>
++#include <thread>
 +#include <vector>
 +
 +LOG_CHANNEL(ps4_fg_log, "PS4FG");
@@ -17588,6 +17599,17 @@ index 000000000..e7720fe63
 +{
 +	namespace
 +	{
++		// The thread that presents under vk's global submit lock right now (0: none). That lock is not recursive:
++		// with Multithreaded RSX the offloader presents under it (VKGSRender::renderctl), submit() below asked
++		// for it again and the offloader waited for itself for good - a game with frame generation stood still at
++		// its first presented frame (v02.33-v02.93; found 2026-11-30 at Sonic the Hedgehog's loading screen)
++		std::atomic<u64> s_present_lock_thread{0};
++
++		u64 this_thread()
++		{
++			return static_cast<u64>(std::hash<std::thread::id>{}(std::this_thread::get_id())) | 1;
++		}
++
 +		constexpr u32 c_block = 8;
 +		constexpr s32 c_search_radius = 6; // full search at eighth size: +-6 px half vector = +-96 px of motion
 +		constexpr f32 c_scene_cut = 0.10f;  // mean block match error above this: repeat the nearer real frame
@@ -17978,6 +18000,11 @@ index 000000000..e7720fe63
 +		delete e;
 +	}
 +
++	void presenting_under_submit_lock(bool held)
++	{
++		s_present_lock_thread.store(held ? this_thread() : 0);
++	}
++
 +	u32 submit(engine* e, VkQueue queue, u32 image, u32 prev_image, u32 count, const u32* outputs)
 +	{
 +		const u32 ci = e->cmd_next;
@@ -18039,9 +18066,20 @@ index 000000000..e7720fe63
 +		VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
 +		si.commandBufferCount = 1;
 +		si.pCommandBuffers = &cmd;
-+		vk::acquire_global_submit_lock();
++		// (not a second time on a thread that presents under the lock: s_present_lock_thread)
++		const bool locked = s_present_lock_thread.load() == this_thread();
++
++		if (!locked)
++		{
++			vk::acquire_global_submit_lock();
++		}
++
 +		const VkResult r = vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
-+		vk::release_global_submit_lock();
++
++		if (!locked)
++		{
++			vk::release_global_submit_lock();
++		}
 +
 +		if (r != VK_SUCCESS)
 +		{
@@ -18064,10 +18102,10 @@ index 000000000..e7720fe63
 +}
 diff --git a/rpcs3/ps4/ps4_framegen.h b/rpcs3/ps4/ps4_framegen.h
 new file mode 100644
-index 000000000..be7c670b3
+index 000000000..a3848b3f5
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_framegen.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,48 @@
 +#pragma once
 +
 +// rpcs3: frame generation on the PS4 - frames made on the GPU between the game's own, from the
@@ -18111,6 +18149,10 @@ index 000000000..be7c670b3
 +	// frames between prev_image and image into outputs[0..count), at t = 1/(count+1), 2/(count+1)...
 +	// Returns the number of frames generated (0 also when the submission failed).
 +	u32 submit(engine* e, VkQueue queue, u32 image, u32 prev_image, u32 count, const u32* outputs);
++
++	// The calling thread presents under vk's global submit lock (VKGSRender::renderctl: the offloader's present
++	// job with Multithreaded RSX). Until it says "false", submit() on that thread leaves the lock alone (v02.94)
++	void presenting_under_submit_lock(bool held);
 +}
 diff --git a/rpcs3/ps4/ps4_framegen_spv.h b/rpcs3/ps4/ps4_framegen_spv.h
 new file mode 100644
@@ -21200,10 +21242,10 @@ index 000000000..162f32622
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..6a964955d
+index 000000000..a7a3028ec
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3679 @@
+@@ -0,0 +1,3687 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -22947,7 +22989,15 @@ index 000000000..6a964955d
 +		};
 +		g_emu_callbacks.on_pause = []() {};
 +		g_emu_callbacks.on_resume = []() {};
-+		g_emu_callbacks.on_stop = []() { ps4_trace("emulation stopped"); };
++		g_emu_callbacks.on_stop = []()
++		{
++			ps4_trace("emulation stopped");
++
++			// v02.94: a start's test settings end with its game, however it stopped. (The hook's "quit" stops the
++			// game without asking to quit RPCS3: try_to_quit below was never reached, and "info" still named the
++			// test settings at the game list - 2026-11-30)
++			ps4_end_test_settings();
++		};
 +		g_emu_callbacks.on_ready = []() {};
 +		g_emu_callbacks.on_missing_fw = []()
 +		{

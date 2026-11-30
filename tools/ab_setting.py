@@ -14,6 +14,8 @@ tools/ab_twin.py does, and the frame rate, the threads' busy shares and the trac
   --opt <name>  in the first start with the game's own settings, after the measurement: a live A/B of that
               optimization switch in the scene (ps4hook.py's "ab": 20 s phases, on / off / off / on), the trace's
               "snr:" lines of those phases, and the switch put back as it was
+  --skip <n>  leave out the first n starts of the order (to go on with a run that was cut short: the order is
+              own, test, test, own, ...)
 
 Scenes: infamous, tekken, sonic (ab_twin.py). The order alternates per round. One start a side is not a result.
 At the end, whatever happened: the file is removed and the last game is quit (the app is left at its game list).
@@ -28,6 +30,22 @@ from pgo_train import Lost, Run
 
 FILE = "/data/rpcs3/test-settings.txt"
 LINES = ("submits:", "submit causes:", "flush requests:", "test settings:")
+
+_sleep = time.sleep
+
+
+def _sleep_anyway(seconds):
+    """Windows fails time.sleep with WinError 1450 while the PC is out of memory - that ended a run in its second
+    start (2026-11-30, another program had the PC at its commit limit). The console does not care: wait anyway."""
+    try:
+        _sleep(seconds)
+    except OSError:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            pass
+
+
+time.sleep = _sleep_anyway  # (for the modules imported above as well: they all call time.sleep)
 
 
 def ftp(ip):
@@ -91,6 +109,11 @@ def main():
         i = args.index("--opt")
         opt = args[i + 1]
         del args[i:i + 2]
+    skip = 0
+    if "--skip" in args:
+        i = args.index("--skip")
+        skip = int(args[i + 1])
+        del args[i:i + 2]
     sample = "--sample" in args
     args = [a for a in args if a != "--sample"]
     if len(args) < 4 or any(" = " not in a for a in args[3:]):
@@ -109,6 +132,9 @@ def main():
     try:
         for rnd in range(rounds):
             for variant in (("own", "test") if rnd % 2 == 0 else ("test", "own")):
+                if skip > 0:
+                    skip -= 1
+                    continue
                 set_file(ip, settings if variant == "test" else None)
                 print("== round %d, %s (%.0f min in)" % (rnd + 1, "with " + wanted if variant == "test" else "the game's own settings",
                                                          (time.time() - t0) / 60), flush=True)
