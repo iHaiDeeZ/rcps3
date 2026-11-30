@@ -212,7 +212,9 @@ placement, and `-DPS4_LTO=thin` adds ThinLTO:
 folder from scratch when the tools change (a build folder remembers its linker outside the cache, and that wins over
 `-D`). The linker gets the profile options again (`--lto-O3 -mllvm -pgso=false ...`), since the optimiser runs there,
 and keeps its work in `<build folder>/thinlto-cache`. Such a build calls itself `profile-guided+lto`. The normal build
-folder is configured this way (built once, 2026-11-30; **not yet run or packaged**).
+folder is configured this way, and **v02.93 is that build** (package 120,127,488 bytes, md5
+d984b0d01b880a9cf38ed596eaade4bb, on both consoles; one executable, no twin). Before it was packaged its executable
+ran Sonic's scene from `/data/rpcs3/exe`: 38.52 fps, as the `lto` test build (38.58), nothing alarming in the trace.
 
 ## The profile in use
 

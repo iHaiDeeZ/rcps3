@@ -45,7 +45,9 @@ def label_of(build):
     if m and m.group(1).strip():
         return m.group(1).strip()
     m = re.search(r"^PS4_PGO:[A-Z]*=(.*)$", cache, re.M)
-    return {"use": "profile-guided", "generate": "instrumented"}.get(m.group(1).strip() if m else "", "plain")
+    kind = {"use": "profile-guided", "generate": "instrumented"}.get(m.group(1).strip() if m else "", "plain")
+    lto = re.search(r"^PS4_LTO:[A-Z]*=thin$", cache, re.M)
+    return kind + "+lto" if lto and kind != "instrumented" else kind
 
 
 def main():
@@ -112,7 +114,7 @@ def main():
     if version:
         # a build without a name of its own says "profile-guided" / "plain" like the installed package's: its symbols
         # must not take the place of the package's (v<version>-profile-guided.elf), so they go by the pushed name
-        own = label not in ("plain", "profile-guided", "instrumented")
+        own = label not in ("plain", "profile-guided", "instrumented", "plain+lto", "profile-guided+lto")
         dst = os.path.join(WSL, "oelf", "v%s-%s.elf" % (version, label if own else name))
         shutil.copyfile(elf, dst)
         print("symbols: %s%s" % (dst, "" if own else "  (no PS4_BUILD_LABEL: for ps4hook.py top, pass --elf with this file)"))

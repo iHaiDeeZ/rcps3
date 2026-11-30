@@ -1734,4 +1734,6 @@ builds are compared without an install ([pgo.md](pgo.md), "Test builds without a
 cold-code splitting with ext-TSP block placement gives about +1%; **ThinLTO on top gives +10.3% in Sonic's scene
 (34.99 -> 38.58 fps, both rounds identical) and +1.9% in Tekken 6's fight and menu**, where the game's main thread is
 the limit. The table and the build recipe are in [pgo.md](pgo.md). The normal build folder is configured that way
-now; that build has not been run or packaged yet.
+now, and **v02.93 is that build**: its executable ran Sonic's scene from `/data` first (38.52 fps, `info`: `build
+profile-guided+lto`), then it was packaged and put on both consoles in place of v02.92's package. Against the plain
+build of the same morning, measured hours apart: Sonic's scene 27.8 -> 38.5 fps, Tekken 6's fight 38.3 -> 43.3.
