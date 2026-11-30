@@ -1912,9 +1912,9 @@ the last 100, readable over FTP): an application that crashed leaves a `CE-34878
 that was closed or quit leaves nothing. `python tools/errhist.py <ip>` lists RPCS3's entries and the system's package
 errors with their times (UTC); `--after <entry>` only the newer ones (exit code 1 with a crash report among them).
 `ab_setting.py` reads it before and after a run and says what is new. On the base PS4 the newest entry before the
-owed run is `0000029C` (2026-11-30 05:32:15 UTC: the v02.93 install closed the running v02.92, which the system
-logged as an install error `CE-33237-8` and a crash report in the same second - the installed package is whole:
-120,127,488 bytes, `info` says 02.93).
+owed run is `0000029C` (2026-11-30 05:32:15 UTC, the second v02.93 was installed: an install error `CE-33237-8`
+"Package : rpcs3-v02.93.pkg" and a crash report for RPCS3 - most likely the install ending the running v02.92, not
+looked into further; the installed package is whole: 120,127,488 bytes, `info` says 02.93).
 
 What it is to decide: (1) what Sonic's requested submits are for (9.4% of its RSX thread) - a memory read the game
 does every frame, or the conditional-render hint - and whether they can be served without a submit each; (2) whose
