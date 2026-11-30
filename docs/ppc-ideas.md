@@ -20,6 +20,34 @@ inFamous and Sonic on the RSX thread (`docs/hook.md`). A faster PPU translator m
 the PPU main thread: Tekken Tag Tournament 2 fights (73-80% busy), Devil May Cry 4 levels (79-89%), Tekken 6's menu
 (85-88%).
 
+## Update, later the same day: the first PPU step is built, and two corrections
+
+The user's direction (2026-11-30, in the side session): reduce both the PPU and the SPU load, in ways that fit the
+PS4, so that more games become playable.
+
+- **Recommendation 1 and 2 are written and built** (not run on a console yet): `ppu-live`, `ppu-thin-checks`,
+  `ppu-vmaddfp-fast`. Where everything is and how to test it: `ppu-live-handover.md` in
+  `side-session-notes\local_6a949842-b2a8-4563-ba1a-2a6cd53335d5`.
+- **Correction to the liveness numbers below.** The first model let the stores of r0, r1 and r2 count as dead
+  whenever no later block loaded them from `ppu_thread` - but those three travel in host registers and are read
+  back only when the gateway enters a block, so their copies are needed wherever the register is still used. With
+  that modelled, and with each compiled part looking only at itself (as the pass does): **17.5% of the stores and
+  42% of the state checks go, 10.6% of all PPU instructions** (13.8% if a part could see the whole module).
+- **Confirmed on the PS4's own objects.** The Pro's cache still holds Tekken 6's PPU objects as the port built them
+  (`v8-kusa-...-00001d-btver2.obj.gz`, read by FTP while the base PS4 was busy; scripts `ppustat_elf.py`,
+  `ppuflow2_elf.py`): the same 336,967 blocks, **14.8 host instructions a block, 2.79 for each guest instruction,
+  54% of them bookkeeping** (stores 30.7%, loads 11.7%, the state check 12.0%) - the "PS4 form" derived below
+  from the PC's objects was right to within a point. The pass's rules on them: 17.5% of the stores and 42.5% of
+  the state checks, **10.9% of all instructions** (14.2% with whole-module knowledge). The Pro has no SPU object
+  pack (its last Tekken 6 run was before v02.80).
+- **Correction to row 1 (byte order).** It is free on the PPU only. On the SPU every 16-byte load and store
+  reverses its bytes with `PSHUFB`, and LLVM's model of the Jaguar gives that instruction 3 micro-operations and
+  one per two cycles (every other shuffle and `MOVBE`: 1, two per cycle). Such loads and stores are 19-24% of the
+  SPU instructions in the SPU caches of Tekken 6, Sonic the Hedgehog and BLUS30405; `shufb` and `rotqby` (also
+  `PSHUFB`) another 8-10%. No cheaper instruction sequence reverses 16 bytes on this CPU, so the lever would be
+  fewer reversals (scalar values loaded with `MOVBE`), which is translator work. How much of real SPU time it is
+  needs the PS4's own SPU objects (`spu-obj-*-ps4-v1.pack`, a few MiB from the console) - not measured yet.
+
 ## How it was checked
 
 - **The code**: paths and lines below are in the WSL tree.
@@ -42,7 +70,7 @@ these numbers, not measurements on the console.
 
 | # | Idea | Status | Where | On this hardware |
 |---|---|---|---|---|
-| 1 | Byte order: swap only at memory boundaries | **Applied** (upstream) | `PPUTranslator::ReadMemory` / `WriteMemory` (PPUTranslator.cpp:874, 941): a load plus `llvm.bswap`, registers hold host-order values. SPU: `make_load_ls` / `make_store_ls` (SPULLVMRecompiler.cpp:9845), swaps folded into shuffle masks in `SHUFB` (:8003). | LLVM folds the swap into `MOVBE` (the Jaguar has it): `lwz` and `stw` are **one instruction, one micro-operation** each. 57% of all guest memory accesses in the objects are `MOVBE`, the rest are bytes, floats and pre-swapped constants. Separate `BSWAP`: 1.3% of instructions. Nothing to gain. |
+| 1 | Byte order: swap only at memory boundaries | **Applied** (upstream) | `PPUTranslator::ReadMemory` / `WriteMemory` (PPUTranslator.cpp:874, 941): a load plus `llvm.bswap`, registers hold host-order values. SPU: `make_load_ls` / `make_store_ls` (SPULLVMRecompiler.cpp:9845), swaps folded into shuffle masks in `SHUFB` (:8003). | LLVM folds the swap into `MOVBE` (the Jaguar has it): `lwz` and `stw` are **one instruction, one micro-operation** each. 57% of all guest memory accesses in the objects are `MOVBE`, the rest are bytes, floats and pre-swapped constants. Separate `BSWAP`: 1.3% of instructions. Nothing to gain on the PPU. **Not free on the SPU** - see the update above: `PSHUFB` is 3 micro-operations on the Jaguar. |
 | 2 | Registers: liveness and allocation instead of spilling | **Within a block only** on the PPU; **applied** on the SPU | PPU: `RegLoad` / `RegStore` / `FlushRegisters` (PPUTranslator.cpp:673-721); a block is its own LLVM function (`Translate`, :185; blocks from `PPUAnalyser.cpp:2879-3287`, "Block analysis: N blocks"); every branch is a tail call (`CallFunction`, :544; `UseCondition`, :835). Only r0-r2 travel in host registers. SPU: `block_info` with PHI nodes and store elimination (SPULLVMRecompiler.cpp:173-218, `get_reg_fixed` :934, `set_reg_fixed` :1118). | **The gap.** 11% of a block's instructions load registers from `ppu_thread`, 30% store them back. See the numbers below. |
 | 3 | Condition register: no redundant flag materialisation | **Within a block only** | CR is 32 separate bytes (`PPUTranslator` constructor, :91). `SetCrFieldSignedCmp` (:5218) makes three compares and copies XER.SO (`SetCrField`, :5215). A compare and its branch in one block fold into `cmp` + `jcc`, but the four bytes are still written. FPSCR flags are not computed at all (`SetFPRF`, :5248, is empty); VSCR.SAT only if the module reads it (`set_sat`, PPUTranslator.h:131). | 31% of all register stores are CR bytes (360,000 `SETcc` straight to memory), 19% of all register loads are the SO copy. **47% of the CR stores are dead** by a conservative liveness. |
 | 4 | Memory model: weak ordering, `lwarx` / `stwcx.` | **Applied** (upstream); the costly part **fixed by the port** | x86 orders memory more strictly than PowerPC, so nothing is emulated; `sync` / `eieio` are fences (:3686, :3858). `lwarx` / `stwcx.` call `ppu_lwarx` / `ppu_stwcx` (PPUThread.cpp:3428, 3577): a version counter per 128-byte line plus compare-and-swap, no global lock on the default path. SPU atomic stores: the port's `spu-putllc-accurate` (v02.77). | Devil May Cry 4's main thread: about 5% in `ppu_lwarx` / `ppu_stwcx` / event queues together. An inline fast path could take a part of that. Not a first lever. |
@@ -82,11 +110,14 @@ the thread's state. LLVM's Jaguar model (the CPU takes two instructions a cycle,
 blocks' direct exits; an indirect jump, a helper call or an unknown target keeps everything alive; no assumption
 about the PowerPC calling convention):
 
-- 29.5% of all register and flag stores can never be read again: CR bytes 47%, general registers 24%, FPSCR bits
-  39%. With the SO loads that go with them: **9.4% of all instructions.**
-- 31% of the state checks sit in blocks whose every exit is a forward direct jump and that make no call; every loop
-  still passes a check (a backward branch, an indirect jump or a call is in every cycle). **3.7% of all instructions.**
-- Together **13%**.
+(Numbers of the corrected model, `ppuflow2.py` - see the update above.)
+
+- Whole module: 27.6% of all register and flag stores can never be read again (CR bytes 47%, general registers
+  21%, FPSCR bits 39%); with the SO loads that go with them 8.8% of all instructions. Each part alone, as the pass
+  works: 17.5% of the stores (CR bytes 32%, general registers 12%), **5.7% of all instructions.**
+- 42% of the state checks sit in blocks whose every exit is a direct jump forward; every loop still passes a check
+  (a jump back, an indirect jump or a return to the gateway is in every cycle). **5.0% of all instructions.**
+- Together **10.6%** (13.8% with whole-module knowledge).
 
 ## What is worth doing
 
@@ -101,10 +132,13 @@ Devil May Cry 4 crashed with them in v01.86 - cause never found) and Giga block 
    part, fed by what `RegLoad` / `RegStore` already see (no second model of the instruction set), exits that leave
    the part counted as "everything alive" so that an object still depends on its own code only; `FlushRegisters`
    skips what is dead; `Translate` drops the check where every exit is a forward direct jump.
-   - Gain: 13% fewer PPU instructions (static, conservative). Recompiled code is 46-75% of the main thread's samples
-     in Devil May Cry 4, so about **+4 to +9% frame rate in PPU-bound scenes, none elsewhere.**
-   - Effort: about a week with a checking mode (run with all stores, compare). Every game compiles its PPU modules
-     once more. Risk: a wrong "dead" corrupts a game silently - the conservative rule is the protection.
+   - Gain: 10.6% fewer PPU instructions (static, conservative; corrected, see the update). Recompiled code is
+     46-75% of the main thread's samples in Devil May Cry 4, so about **+3 to +7% frame rate in PPU-bound scenes,
+     none elsewhere.**
+   - **Written and built the same day** (`ppu-live-handover.md`); what is left is the console: a run in the test
+     mode that writes rubbish into every store the pass calls dead, then the measurement. Every game compiles its
+     PPU modules once more. Risk: a wrong "dead" corrupts a game silently - the conservative rules and the test
+     mode are the protection.
 2. **`vmaddfp` as a single-precision multiply and add when `Use Accurate DFMA` is off** - what the port did for the
    SPU's FMA in v01.46 (`fma32x4`, SPULLVMRecompiler.cpp:8991). 19 -> 8 micro-operations a site. Keep `vnmsubfp`
    exact: Newton-Raphson steps need the exact residual (v01.47's silent cutscene audio was that, on the SPU).
