@@ -2285,3 +2285,54 @@ The user gave the console over ("take control"). The title runs at 14 fps at fir
   the measured wait for the game swings between 1% and 46%, and the speed above the pace that follows.
 - v03.03 package md5 eba6551e70bda442760ba3fde4df1609 on both consoles; the installed version is still v03.02
   (the buffer bloat). Console left at its game list, test executables removed.
+
+### v03.04: one law, no dropout (2026-12-01, base PS4)
+
+v03.03 on the console still flipped every ~10-20 s between two states (`waited for it` 0-9% with the speed up to
+0.84, then 25-41% with 0.67; pace 0.70 or 0.76-0.80): with the buffer over its target cellAudio lengthens its
+period (up to 1.2 block periods), so it asks the game for less than real time and the game keeps up - which the
+control took for "the game got faster" and answered with +1% a step until the buffer ran dry.
+
+A test build with the law's parameters and three laws read from a file, 40 s each in the 21 fps scene:
+
+| law | dropouts per 10 s | speed changes per 10 s |
+|---|---|---|
+| v03.03 | 9.7 | 19-30 |
+| one law always, the fill it steers to from the wait share (two parameter sets) | 3.7 / 2.7 | 8-10 |
+| one law, that fill from the pace, cellAudio's period not lengthened (three sets) | 0 / 0 / 0 | 8-12 |
+| the same with a target of twice the buffer and 2% steps | 0.7 | 15-19 |
+
+**v03.04** (emulator tree 55854b138) is the third: speed = min(pace, 1) + 3% per target of fill around 1 target
+(pace >= 0.97) to 3 targets (pace <= 0.90), changed when 3% off; the period is not lengthened while the fill is
+under 1.5 times that. Run as built for the package, Dead Space 3's title, 3.5 minutes: after the first 10 s of
+sound (110 short grains while the speed finds the pace) **no short grain at all**, 5-13 speed changes every 10 s,
+lowest fill 61-223% of the target, in the 14 fps part (pace 0.52-0.54) and the 21 fps part (0.71-0.77). Package md5
+de053d642fceec42aa5642a11d8d5ce9 on both consoles. Not run with a game at full speed.
+
+## Dead Space 3's frame rate: the SPU float code's corner-case handling (2026-12-01, base PS4, v03.03)
+
+`tools/ds3_perf.py` (the title scene's 3D part, 140-230 s after a boot-direct, no presses) and `tools/ds3_live.py`.
+Two starts each unless said; the game's own settings gave 21.51 and 21.62 fps.
+
+| | fps | |
+|---|---|---|
+| own settings | 21.51, 21.62 | ears SPU threads 66% each, Job Manager SPU 90%, RSX 56%, main 38% |
+| SPU loop detection on | 8.76, 8.73 | |
+| Max SPURS Threads 5 | 21.66, 22.12 | (the game has five ears kernels) |
+| **SPU XFloat Accuracy Relaxed** | **27.47, 27.73 (+28%)** | ears 57% each, RSX 68%, main 45% |
+| SPU Block Size Giga | - | fatal: `Verification failed` in the Job Manager SPU thread, 72 s in (one start) |
+| Job Manager SPU thread at priority 690, live | 21.0 against 21.5 | it went from 90% to 99% busy: it polls |
+
+The profile (`out/ds3-profile/`): the Job Manager SPU thread 90% in translated code and never waiting, each ears
+thread 58% in translated code (one function, 0x04200: 34%) and 33% waiting, main thread 68% waiting, RSX 49%.
+0x04200 is vector float code (of 482 instructions: shufb 97, fm 45, fma 31, fs 28, fa 27, fi 14, cfltu 12,
+frsqest 10). So the frame waits for the ears jobs, and the Job Manager only looks like the limit.
+
+What "Approximate" (RPCS3's default) costs there, in SPULLVMRecompiler.cpp: `fm` = the product ANDed with
+(a != 0) and (b != 0), two compares and two ANDs on top of one multiply, so that 0 times a huge value is 0 and not
+NaN; `fma` = two compares, an AND and a blend on top of multiply and add; `fs` clamps its second operand (two
+integer minimums); `fnms`/`fms` clamp both operands. Relaxed leaves them out. The setting is a diagnostic here:
+the general questions are (1) Relaxed as the PS4's default, with the config database's per-game values still on
+top (the user's decision; what it breaks is not known), and (2) making Approximate cheaper where the operands are
+known to be finite - which the translator already tries (known FP classes, not-NaN hints) and where the gain is
+some part of those 28%.

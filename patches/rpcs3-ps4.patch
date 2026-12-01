@@ -1724,10 +1724,10 @@ index 1cf1a8e78..734db2c91 100644
  	{
  		thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(get_class()));
 diff --git a/rpcs3/Emu/Cell/Modules/cellAudio.cpp b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
-index 2d857debd..fdb1d63f8 100644
+index 2d857debd..683f2601f 100644
 --- a/rpcs3/Emu/Cell/Modules/cellAudio.cpp
 +++ b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
-@@ -25,6 +25,61 @@ extern atomic_t<recording_mode> g_recording_mode;
+@@ -25,6 +25,62 @@ extern atomic_t<recording_mode> g_recording_mode;
  
  extern void lv2_sleep(u64 timeout, ppu_thread* ppu = nullptr);
  
@@ -1762,6 +1762,7 @@ index 2d857debd..fdb1d63f8 100644
 +	// next period but waited for the game's blocks - the game's pace and whether it is the limit
 +	u64 s_ps4_pace_mixed = 0, s_ps4_pace_wait_us = 0, s_ps4_pace_waiting_since = 0;
 +	u64 s_ps4_pace_mix_counter = 0; // cell_audio_thread::m_counter at the last period mixed with the game's sound
++	f32 s_ps4_pace_mid = 1.0f;      // the buffer fill the speed steers to, in targets: 1 at full pace, 3 at 90% or less
 +	f32 s_ps4_pace_last = 0.0f, s_ps4_pace_waited = 0.0f;
 +
 +	std::string ps4_audio_counters_text(ps4_audio_counters& c, bool reset)
@@ -1789,7 +1790,7 @@ index 2d857debd..fdb1d63f8 100644
  template <>
  void fmt_class_string<CellAudioError>::format(std::string& out, u64 arg)
  {
-@@ -707,6 +762,14 @@ void cell_audio_thread::advance(u64 timestamp)
+@@ -707,6 +763,14 @@ void cell_audio_thread::advance(u64 timestamp)
  {
  	ringbuffer->process_resampled_data();
  
@@ -1804,7 +1805,7 @@ index 2d857debd..fdb1d63f8 100644
  	std::unique_lock lock(mutex);
  
  	// update ports
-@@ -908,12 +971,22 @@ void cell_audio_thread::operator()()
+@@ -908,12 +972,22 @@ void cell_audio_thread::operator()()
  	// that a port going quiet for good is noticed promptly.
  	const u64 untouched_hold_periods = 340'000 / std::max<u32>(1, cfg.audio_block_period);
  
@@ -1827,7 +1828,7 @@ index 2d857debd..fdb1d63f8 100644
  		}
  		else if (m_counter >= untouched_hold_until)
  		{
-@@ -1051,6 +1124,138 @@ void cell_audio_thread::operator()()
+@@ -1051,6 +1125,141 @@ void cell_audio_thread::operator()()
  				desired_duration_adjusted /= std::max(average_playtime_ratio, 0.25f);
  			}
  
@@ -1884,22 +1885,25 @@ index 2d857debd..fdb1d63f8 100644
 +
 +						f32 want = frequency_ratio;
 +
-+						if (waited > 0.05f)
 +						{
-+							// The game holds cellAudio up: its pace, corrected by the buffer - slower under three times the
-+							// target (down to 5%), faster over it (up to 4%). v03.02 had a fixed 5% under the pace:
-+							// nothing ever took the surplus out again, and Dead Space 3's title held 6-10 times the
-+							// target (sound up to half a second late) within 20 s. Changed when 3% off.
-+							const f32 target = pace + std::clamp((s_fill_ema - 3.0f) * 0.03f, -0.05f, 0.04f);
++							// v03.04: ONE law. The speed is the game's pace, corrected by the buffer: 3% for each
++							// target's worth of fill over or under the fill it steers to (-5% to +4%), changed when
++							// 3% off. That fill is the target itself for a game at full pace and three targets for one
++							// at 90% or less, whose bursts need the room. And while the buffer is under 1.5 times that
++							// fill, cellAudio's period is not lengthened (below): a longer period asks the game for
++							// less than real time, so a full buffer made a slow game look as if it kept up - v03.03
++							// took that for "the game got faster", added 1% a step until the speed was 10% over the
++							// pace, ran dry, and began again, every ~20 s (Dead Space 3's title: speed 0.67-0.89
++							// around a pace of 0.75, 3-24 dropouts every 10 s). With the period fixed, "pace under 1"
++							// always means the game is the limit. On the console, same scene: no dropout in three
++							// parameter sets, 8-12 speed changes every 10 s, the buffer never under 60% of its target.
++							s_ps4_pace_mid = 1.0f + 2.0f * std::clamp((0.97f - pace) / 0.07f, 0.0f, 1.0f);
++							const f32 target = std::min(pace, 1.0f) + std::clamp((s_fill_ema - s_ps4_pace_mid) * 0.03f, -0.05f, 0.04f);
 +
 +							if (std::abs(target - frequency_ratio) >= 0.03f)
 +							{
 +								want = target;
 +							}
-+						}
-+						else if (s_fill_ema > 1.8f)
-+						{
-+							want = frequency_ratio + 0.01f; // the game keeps up and the buffer is over its target: it got faster
 +						}
 +
 +						if (s_fill_ema < 0.25f)
@@ -1966,7 +1970,7 @@ index 2d857debd..fdb1d63f8 100644
  			if (cfg.time_stretching_enabled)
  			{
  				//  1.0 means exactly as desired
-@@ -1076,6 +1281,44 @@ void cell_audio_thread::operator()()
+@@ -1076,6 +1285,44 @@ void cell_audio_thread::operator()()
  				}
  			}
  
@@ -2011,7 +2015,21 @@ index 2d857debd..fdb1d63f8 100644
  			//  1.0 means exactly as desired
  			// <1.0 means not as full as desired
  			// >1.0 means more full than desired
-@@ -1116,21 +1359,101 @@ void cell_audio_thread::operator()()
+@@ -1086,6 +1333,13 @@ void cell_audio_thread::operator()()
+ 				// more full than desired
+ 				const f32 multiplier = 1.0f / desired_duration_rate;
+ 				m_dynamic_period = cfg.maximum_block_period - static_cast<u64>((cfg.maximum_block_period - cfg.audio_block_period) * multiplier);
++#ifdef __ORBIS__
++				// PS4 ("audio-pace-stretch", v03.04): not lengthened up to 1.5 times the fill the speed steers to - see there
++				if (cfg.time_stretching_enabled && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & (1u << 18)) && desired_duration_rate < s_ps4_pace_mid * 1.5f)
++				{
++					m_dynamic_period = cfg.audio_block_period;
++				}
++#endif
+ 			}
+ 			else
+ 			{
+@@ -1116,21 +1370,101 @@ void cell_audio_thread::operator()()
  			//cellAudio.error("active=%u, in_progress=%u, untouched=%u, incomplete=%u", active_ports, in_progress, untouched, incomplete);
  			bool waited_long_enough = false;
  
@@ -2115,7 +2133,7 @@ index 2d857debd..fdb1d63f8 100644
  						advance(timestamp);
  						continue;
  					}
-@@ -1140,11 +1463,21 @@ void cell_audio_thread::operator()()
+@@ -1140,11 +1474,21 @@ void cell_audio_thread::operator()()
  					// touched and untouched. Mix what is there instead: the untouched ports were memset, so
  					// they contribute silence, which is exactly what they hold.
  					cellAudio.trace("mixing partially untouched buffers: untouched=%u/%u, enqueued_buffers=%llu", untouched, active_ports, enqueued_buffers);
@@ -2137,7 +2155,7 @@ index 2d857debd..fdb1d63f8 100644
  					thread_ctrl::wait_for(1000);
  					continue;
  				}
-@@ -1156,6 +1489,10 @@ void cell_audio_thread::operator()()
+@@ -1156,6 +1500,10 @@ void cell_audio_thread::operator()()
  			{
  				// There's no audio in the buffers, simply advance time
  				cellAudio.trace("enqueuing silence: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
@@ -2148,7 +2166,7 @@ index 2d857debd..fdb1d63f8 100644
  				ringbuffer->enqueue_silence();
  				expect_untouched(untouched);
  				advance(timestamp);
-@@ -1239,6 +1576,18 @@ void cell_audio_thread::operator()()
+@@ -1239,6 +1587,18 @@ void cell_audio_thread::operator()()
  		// Enqueue
  		ringbuffer->enqueue();
  
@@ -2167,7 +2185,7 @@ index 2d857debd..fdb1d63f8 100644
  		// Advance time
  		advance(timestamp);
  	}
-@@ -2200,6 +2549,19 @@ error_code AudioSetNotifyEventQueue(ppu_thread& ppu, u64 key, u32 iFlags)
+@@ -2200,6 +2560,19 @@ error_code AudioSetNotifyEventQueue(ppu_thread& ppu, u64 key, u32 iFlags)
  
  	g_audio.key_count %= lv2_event_port::id_count;
  
