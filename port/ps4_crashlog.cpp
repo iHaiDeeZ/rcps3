@@ -38,6 +38,28 @@ extern "C" __attribute__((weak)) void ps4_crash_jit_info(int fd, uint64_t rip, i
 extern "C" __attribute__((weak)) void ps4_crash_note();
 extern "C" __attribute__((weak)) void ps4_crash_restart();
 
+// ps4_runtime.cpp: how many words from an address up are inside the calling thread's stack (at
+// most `limit`), without asking the system; -1 when that stack is not known.
+extern "C" int ps4_stack_words_known(const void* from, int limit);
+
+// How far a scan of a stack for code addresses may read from `from`: to the end of the thread's
+// stack, or - the stack not known - to the end of the page `from` is in, which is surely there.
+// The scans in this file read up to 3 KiB (the open() records) and 16 KiB (the crash report) past
+// where they start, and on a thread only a few frames deep that is past the end of its stack: on
+// v02.93 the thread that reports a game's fatal error (rpcs3: ps4_game_thread_died - LTO had
+// folded its frames into one) crashed in its first open(), the crash report then ran off the same
+// stack and ended the process, and the PS4 showed its error screen instead of the game list with
+// the game's error (ASURA'S WRATH, 2026-12-01).
+static int scanWords(const void* from, int limit) {
+    int words = ps4_stack_words_known(from, limit);
+    if (words < 0) {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(from);
+        const uintptr_t inPage = ((p | 0xfff) + 1 - p) / sizeof(uint64_t);
+        words = inPage < static_cast<uintptr_t>(limit) ? static_cast<int>(inPage) : limit;
+    }
+    return words;
+}
+
 // Back into the emulator's menu if it has one, else the process ends.
 [[noreturn]] static void endAfterCrash(int status) {
     if (ps4_crash_restart)
@@ -289,8 +311,10 @@ void crashHandler(int sig, siginfo_t* info, void* context) {
             ps4_crash_jit_info(fd, rip, 0);
         writeAll(fd, "\ncode addresses on the stack (elf):\n");
         const auto* stack = reinterpret_cast<const uint64_t*>(rsp);
+        // not past the end of the crashed thread's stack (this handler runs on its signal stack)
+        const int words = scanWords(stack, 2048);
         int found = 0;
-        for (int i = 0; i < 2048 && found < 48; i++) {
+        for (int i = 0; i < words && found < 48; i++) {
             if (isCode(stack[i])) {
                 writeFormat(fd, "  [rsp+0x%x] 0x%llx\n", i * 8, static_cast<unsigned long long>(toElf(stack[i])));
                 found++;
@@ -381,7 +405,8 @@ extern "C" __attribute__((noinline)) void ps4_trace_callers(const char* what) {
     char line[320];
     int len = snprintf(line, sizeof(line), "%s: callers", what);
     int found = 0;
-    for (int i = 0; i < 512 && found < 10 && len < 280; i++) {
+    const int words = scanWords(stack, 512);  // not past the end of this thread's stack
+    for (int i = 0; i < words && found < 10 && len < 280; i++) {
         if (isCode(stack[i])) {
             len += snprintf(line + len, sizeof(line) - len, " 0x%llx",
                             static_cast<unsigned long long>(toElf(stack[i])));
@@ -473,7 +498,10 @@ extern "C" __attribute__((noinline)) int __wrap_open(const char* path, int flags
         const char* tail = length >= sizeof(record.path) ? path + length - (sizeof(record.path) - 1) : path;
         memset(record.callers, 0, sizeof(record.callers));
         const auto* stack = static_cast<const uint64_t*>(__builtin_frame_address(0));
-        for (int i = 0, found = 0; i < 400 && found < 5; i++) {
+        // not past the end of this thread's stack: a thread that opens a file a few frames deep
+        // has less than these 400 words above it (v02.94, see scanWords)
+        const int words = scanWords(stack, 400);
+        for (int i = 0, found = 0; i < words && found < 5; i++) {
             if (isCode(stack[i])) {
                 record.callers[found++] = static_cast<uint32_t>(toElf(stack[i]));
             }

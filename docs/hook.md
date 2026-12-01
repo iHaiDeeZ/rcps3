@@ -1994,3 +1994,83 @@ settings (applied, named in `info`, the file read and deleted) all worked. Three
   another program had the PC at its commit limit (117.6 of 118.7 GiB). `ab_setting.py` now waits anyway when
   `time.sleep` fails, and `--skip <n>` goes on with a run that was cut short (the remaining three starts were run
   that way an hour later).
+
+## A game's fatal error that took the app down: random numbers, and a stack scan (v02.93, base PS4, 2026-12-01)
+
+The user: "emulator crashed trying to run a game". What the console had kept (all read over FTP, nothing started):
+
+    python tools/errhist.py 192.168.0.90 --after 0000029C
+    2026-11-30 15:41:07 UTC  0000029D  CE-34878-0 RPCS00001  CRASH REPORT   (see "The other entry" below)
+    2026-11-30 23:43:28 UTC  000002A1  CE-34878-0 RPCS00001  CRASH REPORT   <- this one
+
+`/data/rpcs3/boot-trace.log` (the installed v02.93, profile-guided + ThinLTO): ASURA'S WRATH (BLUS30721), its first
+start - 1,054 s of compiling, the game running from 1,140 s - and at 1,228 s:
+
+    FATAL SIG: PPU[0x1000000] Thread (main_thread) [liblv2: 0x01be6574]Thread terminated due to fatal error:
+        sys_ss_random_number_generator(): Failed to generate pseudo-random numbers (in file .../lv2/sys_ss.cpp:150)
+    Segfault reading location 00000007eedf8000 at 00000000013763dd.   Thread id = 303785.
+
+RPCS3.log just before it: the game reads `/dev_flash/data/cert/CA01.cer` ... `CA39.cer` (its SSL start-up) and calls
+`sys_ss_random_number_generator(pkg_id=2, buf=*0xd0040488, size=0x40)`. Two faults, one after the other.
+
+**1. No random numbers for any game (every version of the port, v01.00-v02.93).** The call opens `/dev/urandom`
+through `fs::file`. Upstream's optical drive support (#19233, 2026-08-31: in the port's base from the start) asks of
+every path under `/dev/` whether it is an optical drive, and its rule for "the BSDs" - which the PS4 build falls
+under - is "any character or block device" (`is_optical_device_node`, Utilities/File.cpp). `/dev/urandom` is a
+character device, so `fs::file` treats it as a drive, asks for the disc's size (`lseek` to the end: 0), concludes "no
+disc" and reports "no such file". The syscall then throws. The device itself is there and readable (`crw-rw-rw-` in
+an application's sandbox). The same fault is upstream's on FreeBSD; nobody ran into it on the PS4 before because
+none of the games tried so far asks the system for random numbers.
+
+Fixed in the emulator tree (v02.94): on the PS4 no device node is an optical drive (`is_optical_device_node`), and
+`sys_ss_random_number_generator` takes its numbers from the kernel's generator directly (`getrandom()`, the port's
+own in `port/ps4_random.c`: the `kern.arandom` sysctl, which the C++ library's `random_device` already uses) - no
+file to open. Every start now says in the trace whether both ways work:
+
+    random: the kernel's generator ok, /dev/urandom through fs::file ok
+
+**2. The fatal error's own handling crashed, and so did the crash report.** A game thread's fatal error is not
+meant to end the app: `ps4_game_thread_died` (ps4_main.cpp, v02.19) starts a thread that writes the error to
+`last-error.txt` and restarts the app to its game list, which shows it. `crash.log` of this crash:
+
+    === signal 11 (code 2), fault address 0x7eedf8000
+    rip 0x13763dd elf 0xf763dd [__wrap_open], rsp 0x7eedf7db0, rbp 0x7eedf7eb0
+      [rsp+0x1d8] 0x1b15a8   [the thread start of ps4_game_thread_died's lambda]
+
+`__wrap_open` (port/ps4_crashlog.cpp: every `open()` is recorded with the code addresses that opened it) scans 400
+words up from its frame for five code addresses. That thread is a few frames deep - link-time optimisation had
+folded the lambda, `fs::write_file` and `fs::file` into one frame - so 42 words above the frame the stack ends, with
+fewer than five code addresses on the way: the scan read the first page past the stack. The crash handler then
+scanned 2,048 words up from the stack pointer, ran off the same stack, and its guard against a crash inside the
+report ended the process (`_exit`) - before the other threads' stacks were written and without a restart. The PS4
+showed its error screen. On the console: `last-error.txt` with 0 bytes (created by the `open()` that then crashed).
+The heap sampler had the same fault once (v01.46, `stackEnd()` in ps4_runtime.cpp); its bound was never given to
+the three scans in ps4_crashlog.cpp.
+
+Fixed (port, v02.94): every scan of a stack for code addresses stops at the end of the thread's stack
+(`ps4_stack_words_known`: each thread notes its stack's bounds when it starts; without them a scan stays inside the
+page it starts in). Since the path only shows itself at a real fatal error, the hook can now walk it on purpose:
+
+    python tools/ps4hook.py --ip <ip> fatal-test     (a game has to be running)
+
+logs a fatal error that is none: the app should restart to the game list and show "<game> stopped with an error:
+fatal-test ...". On v02.93 the same would crash as above.
+
+**The other entry (`0000029D`, 2026-11-30 15:41 UTC) was this project's own doing.** The "causes" run's cleanup
+started Sonic in the installed executable and sent the hook's `quit` (trace: `remote: quit` at 24.8 s, `vulkan:
+swapchain released: flips drained, screen blanked`, `emulation stopped`, then `stall: no frame presented for 10 s`
+and `60 s`). `quit` stops the game without asking to quit RPCS3, so nothing brings Big Picture back: the app idled
+with a blank screen - not "at its game list", as the hook's `info` (state `stopped`) had been read. Six minutes
+later the process ended (the trace stops at 365.8 s; no crash record of the app's own, so it was ended from
+outside) and the console logged a crash report in the same seconds. Who ended it is not known.
+
+So a scripted run now hands the console back: the hook's `menu` (v02.94) restarts the app into the installed
+executable's game list, and `pgo_train.to_menu(ip)` sends it at the end of a run - to an executable older than
+v02.94 it sends a `boot` of a path that does not exist instead, which ends in the list as well (the app restarts,
+the boot fails, Big Picture stays). `ab_setting.py` ends with it. The remote command list in ps4_main.cpp said
+"quit: end the game (back to Big Picture)"; it now says what `quit` leaves.
+
+State on 2026-12-01: both fixes and the two hook commands are built as the test executable (`rpcs3-t94`, profile-
+guided + ThinLTO; the functions that lost their profile through the change are `fs::file`'s constructor,
+`fs::is_optical_raw_device`, the syscall and the remote command handler - none of them hot). Nothing of it has run
+on a console yet.

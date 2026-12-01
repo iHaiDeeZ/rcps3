@@ -133,7 +133,7 @@ index a30eef496..8b64be499 100644
  
  include(CheckCXXCompilerFlag)
 diff --git a/Utilities/File.cpp b/Utilities/File.cpp
-index e8c7ab6e9..2660ebedb 100644
+index e8c7ab6e9..50687ad2e 100644
 --- a/Utilities/File.cpp
 +++ b/Utilities/File.cpp
 @@ -168,6 +168,14 @@ static fs::error to_error(DWORD e)
@@ -151,7 +151,21 @@ index e8c7ab6e9..2660ebedb 100644
  #else
  #include <fstream>
  #include <sys/disk.h>
-@@ -264,7 +272,7 @@ static u64 get_raw_device_size(int fd)
+@@ -218,6 +226,13 @@ static bool is_optical_device_node(const struct ::stat& file_info)
+ 	// The raw (unbuffered) device is a character device (e.g. "/dev/rdisk2").
+ 	// NOTE: there is no cheap way to tell an optical drive from any other raw disk here, so any raw disk node is accepted
+ 	return S_ISCHR(file_info.st_mode);
++#elif defined(__ORBIS__)
++	// PS4: no optical drive an application could read a PS3 disc from, and every node in /dev is a character
++	// device. With the BSD rule below fs::file took each of them for a drive, found "no disc" (a size of 0) and
++	// would not open it - /dev/urandom for sys_ss_random_number_generator, whose fatal error stopped every game
++	// that asks the system for random numbers (v02.93: ASURA'S WRATH at its SSL start-up, 2026-12-01)
++	static_cast<void>(file_info);
++	return false;
+ #else
+ 	// On the BSDs an optical drive is a character device (e.g. "/dev/cd0")
+ 	return S_ISCHR(file_info.st_mode) || S_ISBLK(file_info.st_mode);
+@@ -264,7 +279,7 @@ static u64 get_raw_device_size(int fd)
  
  		return block_count * block_size;
  	}
@@ -160,7 +174,7 @@ index e8c7ab6e9..2660ebedb 100644
  	if (off_t media_size = 0; ::ioctl(fd, DIOCGMEDIASIZE, &media_size) == 0)
  	{
  		return static_cast<u64>(media_size);
-@@ -1351,7 +1359,7 @@ bool fs::get_optical_raw_device(const std::string& path, std::string* raw_device
+@@ -1351,7 +1366,7 @@ bool fs::get_optical_raw_device(const std::string& path, std::string* raw_device
  	}
  
  	return true;
@@ -169,7 +183,7 @@ index e8c7ab6e9..2660ebedb 100644
  	// Here the path points to a mounted optical disc or to a mounted disc image (e.g. attached with "hdiutil"/"mdconfig"),
  	// so retrieve the device backing the filesystem it belongs to
  	struct ::stat file_info;
-@@ -1884,6 +1892,47 @@ bool fs::utime(const std::string& path, s64 atime, s64 mtime)
+@@ -1884,6 +1899,47 @@ bool fs::utime(const std::string& path, s64 atime, s64 mtime)
  
  	if (::utime(path.c_str(), &buf) != 0)
  	{
@@ -217,7 +231,7 @@ index e8c7ab6e9..2660ebedb 100644
  		g_tls_error = to_error(errno);
  		return false;
  	}
-@@ -2372,10 +2421,12 @@ bool fs::dir::open(const std::string& path)
+@@ -2372,10 +2428,12 @@ bool fs::dir::open(const std::string& path)
  	class unix_dir final : public dir_base
  	{
  		::DIR* m_dd;
@@ -231,7 +245,7 @@ index e8c7ab6e9..2660ebedb 100644
  		{
  		}
  
-@@ -2398,7 +2449,12 @@ bool fs::dir::open(const std::string& path)
+@@ -2398,7 +2456,12 @@ bool fs::dir::open(const std::string& path)
  
  			struct ::stat file_info;
  
@@ -244,7 +258,7 @@ index e8c7ab6e9..2660ebedb 100644
  			{
  				//failed metadata (broken symlink?), ignore and skip to next file
  				return read(info);
-@@ -2424,7 +2480,7 @@ bool fs::dir::open(const std::string& path)
+@@ -2424,7 +2487,7 @@ bool fs::dir::open(const std::string& path)
  		}
  	};
  
@@ -253,7 +267,7 @@ index e8c7ab6e9..2660ebedb 100644
  #endif
  
  	return true;
-@@ -2445,6 +2501,9 @@ std::string fs::get_executable_path()
+@@ -2445,6 +2508,9 @@ std::string fs::get_executable_path()
  {
  #ifdef ANDROID
  	return g_android_executable_dir + "/dummy-rpcs3.apk";
@@ -263,7 +277,7 @@ index e8c7ab6e9..2660ebedb 100644
  #else
  	// Use magic static
  	static const std::string s_exe_path = []
-@@ -2519,6 +2578,15 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
+@@ -2519,6 +2585,15 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
  {
  #ifdef ANDROID
  	return g_android_config_dir;
@@ -279,7 +293,7 @@ index e8c7ab6e9..2660ebedb 100644
  #else
  	// Use magic static
  	static const std::string s_dir = []
-@@ -2617,6 +2685,14 @@ const std::string& fs::get_cache_dir()
+@@ -2617,6 +2692,14 @@ const std::string& fs::get_cache_dir()
  {
  #ifdef ANDROID
  	return g_android_cache_dir;
@@ -7795,6 +7809,36 @@ index 62d986e05..3b00fafef 100644
  	thread->push_snr(number, value);
  
  	return CELL_OK;
+diff --git a/rpcs3/Emu/Cell/lv2/sys_ss.cpp b/rpcs3/Emu/Cell/lv2/sys_ss.cpp
+index d59a6de66..2b73d0641 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_ss.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_ss.cpp
+@@ -17,6 +17,10 @@
+ #include <bcrypt.h>
+ #endif
+ 
++#ifdef __ORBIS__
++#include <sys/random.h> // getrandom(): the port's (port/ps4_random.c), from the kernel's generator
++#endif
++
+ struct lv2_update_manager
+ {
+ 	lv2_update_manager() noexcept
+@@ -142,6 +146,14 @@ error_code sys_ss_random_number_generator(u64 pkg_id, vm::ptr<void> buf, u64 siz
+ 	{
+ 		fmt::throw_exception("sys_ss_random_number_generator(): BCryptGenRandom failed (0x%08x)", ret);
+ 	}
++#elif defined(__ORBIS__)
++	// PS4 (v02.94): straight from the kernel's generator (the kern.arandom sysctl, port/ps4_random.c) - no file to
++	// open. On v02.93 the fs::file below was refused (Utilities/File.cpp took /dev/urandom for an optical drive
++	// without a disc) and every game that asks for random numbers stopped with this function's fatal error
++	if (::getrandom(temp.get(), size, 0) != static_cast<ssize_t>(size))
++	{
++		fmt::throw_exception("sys_ss_random_number_generator(): Failed to generate pseudo-random numbers");
++	}
+ #else
+ 	fs::file rnd{"/dev/urandom"};
+ 
 diff --git a/rpcs3/Emu/Cell/lv2/sys_time.cpp b/rpcs3/Emu/Cell/lv2/sys_time.cpp
 index a71a11ba3..c0022bb7a 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_time.cpp
@@ -20103,10 +20147,10 @@ index 000000000..cba36ce1a
 +};
 diff --git a/rpcs3/ps4/ps4_hook.cpp b/rpcs3/ps4/ps4_hook.cpp
 new file mode 100755
-index 000000000..162f32622
+index 000000000..c920b31a1
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_hook.cpp
-@@ -0,0 +1,1133 @@
+@@ -0,0 +1,1137 @@
 +// rpcs3: the hook - a command port into the running emulator (TCP 9520), for looking at a game while
 +// it runs and steering it: where each thread's time goes (busy %, sampled hot code: RPCS3's own
 +// functions, the recompiled PPU and SPU functions), the performance lines as they come, settings and
@@ -20838,6 +20882,10 @@ index 000000000..162f32622
 +		"                             buttons: cross circle square triangle up down left right l1 r1 l2 r2 l3 r3 start select\n"
 +		"  screenshot [n] [ms]        -> /data/rpcs3/screenshots\n"
 +		"  boot <path> | boot-direct <path> | quit | savestate | wait <ms>\n"
++		"  menu                       back to the installed executable's game list (\"quit\" stops the game and leaves\n"
++		"                             the screen blank until the next boot): the end of a scripted run\n"
++		"  fatal-test                 the path of a game thread's fatal error, without a fault: the app restarts to the\n"
++		"                             game list, which shows the error (a game has to be running)\n"
 +		"  boot-exe twin|main|<exe> <path>  as boot-direct, in the package's second executable (/app0/eboot-twin.bin: the\n"
 +		"                             same source built another way, to compare two builds on one install), the first, or a path\n"
 +		"  rsx-opt, rsx-skip, rsx-draw, capture   as in remote.txt\n"
@@ -21242,10 +21290,10 @@ index 000000000..162f32622
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..a7a3028ec
+index 000000000..22c993bd2
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3687 @@
+@@ -0,0 +1,3737 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21316,6 +21364,7 @@ index 000000000..a7a3028ec
 +#include <orbis/libkernel.h>
 +
 +#include <unistd.h>
++#include <sys/random.h> // getrandom(): port/ps4_random.c (ps4_trace_random)
 +
 +#include <chrono>
 +#include <condition_variable>
@@ -21971,6 +22020,31 @@ index 000000000..a7a3028ec
 +
 +	std::vector<ps4_test_setting> s_ps4_test_settings;
 +	char s_ps4_test_settings_text[512]{}; // read by the hook's thread
++}
++
++// v02.94: where a game's random numbers come from, tried once at every start - the trace's "random:" line.
++// sys_ss_random_number_generator takes the kernel's generator (getrandom, port/ps4_random.c); on v02.93 it
++// opened /dev/urandom through fs::file, which refused every device node, and each game that asked stopped with
++// a fatal error. Both ways are tried here, so a start says whether a game will get its numbers.
++[[gnu::noinline]] static void ps4_trace_random()
++{
++	const auto filled = [](const u8* p, usz n)
++	{
++		u32 any = 0;
++
++		for (usz i = 0; i < n; i++)
++		{
++			any |= p[i];
++		}
++
++		return any != 0;
++	};
++
++	u8 a[64]{}, b[64]{};
++	const bool kernel = ::getrandom(a, sizeof(a), 0) == static_cast<ssize_t>(sizeof(a)) && filled(a, sizeof(a));
++	fs::file dev{"/dev/urandom"};
++	const bool file = dev && dev.read(b, sizeof(b)) == sizeof(b) && filled(b, sizeof(b));
++	ps4_trace("random: the kernel's generator %s, /dev/urandom through fs::file %s", kernel ? "ok" : "FAILED", file ? "ok" : "FAILED");
 +}
 +
 +const char* ps4_test_settings()
@@ -23574,7 +23648,10 @@ index 000000000..a7a3028ec
 +	//   boot-direct <path> the same, booted as the first thing in the new process
 +	//   boot-exe <exe> <path>  as boot-direct, in another executable: "twin" (/app0/eboot-twin.bin, a package's
 +	//                      second build of the same source - docs/pgo.md), "main" (/app0/eboot.bin) or a path
-+	//   quit               end the game (back to Big Picture)
++	//   quit               end the game. The screen stays blank after it (the stop does not ask to quit RPCS3, so
++	//                      nothing brings Big Picture back): for the middle of a scripted run, before the next boot
++	//   menu               restart into the installed executable's game list (v02.94): the end of a scripted run
++	//   fatal-test         the path of a game thread's fatal error without a fault (v02.94; ps4_game_thread_died)
 +	//   savestate          save the game's state and end it (savestates/<title>/...SAVESTAT.zst)
 +	//   pad on|off         player 1 may be driven without a controller connected
 +	//   press <b>[+<b>] [ms]  press buttons (cross circle square triangle up down left right l1..r3
@@ -23664,6 +23741,26 @@ index 000000000..a7a3028ec
 +		{
 +			ps4_emulation_out_of_the_way();
 +			Emu.CallFromMainThread([]() { Emu.GracefulShutdown(false); });
++		}
++		else if (cmd == "menu")
++		{
++			// v02.94: back to the game list of the installed executable, as after a game the player ended - the end
++			// of a scripted run. ("quit" stops the game and leaves the screen blank until the next "boot": the
++			// console was left like that after a test run, 2026-11-30.)
++			fs::remove_file(ps4::c_data_root + "/launch.txt");
++			ps4_emulation_out_of_the_way();
++			ps4_sync_logs(2000);
++			const s32 r = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
++			ps4_trace("remote: sceSystemServiceLoadExec(/app0/eboot.bin) failed: 0x%x", r);
++			ps4_watched_set_prio("SPU", 700);
++			ps4_watched_set_prio("PPU", 700);
++		}
++		else if (cmd == "fatal-test")
++		{
++			// v02.94: the path of a game thread's fatal error without a fault (ps4_game_thread_died: the error into
++			// last-error.txt, the app restarted to the game list, which shows it). On v02.93 that path crashed in its
++			// first open() (port/ps4_crashlog.cpp), which nothing short of a real fatal error showed.
++			sys_log.fatal("Thread terminated due to fatal error: fatal-test (the hook's test of this path, not a fault of the game)");
 +		}
 +		else if (cmd == "sched" && t.size() >= 2 && (t[1] == "rr" || t[1] == "fifo" || t[1] == "spu"))
 +		{
@@ -24710,6 +24807,7 @@ index 000000000..a7a3028ec
 +	load_system_modules();
 +	sceUserServiceInitialize(nullptr);
 +	ps4_trace("rpcs3 %s starting (RPCS3 %s)", ps4::app_version().c_str(), rpcs3::get_verbose_version().c_str());
++	ps4_trace_random();
 +
 +	fs::create_path(ps4::c_data_root + "/games");
 +

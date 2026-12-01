@@ -63,6 +63,57 @@ def boot(ip, iso, exe=None):
     raise Lost("the app did not come back after boot-direct")
 
 
+def _uptime(ip):
+    h = ps4hook.Hook(ip, timeout=20)
+    try:
+        info = h.cmd("info")
+    finally:
+        h.close()
+    m = re.search(r"^uptime +(\d+)", info, re.M)
+    return (int(m.group(1)) if m else None), info
+
+
+def to_menu(ip):
+    """Hand the console back at the end of a scripted run: the installed executable at its game list.
+
+    "quit" only stops the game - the app then idles with a blank screen until the next boot. A test run left the base
+    PS4 like that (2026-11-30), and the app ended six minutes later with a crash report in the console's error
+    history. v02.94 has the hook's "menu" for this; an older executable does not know it and is told to boot a path
+    that does not exist instead, which also ends in the list (the app restarts, the boot fails, Big Picture stays).
+    Returns the version / build / game / state lines of "info" once the app is back; Lost when it is not."""
+    try:
+        before = _uptime(ip)[0]
+    except OSError:
+        before = None
+    for line in ("menu", "boot /data/rpcs3/games/-"):
+        try:
+            s = socket.create_connection((ip, ps4hook.PORT), timeout=30)
+        except OSError:
+            break
+        try:
+            s.recv(4096)
+        except OSError:
+            pass
+        s.sendall((line + "\n").encode())
+        time.sleep(3)
+        s.close()
+        t0 = time.time()
+        while time.time() - t0 < 45:
+            time.sleep(3)
+            try:
+                up, info = _uptime(ip)
+            except OSError:
+                continue
+            if up is not None and (before is None or up < before):  # a new process
+                time.sleep(10)  # (an older executable: the boot that fails, then the list)
+                try:
+                    info = _uptime(ip)[1]
+                except OSError:
+                    pass
+                return " | ".join(l for l in info.splitlines() if l.split(" ")[0] in ("version", "build", "game", "state"))
+    raise Lost("the app did not go back to its game list")
+
+
 class Run:
     def __init__(self, ip, scene, exe=None):
         self.ip = ip

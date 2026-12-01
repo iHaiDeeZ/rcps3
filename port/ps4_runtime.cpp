@@ -537,6 +537,7 @@ std::atomic_flag g_siteLock = ATOMIC_FLAG_INIT;
 __attribute__((tls_model("initial-exec"))) thread_local int64_t t_sampleCountdown = kSampleBytes;
 __attribute__((tls_model("initial-exec"))) thread_local bool t_inSampler = false;
 __attribute__((tls_model("initial-exec"))) thread_local uintptr_t t_stackEnd = 0;
+__attribute__((tls_model("initial-exec"))) thread_local uintptr_t t_stackStart = 0;
 
 // The end of this thread's stack: the scan below stops there. Reading 6 KiB past the frame crashed
 // a thread that sat near the top of its stack (PPU Syscall Usage Thread, DMC4, v01.46).
@@ -550,8 +551,9 @@ uintptr_t stackEnd() {
             pthread_attr_getstack(&attr, &addr, &size);
         pthread_attr_destroy(&attr);
         // unknown: only the current page is surely mapped
-        t_stackEnd = size ? reinterpret_cast<uintptr_t>(addr) + size
-                          : (reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) | 0xfff) + 1;
+        const uintptr_t frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        t_stackStart = size ? reinterpret_cast<uintptr_t>(addr) : frame & ~static_cast<uintptr_t>(0xfff);
+        t_stackEnd = size ? reinterpret_cast<uintptr_t>(addr) + size : (frame | 0xfff) + 1;
     }
     return t_stackEnd;
 }
@@ -562,6 +564,16 @@ int stackWords(const uintptr_t* stack, int limit) {
     if (end <= from)
         return 0;
     const uintptr_t words = (end - from) / sizeof(uintptr_t);
+    return words < static_cast<uintptr_t>(limit) ? static_cast<int>(words) : limit;
+}
+
+// The same without asking the system (the crash handler must not call anything that locks or
+// allocates): only when this thread's stack is already known and `stack` is inside it, else -1.
+int stackWordsKnown(const uintptr_t* stack, int limit) {
+    const uintptr_t from = reinterpret_cast<uintptr_t>(stack);
+    if (!t_stackEnd || from < t_stackStart || from >= t_stackEnd)
+        return -1;
+    const uintptr_t words = (t_stackEnd - from) / sizeof(uintptr_t);
     return words < static_cast<uintptr_t>(limit) ? static_cast<int>(words) : limit;
 }
 
@@ -992,6 +1004,17 @@ void createThreadDtorKey() { pthread_key_create(&g_threadDtorKey, runThreadDtors
 }  // namespace
 
 extern "C" {
+
+// The stack bound of the sampler above for the port's other scans of a stack for code addresses
+// (ps4_crashlog.cpp: the open() records, ps4_trace_callers, the crash report): how many words
+// from `from` up are inside the calling thread's stack, at most `limit`. (v02.94: those scans
+// read on without it - see scanWords there.) It never asks the system, so it can be called from
+// the crash handler and before the heap is up: -1 when the thread's stack is not known yet (every
+// thread asks when it starts, startOnAppCores; the main thread at its first sampled allocation)
+// or `from` is not inside it.
+int ps4_stack_words_known(const void* from, int limit) {
+    return stackWordsKnown(static_cast<const uintptr_t*>(from), limit);
+}
 
 // dlmalloc found a corrupted heap (corruption = 1) or was asked to free/realloc something it
 // didn't allocate (corruption = 0).
@@ -1795,6 +1818,7 @@ void* startOnAppCores(void* raw) {
     const ThreadStart start = *static_cast<ThreadStart*>(raw);
     free(raw);
     reinterpret_cast<SetAffinityFn>(&scePthreadSetaffinity)(scePthreadSelf(), kAppCores);
+    stackEnd();  // v02.94: this thread's stack bounds, for the crash handler's scan (ps4_stack_words_known)
     ps4_install_signal_stack();
     // in the stack dumps (crash.log, hang.log) from the start; a thread that names itself later
     // (SetThreadName) updates the name

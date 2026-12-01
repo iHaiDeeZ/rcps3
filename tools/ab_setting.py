@@ -18,7 +18,8 @@ tools/ab_twin.py does, and the frame rate, the threads' busy shares and the trac
               own, test, test, own, ...)
 
 Scenes: infamous, tekken, sonic (ab_twin.py). The order alternates per round. One start a side is not a result.
-At the end, whatever happened: the file is removed and the last game is quit (the app is left at its game list).
+At the end, whatever happened: the file is removed, the last game is quit and the app is sent back to the installed
+executable's game list (pgo_train.to_menu - "quit" alone leaves the screen blank).
 """
 import ftplib, io, os, re, sys, time
 
@@ -26,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ab_twin
 import errhist
 import ps4hook
-from pgo_train import Lost, Run
+from pgo_train import Lost, Run, to_menu
 
 FILE = "/data/rpcs3/test-settings.txt"
 LINES = ("submits:", "submit causes:", "flush requests:", "test settings:")
@@ -185,13 +186,16 @@ def main():
     finally:
         set_file(ip, None)
         print("%s is removed" % FILE, flush=True)
-        # the last game is still up, maybe with the test settings: quit it - they are taken back as it stops,
-        # and the app is left at its game list
+        # the last game is still up, maybe with the test settings: quit it - they are taken back as it stops - and
+        # hand the console back at the installed executable's game list ("quit" alone leaves a blank screen)
         try:
             h = ps4hook.Hook(ip, timeout=20)
             h.cmd("quit")
             h.close()
-            print("the game is quit: the app is at its game list", flush=True)
+            time.sleep(8)
+            print("the game is quit; back at the game list: %s" % to_menu(ip), flush=True)
+        except Lost as e:
+            print("NOT at the game list: %s" % e, flush=True)
         except Exception as e:
             print("quit not sent (%s)" % type(e).__name__, flush=True)
         if before is not None:
