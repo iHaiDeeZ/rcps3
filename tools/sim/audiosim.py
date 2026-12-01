@@ -42,7 +42,10 @@ def run(controller, seconds=30, game_rate=0.69, fps=19.6, seed=1, include_unproc
     random.seed(seed)
     st = Stretch(*seq)
     ring = 0.0                       # output ring (samples), what the PS4 output thread reads
-    ring_cap = 0.2 * RATE
+    ring_cap = 1.0 * RATE
+    fill_sum_ms = 0.0
+    fill_n = 0
+    fill_max = 0.0
     t = 0
     step = 250                       # us
     game_avail = 0.0                 # blocks the game has written and cellAudio not yet taken
@@ -84,6 +87,8 @@ def run(controller, seconds=30, game_rate=0.69, fps=19.6, seed=1, include_unproc
         # cellAudio thread, once a pass
         enq = ring + st.out + (st.inp if include_unprocessed else 0)
         enq_us = enq * 1e6 / RATE
+        if t >= warm_us:
+            fill_sum_ms += enq_us / 1000; fill_n += 1; fill_max = max(fill_max, enq_us / 1000)
         fill = enq_us / target_us
         new_ratio = controller(ctl, t, fill, mixed, st.tempo)
         if new_ratio != st.tempo:
@@ -107,7 +112,7 @@ def run(controller, seconds=30, game_rate=0.69, fps=19.6, seed=1, include_unproc
             if game_avail < 1 and since > dyn_period + 8 * BLOCK_US:
                 last_period = t      # skipped: time moves on, nothing played
         t += step
-    return {"last10": short_late, "short/10s": round(short * 10 / seconds, 1), "changes/10s": round(changes * 10 / seconds, 1),
+    return {"buf_ms": round(fill_sum_ms / max(fill_n, 1)), "buf_max": round(fill_max), "last10": short_late, "short/10s": round(short * 10 / seconds, 1), "changes/10s": round(changes * 10 / seconds, 1),
             "slowest": round(lo, 2), "mixed/10s": round(mixed * 10 / seconds)}
 
 

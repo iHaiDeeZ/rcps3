@@ -2254,3 +2254,34 @@ gaps; that was the intent of v02.38/39 too.
 Ghost of Sparta: its sound in the same run was in time (1,875 blocks every 10 s at 60 fps) apart from two load
 moments; its cutscene stutter is more likely the SPU code compiling while it plays (Mega blocks, its own section
 in memory `rcps3-gow-ds3`).
+
+### On the console (2026-12-01, base PS4, Dead Space 3's title scene, test executables from /data): v03.03
+
+The user gave the console over ("take control"). The title runs at 14 fps at first (pace 0.52), then at 21-22 fps
+(pace 0.70-0.78) with music: a slow-sound scene without touching a save.
+
+- **v03.02 as installed:** steady speed (0-1 changes every 10 s, no dropout after the first seconds) - and the
+  buffer at 6-10 times its target, the sound up to half a second late: 5% under the pace for good fills the
+  buffer for good. Then the scene got faster and `waited for it 0%` with `game pace 0.76`: cellAudio no longer
+  waited for the game at all. RPCS3 holds "nothing written is expected" for a while after one skipped period,
+  every further gap renews the hold, and each late block was replaced by silence at once - a quarter of the
+  sound, counted by nothing.
+- **v03.03** (emulator tree 440b47b2e): the speed is the pace plus 3% for each target's worth of buffer above
+  three times the target (-5% to +4%), changed when 3% off; a period no port was written for is waited for while
+  the game has delivered sound within the last 32 periods; the `audio:` line counts `silence without a wait`.
+- **Live A/B, same scene, 45 s windows, new / old / new / old** (`opt audio-pace-stretch on|off`):
+
+  | | dropouts per 10 s (PS4Audio grains short) | speed changes per 10 s | fps |
+  |---|---|---|---|
+  | new | 8, 9, 4 / 13, 9 | 18-25 | 21.2-22.4 |
+  | old (v02.39) | 78, 70, 61, 79 / 85, 65, 67, 79 | 32-36 | 20.0-20.8 |
+
+  About eight times fewer gaps; the frame rate 1.5 fps higher with it in both rounds (not looked into).
+- **Not solved:** 4-13 gaps every 10 s remain and the speed still moves ~22 times every 10 s (0.67-0.89 around a
+  pace of 0.72-0.77). Six parameter sets tried live (a test build read them from a file): a slower fill average,
+  a wider dead band, a 4 s pace window, a larger buffer target, a wider margin - none better than the base
+  (9.5 gaps; the others 10-44). The model (`tools/sim/audiosim_pace.py`, with a wandering pace) had said a larger
+  target would bring it to ~0; the console did not agree - the model's game is too regular. Next to look at: why
+  the measured wait for the game swings between 1% and 46%, and the speed above the pace that follows.
+- v03.03 package md5 eba6551e70bda442760ba3fde4df1609 on both consoles; the installed version is still v03.02
+  (the buffer bloat). Console left at its game list, test executables removed.
