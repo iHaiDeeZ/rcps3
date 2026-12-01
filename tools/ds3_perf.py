@@ -6,7 +6,9 @@ threads busy as in gameplay - runs from about 110 s, and the 5 s perf reports fr
 
 A variant is "own" (the game's settings) or settings for /data/rpcs3/test-settings.txt separated by ";":
     "Core/SPU loop detection = true"   "Core/Max SPURS Threads = 5; Core/SPU loop detection = true"
-or "opt:<switch>=on|off" for a PS4 optimization switch set right after the start.
+or "opt:<switch>=on|off" for a PS4 optimization switch set right after the start,
+or "file:<name>=<text>" for a file /data/rpcs3/<name> a test build reads at its start (removed at the end).
+--exe <name> starts the game in /data/rpcs3/exe/<name>.bin (tools/push_exe.py) instead of the installed build.
 Test settings are read and removed by the next game start and never saved. One start a side is not a result.
 At the end the app goes back to the installed executable's game list.
 """
@@ -48,11 +50,33 @@ def uptime(ip):
     return int(m.group(1)) if m else -1
 
 
-def measure(ip, variant):
-    opts = [v.strip()[4:] for v in variant.split(";") if v.strip().startswith("opt:")]
-    sets = [v.strip() for v in variant.split(";") if v.strip() and v.strip() != "own" and not v.strip().startswith("opt:")]
+FILES = set()
+
+
+def put(ip, name, text):
+    f = ftp(ip)
+    try:
+        if text is None:
+            try: f.delete("/data/rpcs3/" + name)
+            except ftplib.all_errors: pass
+        else:
+            f.storbinary("STOR /data/rpcs3/" + name, io.BytesIO((text + "\n").encode()))
+    finally:
+        f.quit()
+
+
+def measure(ip, variant, exe=None):
+    parts = [v.strip() for v in variant.split(";") if v.strip()]
+    opts = [v[4:] for v in parts if v.startswith("opt:")]
+    files = dict(v[5:].split("=", 1) for v in parts if v.startswith("file:"))
+    sets = [v for v in parts if v != "own" and not v.startswith("opt:") and not v.startswith("file:")]
     set_file(ip, sets or None)
-    h = pgo_train.boot(ip, ISO)
+    for name in FILES - set(files):
+        put(ip, name, None)
+    for name, text in files.items():
+        put(ip, name, text)
+        FILES.add(name)
+    h = pgo_train.boot(ip, ISO, "/data/rpcs3/exe/%s.bin" % exe if exe else None)
     try:
         h.cmd("pad on")
         for o in opts:
@@ -90,16 +114,24 @@ def measure(ip, variant):
 
 
 def main():
-    ip = sys.argv[1]
+    args = sys.argv[1:]
+    exe = None
+    if "--exe" in args:
+        i = args.index("--exe")
+        exe = args[i + 1]
+        del args[i:i + 2]
+    ip = args[0]
     try:
-        for v in sys.argv[2:]:
+        for v in args[1:]:
             try:
-                measure(ip, v)
+                measure(ip, v, exe)
             except Exception as e:
                 print("%s: %s: %s" % (v, type(e).__name__, e), flush=True)
     finally:
         try:
             set_file(ip, None)
+            for name in FILES:
+                put(ip, name, None)
         except Exception:
             pass
         try:

@@ -2336,3 +2336,39 @@ the general questions are (1) Relaxed as the PS4's default, with the config data
 top (the user's decision; what it breaks is not known), and (2) making Approximate cheaper where the operands are
 known to be finite - which the translator already tries (known FP classes, not-NaN hints) and where the gain is
 some part of those 28%.
+
+### Which part of Approximate costs it, and what an identical-result change gets (2026-12-01, base PS4)
+
+A test build read a bit mask from `/data/rpcs3/xf-test.txt`: each bit made one group of SPU float instructions
+translate as in Relaxed while the setting stayed Approximate (`tools/ds3_perf.py --exe <name> "file:xf-test.txt=<n>"`,
+one start each; that build's baseline 21.10 fps).
+
+| group switched to the Relaxed form | fps | |
+|---|---|---|
+| none | 21.10 | |
+| 8: frest / frsqest + fi (the bit-exact estimate: table lookup per lane, integer interpolation) | 23.98 | +14% |
+| 3: fm's zero masks and fma's zero select | 21.97 | +4% |
+| 4: fs / fms operand clamps | 21.21 | - |
+| 16: fcmgt | 21.72 | - |
+| 11: estimates and masks | 27.55 | +30% |
+| 15, 31 | 28.04, 27.64 | (Relaxed itself: 27.5, 27.7) |
+
+Two groups hold all of it and are worth far more together than apart. Compiled for btver2 on the PC (`llc -O3`,
+scratchpad `xf/`), one Approximate reciprocal estimate is 49 instructions where Relaxed has one `rcpps`; a `fm` is 5
+instead of 1, a `fma` 6 instead of 2. My reading of the superadditivity: Jaguar's reorder window is 64 entries, and
+these sequences fill it, so independent work cannot overlap; shortening one group alone leaves the other blocking.
+
+**Identical results: tried, no measurable gain.** The estimate's shift by 8 or 9 (`(base - ymul) >> (comparison +
+9)`) has no per-lane form without AVX2 and became 4 single shifts and 7 shuffles/blends; as two constant shifts
+and a select the estimate is 38 instructions (emulator tree 539bb0b40, v03.05; bit-identical on 30 million inputs,
+`xf/eq.sh`). On the console, alternating with the installed build: 21.55 and 21.07 fps against 22.08 and 22.36 -
+and against 21.10 for the test build without the change: nothing measurable. No shorter form of fm's and fma's
+masks gives the same bits in every case (the sign of a zero product, 0 times a non-finite value, a signalling
+pattern in the addend each rule one candidate out). So the +30% is only reachable by changing results: the
+estimates and the masks together, which is what Relaxed is. Whether Relaxed becomes the PS4's default (per-game
+database values on top) is the user's decision, and it wants a look at other games first.
+
+**A cost of v03.04's audio law seen on the way:** the builds with it (the test builds above, v03.04, v03.05) ran
+this scene at 21.1-21.6 fps, the installed v03.03 at 21.5-22.4 in the same sessions, and the law's own tuning run
+had shown 20.7-21.0 against 21.8: about 3% of the frame rate, for no output dropouts instead of 3-24 every 10 s.
+The law keeps cellAudio's period from lengthening, so the game's sound threads are asked for every block on time.
