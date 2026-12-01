@@ -2216,3 +2216,41 @@ RPCS3's poll thread, which is how it waits on sockets anyway. The P2P thread's `
 without logging an error. Package md5 8a1cb2b0905f2f262241f5e03afd78ba, executable
 45eb58a6e40a47b2f039e4aab6bb98f6, on both consoles in place of v03.00's. Only `convert_error` and the P2P thread
 lost their profile (neither is hot). **Not run on a console.**
+
+## Audio stutter in a game below full speed: time stretching hunted (Dead Space 3, v03.01, 2026-12-01)
+
+The user: "there is another problem we did not tackle last time, which is the audio stuttering". Dead Space 3
+(BLUS31053) on v03.01, base PS4, 22 minutes; gameplay at 17-19.6 fps.
+
+**What the logs show** (RPCS3.log; boot-trace "audio:"):
+- PS4AudioOut: `58-128 of 1876 grains short (250-680 ms of silence inserted in 10 s)` every 10 s during gameplay,
+  none in the menus (30 fps there): 6-12 gaps of silence a second. That is the stutter.
+- cellAudio mixed ~1,300 game blocks every 10 s instead of 1,875: the game writes its sound at its own pace, 69%
+  of real time, a frame's worth at a time (a burst every ~50 ms).
+- Time stretching (on, Disable Sampling Skip off: the PS4 defaults) should slow the output to that pace. Its PS4
+  control (`audio-smooth-stretch`, v02.39: -10%/-5%/+5% from the 250 ms average fill) changed speed 30-36 times
+  every 10 s between 0.5 and 1.0, and the buffer still hit 0%.
+
+**A model** of the loop (`tools/sim/audiosim.py`: cellAudio's period pacing and its wait for the game, SoundTouch's
+40 ms sequences, the 5.33 ms output grains, a game writing bursts at 19.6 fps) gave the same: ~100 dropouts and
+~25 speed changes every 10 s, slowest 0.6. A fixed speed 5% under the game's pace gave ~3. A bigger buffer or
+shorter SoundTouch sequences did not help; counting SoundTouch's unprocessed input in the fill made it worse. So
+the speed has to come from the game's pace, not from the fill, which swings from empty to full with every burst.
+
+**`audio-pace-stretch`** (v03.02, emulator tree fe0d87cdc; switch bit 50, on): every 250 ms, over the last 2 s,
+the blocks the game delivered per block of real time is its pace. When cellAudio had to wait for the game in that
+time (over 5%), the speed is the pace less 5%, changed only when 4% off; when it did not and the buffer holds
+1.8 times its target, +1% a step (the game got faster); nearly dry, -3%. In the model, no dropout in the last 10 s
+of 60 s runs at 45%, 60%, 69% and 93% of full speed (before: 36-92), 2-4 speed changes every 10 s, full speed
+untouched, and it follows a game that speeds up or slows down. The 10 s `PS4 stats` line in RPCS3.log now also
+says `now <speed>; game pace <p>, waited for it <n>% of the time`. `opt audio-pace-stretch off` (hook) is the
+v02.39 control again, live.
+
+Not run on a console (package md5 33b91f0fb3529b20b2590962d594c831, on both consoles). What tells after a
+session: the `grains short` lines (want few or none in gameplay), the `PS4 stats` speed changes (want a handful)
+and the speed settling near the pace. Sound in a slow scene plays slower - at the game's pace - instead of with
+gaps; that was the intent of v02.38/39 too.
+
+Ghost of Sparta: its sound in the same run was in time (1,875 blocks every 10 s at 60 fps) apart from two load
+moments; its cutscene stutter is more likely the SPU code compiling while it plays (Mega blocks, its own section
+in memory `rcps3-gow-ds3`).

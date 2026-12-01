@@ -1724,10 +1724,10 @@ index 1cf1a8e78..734db2c91 100644
  	{
  		thread_ctrl::set_thread_affinity_mask(thread_ctrl::get_affinity_mask(get_class()));
 diff --git a/rpcs3/Emu/Cell/Modules/cellAudio.cpp b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
-index 2d857debd..8917e0eb7 100644
+index 2d857debd..dbbda746f 100644
 --- a/rpcs3/Emu/Cell/Modules/cellAudio.cpp
 +++ b/rpcs3/Emu/Cell/Modules/cellAudio.cpp
-@@ -25,6 +25,53 @@ extern atomic_t<recording_mode> g_recording_mode;
+@@ -25,6 +25,59 @@ extern atomic_t<recording_mode> g_recording_mode;
  
  extern void lv2_sleep(u64 timeout, ppu_thread* ppu = nullptr);
  
@@ -1736,6 +1736,7 @@ index 2d857debd..8917e0eb7 100644
 +// them are the game's sound mixers (lv2/sys_event.cpp raises them above the emulation, "audio-prio")
 +std::atomic<u64> g_ps4_audio_keys[4]{};
 +bool ps4_opt_on(u32 bit); // ps4/ps4_main.cpp: a PS4 optimization switched on
++extern std::atomic<u32> g_ps4_rsx_off2; // ps4/ps4_main.cpp: the upper 32 switches, bit set = off
 +void ps4_trace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 +
 +namespace
@@ -1755,6 +1756,11 @@ index 2d857debd..8917e0eb7 100644
 +	};
 +
 +	ps4_audio_counters s_ps4_audio, s_ps4_audio_total;
++
++	// v03.02 ("audio-pace-stretch"): periods mixed with the game's sound, and the time cellAudio was ready for the
++	// next period but waited for the game's blocks - the game's pace and whether it is the limit
++	u64 s_ps4_pace_mixed = 0, s_ps4_pace_wait_us = 0, s_ps4_pace_waiting_since = 0;
++	f32 s_ps4_pace_last = 0.0f, s_ps4_pace_waited = 0.0f;
 +
 +	std::string ps4_audio_counters_text(ps4_audio_counters& c, bool reset)
 +	{
@@ -1781,7 +1787,22 @@ index 2d857debd..8917e0eb7 100644
  template <>
  void fmt_class_string<CellAudioError>::format(std::string& out, u64 arg)
  {
-@@ -908,12 +955,22 @@ void cell_audio_thread::operator()()
+@@ -707,6 +760,14 @@ void cell_audio_thread::advance(u64 timestamp)
+ {
+ 	ringbuffer->process_resampled_data();
+ 
++#ifdef __ORBIS__
++		if (s_ps4_pace_waiting_since)
++		{
++			s_ps4_pace_wait_us += timestamp - s_ps4_pace_waiting_since;
++			s_ps4_pace_waiting_since = 0;
++		}
++#endif
++
+ 	std::unique_lock lock(mutex);
+ 
+ 	// update ports
+@@ -908,12 +969,22 @@ void cell_audio_thread::operator()()
  	// that a port going quiet for good is noticed promptly.
  	const u64 untouched_hold_periods = 340'000 / std::max<u32>(1, cfg.audio_block_period);
  
@@ -1804,11 +1825,87 @@ index 2d857debd..8917e0eb7 100644
  		}
  		else if (m_counter >= untouched_hold_until)
  		{
-@@ -1051,6 +1108,53 @@ void cell_audio_thread::operator()()
+@@ -1051,6 +1122,129 @@ void cell_audio_thread::operator()()
  				desired_duration_adjusted /= std::max(average_playtime_ratio, 0.25f);
  			}
  
 +#ifdef __ORBIS__
++			// PS4 (rpcs3, "audio-pace-stretch", v03.02): the speed from the GAME'S PACE. A game below full speed
++			// writes its sound at its own pace and in bursts, a frame's worth at a time - Dead Space 3 at 17-19 fps on
++			// the base PS4: 69% of real time, a burst every ~50 ms. Steering by the buffer's fill (v02.39, below) has
++			// no fixed point there: the fill swings from empty to full with every burst, SoundTouch hands its output
++			// over in 40 ms sequences, and the speed hunted between 0.5 and 1.0 - 30-36 changes every 10 s - while
++			// the output still ran dry 50-130 times every 10 s (PS4AudioOut "grains short"): the stutter. A model of
++			// this loop (cellAudio's pacing, SoundTouch's sequences, the output thread; scratchpad audiosim*.py)
++			// gave the same numbers, and ~3 dropouts every 10 s for a steady speed 5% under the game's pace.
++			// So: every 250 ms, over the last 2 s, the blocks the game delivered per block of real time is its pace.
++			// When cellAudio had to wait for the game in that time (the game is the limit), the speed is that pace
++			// less 5% - changed only when it is 4% off. When it did not and the buffer holds 1.8 times its target,
++			// the game got faster: +1% a step. Nearly dry: -3%. In the model: no dropout in the last 10 s of a 60 s
++			// run at 45-93% of full speed (now 36-92), 2-4 changes every 10 s, full speed untouched.
++			if (cfg.time_stretching_enabled && !(g_ps4_rsx_off2.load(std::memory_order_relaxed) & (1u << 18)))
++			{
++				static u64 s_last_pass = 0, s_last_step = 0;
++				static f32 s_fill_ema = -1.0f;
++				static u64 s_hist_t[9]{}, s_hist_mixed[9]{}, s_hist_wait[9]{};
++				static u32 s_hist_n = 0;
++
++				const f32 fill = enqueued_playtime / desired_duration_adjusted;
++				const u64 dt = s_last_pass ? timestamp - s_last_pass : 0;
++				s_last_pass = timestamp;
++				s_fill_ema = s_fill_ema < 0.0f ? fill : s_fill_ema + (fill - s_fill_ema) * std::min(1.0f, dt / 125'000.0f);
++
++				if (timestamp - s_last_step >= 250'000)
++				{
++					s_last_step = timestamp;
++
++					if (s_hist_n == 9)
++					{
++						std::memmove(s_hist_t, s_hist_t + 1, sizeof(u64) * 8);
++						std::memmove(s_hist_mixed, s_hist_mixed + 1, sizeof(u64) * 8);
++						std::memmove(s_hist_wait, s_hist_wait + 1, sizeof(u64) * 8);
++						s_hist_n = 8;
++					}
++
++					s_hist_t[s_hist_n] = timestamp;
++					s_hist_mixed[s_hist_n] = s_ps4_pace_mixed;
++					s_hist_wait[s_hist_n] = s_ps4_pace_wait_us + (s_ps4_pace_waiting_since ? timestamp - s_ps4_pace_waiting_since : 0);
++					s_hist_n++;
++
++					if (s_hist_n >= 3)
++					{
++						const f32 span = static_cast<f32>(std::max<u64>(s_hist_t[s_hist_n - 1] - s_hist_t[0], 1));
++						const f32 pace = (s_hist_mixed[s_hist_n - 1] - s_hist_mixed[0]) * static_cast<f32>(cfg.audio_block_period) / span;
++						const f32 waited = (s_hist_wait[s_hist_n - 1] - s_hist_wait[0]) / span;
++						s_ps4_pace_last = pace;
++						s_ps4_pace_waited = waited;
++
++						f32 want = frequency_ratio;
++
++						if (waited > 0.05f && std::abs(pace - 0.05f - frequency_ratio) >= 0.04f)
++						{
++							want = pace - 0.05f; // the game holds cellAudio up: its pace, a little slower
++						}
++
++						if (s_fill_ema > 1.8f && waited <= 0.05f)
++						{
++							want = std::max(want, frequency_ratio + 0.01f); // far more than wanted in the buffer: the game got faster
++						}
++						else if (s_fill_ema < 0.25f)
++						{
++							want = std::min(want, frequency_ratio - 0.03f); // nearly dry
++						}
++
++						want = std::clamp(want, 0.4f, static_cast<f32>(RESAMPLER_MAX_FREQ_VAL));
++
++						if (want != frequency_ratio)
++						{
++							ringbuffer->set_frequency_ratio(frequency_ratio + std::clamp(want - frequency_ratio, -0.05f, 0.05f));
++						}
++					}
++				}
++			}
++			else
 +			// PS4 (rpcs3, "audio-smooth-stretch", v02.39): the speed from the buffer's average fill over 250 ms, in
 +			// steps of 5% (10% near empty), 0.4 to 1.0. The control below reacts to every period's fill and jumps
 +			// back to full speed once the buffer passes 75%: with a game that writes its sound in bursts (Tekken 6:
@@ -1858,7 +1955,7 @@ index 2d857debd..8917e0eb7 100644
  			if (cfg.time_stretching_enabled)
  			{
  				//  1.0 means exactly as desired
-@@ -1076,6 +1180,44 @@ void cell_audio_thread::operator()()
+@@ -1076,6 +1270,44 @@ void cell_audio_thread::operator()()
  				}
  			}
  
@@ -1888,8 +1985,8 @@ index 2d857debd..8917e0eb7 100644
 +				}
 +				else if (timestamp - s_stats_start >= 10'000'000)
 +				{
-+					cellAudio.warning("PS4 stats: %u periods, buffer under 75%% of target in %u, lowest %.0f%%; speed changed %u times, slowest %.2f",
-+						s_periods, s_low_periods, s_min_fill * 100, s_changes, s_min_ratio);
++					cellAudio.warning("PS4 stats: %u periods, buffer under 75%% of target in %u, lowest %.0f%%; speed changed %u times, slowest %.2f, now %.2f; game pace %.2f, waited for it %.0f%% of the time",
++						s_periods, s_low_periods, s_min_fill * 100, s_changes, s_min_ratio, ratio, s_ps4_pace_last, s_ps4_pace_waited * 100);
 +					// v02.33: what became of the game's late audio blocks, in boot-trace.log
 +					ps4_trace("audio: %s", ps4_audio_counters_text(s_ps4_audio, true).c_str());
 +					s_stats_start = timestamp;
@@ -1903,7 +2000,7 @@ index 2d857debd..8917e0eb7 100644
  			//  1.0 means exactly as desired
  			// <1.0 means not as full as desired
  			// >1.0 means more full than desired
-@@ -1116,21 +1258,87 @@ void cell_audio_thread::operator()()
+@@ -1116,21 +1348,87 @@ void cell_audio_thread::operator()()
  			//cellAudio.error("active=%u, in_progress=%u, untouched=%u, incomplete=%u", active_ports, in_progress, untouched, incomplete);
  			bool waited_long_enough = false;
  
@@ -1993,7 +2090,7 @@ index 2d857debd..8917e0eb7 100644
  						advance(timestamp);
  						continue;
  					}
-@@ -1140,6 +1348,10 @@ void cell_audio_thread::operator()()
+@@ -1140,11 +1438,21 @@ void cell_audio_thread::operator()()
  					// touched and untouched. Mix what is there instead: the untouched ports were memset, so
  					// they contribute silence, which is exactly what they hold.
  					cellAudio.trace("mixing partially untouched buffers: untouched=%u/%u, enqueued_buffers=%llu", untouched, active_ports, enqueued_buffers);
@@ -2004,11 +2101,23 @@ index 2d857debd..8917e0eb7 100644
  					waited_long_enough = true;
  				}
  				else
-@@ -1239,6 +1451,16 @@ void cell_audio_thread::operator()()
+ 				{
+ 					cellAudio.trace("waiting: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
++#ifdef __ORBIS__
++					if (!s_ps4_pace_waiting_since)
++					{
++						s_ps4_pace_waiting_since = timestamp;
++					}
++#endif
+ 					thread_ctrl::wait_for(1000);
+ 					continue;
+ 				}
+@@ -1239,6 +1547,17 @@ void cell_audio_thread::operator()()
  		// Enqueue
  		ringbuffer->enqueue();
  
 +#ifdef __ORBIS__
++		s_ps4_pace_mixed++;
 +		s_ps4_audio.periods++;
 +		s_ps4_audio_total.periods++;
 +		if (cfg.buffering_enabled && ringbuffer->get_enqueued_playtime() * 2 < cfg.desired_buffer_duration)
@@ -2021,7 +2130,7 @@ index 2d857debd..8917e0eb7 100644
  		// Advance time
  		advance(timestamp);
  	}
-@@ -2200,6 +2422,19 @@ error_code AudioSetNotifyEventQueue(ppu_thread& ppu, u64 key, u32 iFlags)
+@@ -2200,6 +2519,19 @@ error_code AudioSetNotifyEventQueue(ppu_thread& ppu, u64 key, u32 iFlags)
  
  	g_audio.key_count %= lv2_event_port::id_count;
  
@@ -21329,10 +21438,10 @@ index 000000000..c920b31a1
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..22c993bd2
+index 000000000..9aa9b93ee
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3737 @@
+@@ -0,0 +1,3738 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -21944,6 +22053,7 @@ index 000000000..22c993bd2
 +	{"fifo-lean-loop", 2048, "RSX FIFO: a packet's registers without per-register capture/flattener checks (RSXFIFO.cpp)"},
 +	{"audio-stretch-wait", 4096, "with time stretching, cellAudio waits up to 8 periods for the game's sound, so a slow game's sound slows down instead of breaking up (cellAudio.cpp)"},
 +	{"audio-smooth-stretch", 8192, "time stretching's speed from the buffer's average fill over 250 ms, 5% steps, 0.4-1.0 (cellAudio.cpp)"},
++	{"audio-pace-stretch", 1125899906842624ull, "time stretching's speed from the game's own pace: the blocks it delivered over the last 2 s per block of real time, 5% under it when cellAudio had to wait for the game, +1% steps when the buffer is far over its target - instead of audio-smooth-stretch's fill steps, which hunted between 0.5 and 1.0 with a game that writes its sound in bursts below full speed (Dead Space 3 at 17-19 fps: 30-36 speed changes and 50-130 output dropouts every 10 s) (cellAudio.cpp)"},
 +	{"vk-threaded-record", 16384, "Vulkan commands recorded on a worker thread (RSX Recorder) instead of the RSX thread; read when the device is created (ps4_vulkan.cpp)"},
 +	{"fifo-fast-path", 32768, "RSX FIFO: plain method packets straight from FIFO memory, one tight loop, handlers given the FIFO state they expect (RSXFIFO.cpp)"},
 +	{"submit-no-dma-sync", 65536, "the RSX thread doesn't wait for the offloader (and its previous queue submit) before closing a command buffer; the submit goes behind the offloader's copies anyway (VKGSRender.cpp)"},
