@@ -2093,3 +2093,97 @@ compiling, and what comes after that call has never run on the PS4.
 Also new to an installed build with v02.94: the submit-cause counters and the `spu-wake-seq` switch (starts off;
 both ran on the base PS4 as a test executable on 2026-11-30), and the fix for Multithreaded RSX with frame
 generation together with the test settings' take-back at a stop (never run on a console).
+
+## Out of memory in a first compile: 1.2 GiB to link one object, and three heaps for three small requests (v02.94, base PS4, 2026-12-01)
+
+Reported as "app just crashed while compiling ppu", hours after v02.94 was installed. The console's error history
+has it as `000002A8` (2026-12-01 03:32:17 UTC, CE-34878-0 with a crash report); the boot trace says v02.94, Dark
+Sector (BLUS30116), its first start - 968,687 blocks to compile on seven threads - and 979 s in:
+
+    std::terminate in thread 'PPUW.1.5': St9bad_alloc: std::bad_alloc
+
+The `random:` line of that start reads `the kernel's generator ok, /dev/urandom through fs::file ok`, and the empty
+`last-error.txt` is gone: the two things v02.94 was made for work as far as a start shows them.
+
+**What the trace shows.** The performance line gives the heap every 5 s (`heap N MiB in use (+k overflow)`):
+
+- 410-490 MiB for most of the compile;
+- twice it climbs, from 476 s and from 932 s: by 330 MiB over a minute, then by a gigabyte within seconds -
+  814 MiB at 541.6 s, 1,848 MiB at 546.6 s with overflow heaps 1 to 4 mapped (256 + 512 + 512 + 256 MiB), 479 MiB
+  ten seconds later, the four heaps given back at 591 s;
+- the second time overflow heap 1 is mapped at 952.6 s, and then heaps 2, 3 and 4 at 978.422, 978.452 and
+  978.495 s - for a memalign of 2,600 bytes, one of 4,096 and a malloc of 3,272, by three different threads. At
+  978.535 s a fourth thread's malloc(3272) gets `heaps full and no direct memory to spare for another overflow
+  heap`, and the report under it says heap 2 holds 96 MiB of its 512 and heaps 3 and 4 nothing. The allocation
+  failed with 1.2 GiB free in heaps mapped a tenth of a second before.
+
+Two faults, and the second only matters because of the first.
+
+**1. One object file takes 1.2 GiB to link.** RPCS3 compiles a game's executable in parts, and per JIT instance one
+part also carries `__resolve_symbols` with a table of every function of the instance. RPCS3.log has the two:
+`{PPUW.1.6} LLVM: 484074 functions generated (code_size=0x18ff0, num_func=5490, ...)` at 8:01 and `{PPUW.1.3}
+LLVM: 443103 functions generated (... num_func=2571 ...)` at 15:33 - the two climbs, and the threads named in the
+heap lines. The compile thread then loads the object it has just made (MCJIT does), and LLVM's linker,
+RuntimeDyld, keeps a list of relocations for every symbol another object defines until it applies them:
+`ExternalSymbolRelocations`, a `StringMap<SmallVector<RelocationEntry, 64>>`. Sixty-four entries of 40 bytes
+inside each list: 2,584 bytes a symbol before its name (measured with LLVM's own headers) - the requests of 2,600
+bytes in the trace, and the heap profile's site `StringMap<SmallVector<RelocationEntry, 64>>::try_emplace_with_hash
+<- RuntimeDyldImpl::addRelocationForSymbol`. 484,074 symbols with one relocation each: 1.2 GiB for three seconds.
+The slower climb before it is the module itself: by the heap profile the declarations (46 MiB) and their
+arguments, which the verifier makes real (120 MiB); the rest of its 330 MiB is not broken down.
+
+ASURA'S WRATH's first compile on v02.93 (981,498 blocks) shows the same two climbs, at 506-534 s and 937-963 s:
+every game with a large executable does this, once per JIT instance, in its first compile. The load of the 225
+finished objects afterwards mapped no overflow heap - my reading: there the resolver's object comes last and the
+other objects' symbols are known by then.
+
+Fixed in LLVM (`scripts/patch-llvm-ps4.py`, applied by `scripts/build-llvm.sh`): one entry inside the list
+instead of 64, 64 bytes a symbol - about 45 MiB where it was 1.2 GiB. Nearly every symbol has one relocation; a
+list with more grows as any vector does.
+
+**2. Three overflow heaps for three small requests.** A thread that finds every heap full waits for the lock of
+`addOverflowHeap` (port/ps4_runtime.cpp) and must then know whether another thread mapped a heap in the meantime.
+It compared `g_overflowCount` - which only grows when a heap takes a new slot. The first climb's four heaps had
+been given back; the second climb's took their places, the count stayed 4, and each thread in the queue mapped a
+heap of its own: 1,280 MiB of direct memory for 10 KB. The fourth found 284 MiB left, not enough for a fifth heap
+and the 192 MiB kept back for the game, and its allocation failed. ASURA'S WRATH on v02.93 had mapped heap 4 the
+same way, 29 ms after heap 3, and got away with it. Fixed: `g_overflowMapped` counts every heap mapped, in any
+slot, and that is what the waiting thread compares.
+
+And a last resort for the day the heaps are really full: instead of "no" at once - which ends the app, since LLVM
+aborts and `operator new` throws into code built without exceptions - the caller is told to try the overflow
+heaps again, 2 ms later, for up to 3 s (`waitForMemory`; not for blocks over 16 MiB, and then not again for a
+second). A compile burst gives back in seconds what it took, and a heap can look full for a moment only while
+another thread's failure report tries how large a block it still gives.
+
+**The profile trap again, silent this time.** The first version of the last resort called a helper from
+`overflowAlloc`. That made `overflowAlloc` a function with two callers; the compiler had folded it into `malloc`,
+`calloc`, `realloc` and `memalign` before it counted their branches only because each copy had one. Without it
+their control flow no longer matched the profile, all four lost it - and the build log had no "hash mismatch" line
+(for the port's files none appears; `grep -c "hash mismatch"` said 0). It showed in the executable:
+`__wrap_malloc` 510 bytes instead of 8,389, with none of dlmalloc folded in. What sees it for certain is the
+object itself, which is bitcode in a ThinLTO build:
+
+    llvm-dis-21 <build>/rpcs3/ps4/CMakeFiles/rpcs3_ps4.dir/home/<user>/rpcs3/port/ps4_runtime.cpp.obj -o x.ll
+    grep "^define .*@__wrap_malloc(" x.ll      (!prof ... = kept; !annotation "instr_prof_hash_mismatch" = lost)
+
+So the wait lives behind `addOverflowHeap`, which was never folded in (four callers), and `overflowAlloc` only got
+a load in a straight line. v03.00's four have their counts (`__wrap_malloc`: entered 140,965,326 times in the
+training run) and their sizes of v02.94 to the byte, one of them plus one.
+
+**The LLVM rebuild did more than asked.** One header changed; ninja recompiled 1,196 of LLVM's objects (746 it
+left as they were) and archived 78 of its 100 libraries again, 8.5 minutes: the build folder's `.ninja_deps` was
+cut short ("premature end of file; recovering") and it no longer knew what those objects depend on. They are the same code as before -
+the same compiler package (clang 21.1.8-6ubuntu1, installed 2026-09-30, before the first build of 2026-10-09), the
+same flags (build.ninja), no header of libc++ or OpenOrbis changed since; four files of the libc overlay did
+(signal, mman, elf, fpu), none of which lays out a class of LLVM's. I had run ninja directly instead of
+`build-llvm.sh`; the toolchain file's defaults are what `toolchain/env.sh` sets, so the configuration is the same.
+
+**v03.00** (2026-12-01; package 120,127,488 bytes, md5 cb46856226b1ffefbb6509970a06c318, executable
+ad19801770cddd6e4a277150f82fd7f7; on both consoles in place of v02.94's) is v02.94's emulator source with the
+patched LLVM and the allocator change. Checked on the PC: the executable's RuntimeDyld has the lists with one
+entry (`SmallVector<llvm::RelocationEntry, 1u>` in five symbol names, `64u` in none), `addOverflowHeap` ends in
+the wait, the four allocation functions as said, the segments are v02.94's. **Not run on a console.** What to
+read after Dark Sector's next start on it - 208 of its parts were compiled when v02.94 ended, the second
+resolver part was not: the heap figure of the performance lines while the rest compiles (a climb of some hundred
+MiB, not of a gigabyte), and no `heaps full: overflow heap` lines a few milliseconds apart.

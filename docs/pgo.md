@@ -258,6 +258,22 @@ is" (`-DPS4_LTO=` asks for none), `rebuild-rpcs3.sh` gives a new normal folder (
 shipping configuration when the profile is there and prints `PS4_PGO` / `PS4_LTO` after the build, and
 `package-rpcs3.sh` says which build it packages, with a note when it is not the profile-guided + ThinLTO one.
 
+**v03.00** (2026-12-01; package md5 cb46856226b1ffefbb6509970a06c318) is v02.94's source with LLVM's linker
+patched and a change to the port's allocator (docs/hook.md, "Out of memory in a first compile"). No function lost
+its profile through it - after a first version that cost `malloc`, `calloc`, `realloc` and `memalign` theirs
+**without a line in the build log**. Two things that version taught:
+
+- **The log's "hash mismatch" lines are not the whole list.** For the port's files (`port/*.cpp`) none appeared,
+  although four functions were compiled without their counts. The object says it for certain - it is bitcode in a
+  ThinLTO build: `llvm-dis-21 <object>.obj -o x.ll`, and a function's `define` line carries `!prof` (kept) or
+  `!annotation` pointing at `!{!"instr_prof_hash_mismatch"}` (lost). Check the hot functions of a changed file
+  that way, whatever the log says.
+- **A callee can be part of its caller's branch count.** The compiler folds small functions, and every static
+  function with exactly one caller, into the caller before it counts branches. `overflowAlloc` is such a
+  function (one copy per allocation call); giving it a second caller took it out of all four callers, and their
+  control flow no longer matched the profile. A change next to hot code goes into a function with several
+  callers (which was never folded in), or stays in a straight line.
+
 ## The profile in use
 
 The dumps, all taken with v02.91, are in `out/pgo/raw/` of the repository folder (not in git): Tekken 6, inFamous,

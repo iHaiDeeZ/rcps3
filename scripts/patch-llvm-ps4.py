@@ -52,3 +52,31 @@ patch("Process.inc", [
     ("#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__)\n",
      "#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__) && defined(TIOCGWINSZ) && !defined(__PS4__)\n", 1),
 ])
+
+
+def patch_once(rel, old, new, marker):
+    """One replacement in a file outside Support/Unix; `marker` (part of `new`) says it is done."""
+    path = Path(sys.argv[1]) / rel
+    text = path.read_text()
+    if marker in text:
+        print(f"{path.name}: already patched")
+        return
+    if text.count(old) != 1:
+        sys.exit(f"{path.name}: expected one {old!r}, found {text.count(old)}")
+    path.write_text(text.replace(old, new))
+    print(f"{path.name}: patched")
+
+
+# RuntimeDyld, the JIT's linker (v03.00). While an object is loaded it keeps a list of relocations for every symbol
+# another object defines, and each list had room for 64 entries inside it: 2,600 bytes a symbol. RPCS3's PPU
+# compile makes one module per JIT instance that names every function of the instance (the symbol resolver's
+# table): 484,074 and 443,103 symbols in Dark Sector's two, 981,498 functions in ASURA'S WRATH. Linking that object
+# took 1.2 GiB for three seconds - on a console whose heap is 1 GiB - and v02.94 ended in "out of memory" 16 minutes
+# into Dark Sector's first compile (docs/hook.md). Nearly every symbol has one relocation; the rest grow as any
+# vector does.
+patch_once("llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyldImpl.h",
+           "  typedef SmallVector<RelocationEntry, 64> RelocationList;\n",
+           "  // rpcs3 (PS4): 1 entry inline, was 64 - 2,600 bytes for every symbol another object defines, 1.2 GiB\n"
+           "  // while the object with RPCS3's symbol resolver table is loaded (scripts/patch-llvm-ps4.py)\n"
+           "  typedef SmallVector<RelocationEntry, 1> RelocationList;\n",
+           "rpcs3 (PS4): 1 entry inline")

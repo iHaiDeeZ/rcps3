@@ -295,6 +295,15 @@ int g_overflowEmptyTicks[MAX_OVERFLOW] = {};
 int g_overflowCount = 0;  // slots ever used (atomic accesses)
 bool g_overflowExhausted = false;
 std::atomic_flag g_overflowLock = ATOMIC_FLAG_INIT;
+// rpcs3 v03.00: how many overflow heaps were ever mapped, into new slots and released ones alike. A thread that
+// finds every heap full waits for g_overflowLock and must then know whether another thread mapped a heap in the
+// meantime. It used to compare g_overflowCount - which only grows with a NEW slot. Once heaps had been released
+// the next ones took their places, the count stayed, and every thread in the queue mapped a heap of its own:
+// Dark Sector's first compile (v02.94) got heaps 2, 3 and 4 - 1,280 MiB - within 73 ms for three requests of
+// 3 KB each, the fourth thread found no direct memory left for a fifth, its 3 KB failed with 1.2 GiB free in
+// those heaps, and the app ended 16 minutes into the compile. (ASURA'S WRATH on v02.93 had mapped one heap too
+// many the same way, 29 ms after the one before, and got away with it.)
+std::atomic<uint32_t> g_overflowMapped{0};
 
 // The overflow heap holding `p`, or -1
 int overflowIndex(const void* p) {
@@ -392,7 +401,46 @@ void logHeaps(const char* why) {
 // had filled the heaps when Devil May Cry 4 ran out of them in a cutscene)
 __attribute__((tls_model("initial-exec"))) thread_local bool t_addingOverflowHeap = false;
 
-bool addOverflowHeap(int seen, size_t asked) {
+// rpcs3 v03.00: the last resort. Every heap is full and no overflow heap can be mapped: the allocation would fail
+// now, and a failed allocation ends the app (LLVM aborts; operator new throws into code built without exceptions:
+// "RPCS3 has abnormally terminated"). But other threads free memory all the time - a compile burst gives back
+// within seconds what it took - and a heap can look full for a moment only, while another thread's report tries
+// how large a block it still gives (largestBlock takes up to 256 MiB of it and puts it back). So instead of "no",
+// the caller is told to try the overflow heaps again, 2 ms later, for up to 3 s; then it is "no" for a second (a
+// thread whose requests keep failing must not wait before each of them). Not for a large block: code that tries
+// a big buffer and settles for a smaller one (a sort's work space) has to hear "no" at once.
+// It lives here, behind addOverflowHeap, because malloc and its siblings - and overflowAlloc, which the compiler
+// folds into each of them before it counts their branches - must keep the control flow the build's profile was
+// taken with (docs/pgo.md). A first version called a helper from overflowAlloc: that made it a function with two
+// callers, it was no longer folded in, and all four lost their profile without a word in the build log.
+constexpr int64_t kLastResortMs = 3000;
+constexpr int64_t kLastResortRestMs = 1000;
+constexpr size_t kLastResortLargest = 16 * 1024 * 1024;
+__attribute__((tls_model("initial-exec"))) thread_local int64_t t_lastResortUntil = 0;
+std::atomic<int> g_lastResorts{0};
+
+bool waitForMemory(size_t asked) {
+    if (asked > kLastResortLargest)
+        return false;
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+    if (t_lastResortUntil == 0 || now > t_lastResortUntil + kLastResortRestMs) {
+        t_lastResortUntil = now + kLastResortMs;
+        if (g_lastResorts.fetch_add(1, std::memory_order_relaxed) < 8)
+            heapLog("[rpcs3] heap: no memory for %s of %zu bytes by '%s': trying the overflow heaps again for up to "
+                    "%lld ms while other threads free some\n", t_op, asked, t_threadName,
+                    static_cast<long long>(kLastResortMs));
+    }
+    if (now >= t_lastResortUntil)
+        return false;
+    const timespec pause{0, 2 * 1000 * 1000};
+    nanosleep(&pause, nullptr);
+    return true;
+}
+
+// `seen`: g_overflowMapped as the caller read it before it tried the heaps
+bool addOverflowHeap(uint32_t seen, size_t asked) {
     // (an allocation made while this thread sets a heap up - by anything the system does under it - must not come
     // back here: the lock below is this thread's own)
     if (t_addingOverflowHeap)
@@ -407,7 +455,8 @@ bool addOverflowHeap(int seen, size_t asked) {
             slot = i;  // a released heap's place
     if (slot < 0 && count < MAX_OVERFLOW)
         slot = count;
-    bool added = count != seen;  // another thread added one meanwhile: try that first
+    // another thread mapped one meanwhile (v03.00: in any slot - see g_overflowMapped): try that first
+    bool added = g_overflowMapped.load(std::memory_order_acquire) != seen;
     if (!added && slot >= 0 && !g_overflowExhausted) {
         // v02.68: the first one 256 MiB (was 512 when it fitted): Devil May Cry 4 put 20 MiB in it, and the 512 left
         // the game ~200 MiB of direct memory for its own memory and the GPU's. A second one means a real burst
@@ -452,6 +501,7 @@ bool addOverflowHeap(int seen, size_t asked) {
             __atomic_store_n(&g_overflow[slot], msp, __ATOMIC_RELEASE);
             if (slot == count)
                 __atomic_store_n(&g_overflowCount, count + 1, __ATOMIC_RELEASE);
+            g_overflowMapped.fetch_add(1, std::memory_order_release);
             heapLog("[rpcs3] heap: heaps full: overflow heap %d of %d, %zu MiB of direct memory at %p (largest "
                     "free direct block was %zu MiB)\n", slot + 1, MAX_OVERFLOW, size / MB, base, largest / MB);
             heapLog("[rpcs3] heap:   for %s of %zu bytes by '%s', caller elf 0x%llx; the main heap can still give a "
@@ -469,13 +519,16 @@ bool addOverflowHeap(int seen, size_t asked) {
     }
     t_addingOverflowHeap = false;
     g_overflowLock.clear(std::memory_order_release);
-    return added;
+    // v03.00: nothing could be mapped - the caller tries the heaps again for a while first (waitForMemory)
+    return added || waitForMemory(asked);
 }
 
 // An allocation from the overflow heaps, adding one when they are all full
 template <typename F>
 void* overflowAlloc(F alloc, size_t asked) {
     for (;;) {
+        // (read before the heaps are tried: a heap mapped from here on is one this pass may have missed)
+        const uint32_t seen = g_overflowMapped.load(std::memory_order_acquire);
         const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
         for (int i = 0; i < count; i++) {
             if (g_overflowClosing[i].load(std::memory_order_acquire))
@@ -491,7 +544,7 @@ void* overflowAlloc(F alloc, size_t asked) {
             if (p)
                 return p;
         }
-        if (!addOverflowHeap(count, asked))
+        if (!addOverflowHeap(seen, asked))
             return nullptr;
     }
 }
