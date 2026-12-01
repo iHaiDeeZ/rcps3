@@ -2342,7 +2342,7 @@ index 608e213ab..f3365ef26 100644
  	return true;
  }
 diff --git a/rpcs3/Emu/Cell/PPUThread.cpp b/rpcs3/Emu/Cell/PPUThread.cpp
-index 6794294f5..815fe51ff 100644
+index 6794294f5..30621f8b3 100644
 --- a/rpcs3/Emu/Cell/PPUThread.cpp
 +++ b/rpcs3/Emu/Cell/PPUThread.cpp
 @@ -1,4 +1,5 @@
@@ -2351,7 +2351,17 @@ index 6794294f5..815fe51ff 100644
  #include "Utilities/JIT.h"
  #include "Utilities/StrUtil.h"
  #include "util/serialization.hpp"
-@@ -3846,12 +3847,32 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
+@@ -43,6 +44,9 @@
+ #include <llvm/Analysis/CGSCCPassManager.h>
+ #include <llvm/Analysis/LoopAnalysisManager.h>
+ #include <llvm/Passes/PassBuilder.h>
++#ifdef __ORBIS__
++#include "ps4_ppu_live.h"
++#endif
+ #include <llvm/Transforms/Scalar/EarlyCSE.h>
+ #ifdef _MSC_VER
+ #pragma warning(pop)
+@@ -3846,12 +3850,32 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
  
  extern bool ppu_stwcx(ppu_thread& ppu, u32 addr, u32 reg_value)
  {
@@ -2384,7 +2394,7 @@ index 6794294f5..815fe51ff 100644
  }
  
  struct jit_core_allocator
-@@ -4887,9 +4908,31 @@ extern void ppu_initialize()
+@@ -4887,9 +4911,91 @@ extern void ppu_initialize()
  	}
  }
  
@@ -2402,6 +2412,66 @@ index 6794294f5..815fe51ff 100644
 +		(!Emu.GetTitleID().empty() && fs::is_file(fs::get_config_dir() + "ppu-o2-" + Emu.GetTitleID() + ".txt"));
 +	return s_on;
 +}
++
++// PS4 (rpcs3): three changes to the code translated PPU blocks become, each with a file that switches it off and
++// all of them part of the cache name (a block is 5 guest instructions and 15 host instructions on average, and
++// half of those only carry registers and flags to ppu_thread and back):
++// - "ppu-live": stores of registers and condition bits that the blocks after them overwrite before anything
++//   reads them are left out (Emu/Cell/ps4_ppu_live.h). /data/rpcs3/no-ppu-live.txt
++//   /data/rpcs3/ppu-live-poison.txt is its test mode: the stores stay and write rubbish (the opposite flag,
++//   0xDE bytes) - a game that runs with it never reads what the pass calls dead.
++// - "ppu-thin-checks": a block whose every exit is a direct jump forward has no state check at its head (every
++//   loop still passes one: a jump back, an indirect jump or a return). /data/rpcs3/no-ppu-thin-checks.txt
++// - "ppu-vmaddfp-fast": vmaddfp as a multiply and an add when Use Accurate DFMA is off (the default here), as
++//   the scalar fmadd family and the SPU FMA already are. /data/rpcs3/no-ppu-vmaddfp-fast.txt
++static bool ps4_ppu_switch(const char* off_file)
++{
++	return !fs::is_file(fs::get_config_dir() + off_file);
++}
++
++bool ps4_ppu_live_on()
++{
++	static const bool s_on = ps4_ppu_switch("no-ppu-live.txt");
++	return s_on;
++}
++
++bool ps4_ppu_live_poison()
++{
++	static const bool s_on = fs::is_file(fs::get_config_dir() + "ppu-live-poison.txt");
++	return s_on;
++}
++
++bool ps4_ppu_thin_checks()
++{
++	static const bool s_on = ps4_ppu_switch("no-ppu-thin-checks.txt");
++	return s_on;
++}
++
++bool ps4_ppu_vmaddfp_fast()
++{
++	static const bool s_on = ps4_ppu_switch("no-ppu-vmaddfp-fast.txt");
++	return s_on;
++}
++
++// The cache name of a compiled part: "v8-kusa" as upstream (all three off), "v8-kuso" with ppu-o2 alone, else "v8-kup<bits>"
++static std::string ps4_ppu_cache_tag()
++{
++	const u32 bits = (ps4_ppu_live_on() ? 1 : 0) | (ps4_ppu_thin_checks() ? 2 : 0) | (ps4_ppu_vmaddfp_fast() ? 4 : 0) | (ps4_ppu_live_on() && ps4_ppu_live_poison() ? 8 : 0) | (ps4_ppu_o2() ? 16 : 0);
++
++	if (bits == 0)
++	{
++		return "v8-kusa";
++	}
++
++	if (bits == 16)
++	{
++		return "v8-kuso";
++	}
++
++	return fmt::format("v8-kup%02x", bits);
++}
++
++static atomic_t<u64> s_ps4_live_blocks{0}, s_ps4_live_opaque{0}, s_ps4_live_stores{0}, s_ps4_live_dead{0}, s_ps4_live_dead_gpr{0}, s_ps4_live_dead_cr{0};
 +#endif
 +
  bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size)
@@ -2416,29 +2486,39 @@ index 6794294f5..815fe51ff 100644
  
  	struct log_guard
  	{
-@@ -5587,7 +5630,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5587,7 +5693,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  				settings += ppu_settings::daz_and_ftz;
  
  			// Write version, hash, CPU, settings
 +#ifdef __ORBIS__
-+			fmt::append(obj_name, ps4_ppu_o2() ? "v8-kuso-%s-%s-%s.obj" : "v8-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
++			fmt::append(obj_name, "%s-%s-%s-%s.obj", ps4_ppu_cache_tag(), fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 +#else
  			fmt::append(obj_name, "v8-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 +#endif
  		}
  
  		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
-@@ -5816,6 +5863,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5816,6 +5926,19 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  		usz mod_index = umax;
  
  		ppu_log.notice("Loading %u modules", link_workload.size());
 +#ifdef __ORBIS__
 +		ps4_trace("ppu: loading %zu modules (%zu to compile)", link_workload.size(), workload.size());
++
++		if (!workload.empty() && ps4_ppu_live_on())
++		{
++			// Counted over everything compiled since the app started
++			const u64 stores = s_ps4_live_stores, dead = s_ps4_live_dead;
++			ps4_trace("ppu live: %llu blocks compiled so far, %llu stores of registers and flags to ppu_thread, %llu of them %s (%.1f%%: %llu registers, %llu condition bits); %llu blocks left alone",
++				static_cast<unsigned long long>(s_ps4_live_blocks.load()), static_cast<unsigned long long>(stores), static_cast<unsigned long long>(dead),
++				ps4_ppu_live_poison() ? "written as rubbish (test mode)" : "left out", stores ? 100. * dead / stores : 0.,
++				static_cast<unsigned long long>(s_ps4_live_dead_gpr.load()), static_cast<unsigned long long>(s_ps4_live_dead_cr.load()), static_cast<unsigned long long>(s_ps4_live_opaque.load()));
++		}
 +#endif
  
  		for (const auto& [obj_name, is_compiled] : link_workload)
  		{
-@@ -5826,6 +5876,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+@@ -5826,6 +5949,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
  				break;
  			}
  
@@ -2448,7 +2528,7 @@ index 6794294f5..815fe51ff 100644
  			if (!failed_to_load && !jits[mod_index / c_modules_per_jit]->add(cache_path + obj_name))
  			{
  				ppu_log.error("LLVM: Failed to load module %s", obj_name);
-@@ -6050,9 +6103,19 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
+@@ -6050,14 +6176,27 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
  		pb.registerLoopAnalyses(lam);
  		pb.crossRegisterProxies(lam, fam, cgam, mam);
  
@@ -2468,6 +2548,140 @@ index 6794294f5..815fe51ff 100644
  
  		u32 guest_code_size = 0;
  		u32 min_addr = umax;
+ 		u32 max_addr = 0;
+ 		u32 num_func = 0;
++#ifdef __ORBIS__
++		std::vector<llvm::Function*> ps4_live_funcs;
++#endif
+ 
+ 		// Translate functions
+ 		// Start with the lowest bound of the module, function list is sorted
+@@ -6084,6 +6223,14 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
+ 				// Translate
+ 				if ([[maybe_unused]] const auto func = translator.Translate(mod_func))
+ 				{
++#ifdef __ORBIS__
++					if (ps4_ppu_live_on())
++					{
++						// LLVM's passes run once the dead stores are out (below)
++						ps4_live_funcs.push_back(func);
++						continue;
++					}
++#endif
+ #ifdef ARCH_X64 // TODO
+ 					// Run optimization passes
+ 					fpm.run(*func, fam);
+@@ -6097,6 +6244,26 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
+ 			}
+ 		}
+ 
++#ifdef __ORBIS__
++		if (ps4_ppu_live_on())
++		{
++			// "ppu-live": with every block of the part translated, the stores to ppu_thread that no block reads again go
++			const ps4_ppu_live::result live = ps4_ppu_live::run(*_module, llvm::cast<llvm::StructType>(translator.GetContextType()), ps4_ppu_live_poison());
++
++			s_ps4_live_blocks += live.functions;
++			s_ps4_live_opaque += live.opaque;
++			s_ps4_live_stores += live.stores;
++			s_ps4_live_dead += live.dead;
++			s_ps4_live_dead_gpr += live.dead_gpr;
++			s_ps4_live_dead_cr += live.dead_cr;
++
++			for (llvm::Function* func : ps4_live_funcs)
++			{
++				fpm.run(*func, fam);
++			}
++		}
++#endif
++
+ 		// Run this only in one module for all functions compiled
+ 		if (module_part.jit_bounds)
+ 		{
+diff --git a/rpcs3/Emu/Cell/PPUTranslator.cpp b/rpcs3/Emu/Cell/PPUTranslator.cpp
+index b3fa92ed3..68570c259 100644
+--- a/rpcs3/Emu/Cell/PPUTranslator.cpp
++++ b/rpcs3/Emu/Cell/PPUTranslator.cpp
+@@ -182,6 +182,11 @@ Type* PPUTranslator::GetContextType()
+ u32 ppu_get_far_jump(u32 pc);
+ bool ppu_test_address_may_be_mmio(std::span<const be_t<u32>> insts);
+ 
++#ifdef __ORBIS__
++bool ps4_ppu_thin_checks();  // PPUThread.cpp
++bool ps4_ppu_vmaddfp_fast();
++#endif
++
+ Function* PPUTranslator::Translate(const ppu_function& info)
+ {
+ 	// Instruction address is (m_addr + base)
+@@ -200,10 +205,47 @@ Function* PPUTranslator::Translate(const ppu_function& info)
+ 	// Don't emit check in small blocks without terminator
+ 	bool need_check = info.size >= 16;
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3, "ppu-thin-checks"): the state check at a block's head is two of its ~15 instructions. It is there
++	// so that a thread asked to stop gets to ppu_check within a bounded time, and for that every cycle of control
++	// flow needs one check, not every block: a block all of whose exits are direct jumps to a higher address can
++	// do without (a cycle must pass a jump back, an indirect jump - blr, bctr - or a return to the gateway).
++	const bool ps4_thin = ps4_ppu_thin_checks();
++
++	if (ps4_thin)
++	{
++		need_check = false;
++	}
++
++	const u32 ps4_caddr = m_info.segs[0].addr;
++	const u32 ps4_cend = ps4_caddr + m_info.segs[0].size - 1;
++#endif
++
+ 	for (u64 addr = m_addr; addr < m_addr + info.size; addr += 4)
+ 	{
+ 		const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(addr + base)));
+ 
++#ifdef __ORBIS__
++		if (ps4_thin)
++		{
++			const auto itype = g_ppu_itype.decode(op);
++
++			if (itype == ppu_itype::B || itype == ppu_itype::BC)
++			{
++				const ppu_opcode_t code{op};
++				const u64 target = (code.aa ? 0 : addr) + (itype == ppu_itype::B ? +code.bt24 : +code.bt14);
++
++				// Forward, inside this module's code (anything else is reached through the function table)
++				if (code.aa || target <= addr || target + base < ps4_caddr || target + base > ps4_cend)
++				{
++					need_check = true;
++				}
++
++				continue;
++			}
++		}
++#endif
++
+ 		switch (g_ppu_itype.decode(op))
+ 		{
+ 		case ppu_itype::UNK:
+@@ -1331,6 +1373,19 @@ void PPUTranslator::VMADDFP(ppu_opcode_t op)
+ 		return;
+ 	}
+ 
++#ifdef __ORBIS__
++	// PS4 (rpcs3, "ppu-vmaddfp-fast"): the Jaguar has no FMA, and the exact path below is 256-bit doubles there -
++	// 19 micro-operations with the denormal fix-up against 8 for a multiply and an add (llvm-mca, btver2). With
++	// Use Accurate DFMA off (the port's default since v01.28) the scalar fmadd family is a multiply and an add
++	// already, and so is the SPU's FMA (v01.46): the same for this one. Not for vnmsubfp: Newton-Raphson steps
++	// take their residual from it and need it exact (the SPU's FNMS, v01.47).
++	if (!g_cfg.core.use_accurate_dfma && ps4_ppu_vmaddfp_fast())
++	{
++		set_vr(op.vd, vec_handle_result(a * c + b));
++		return;
++	}
++#endif
++
+ 	// Emulated FMA via double precision (caution: out-of-lane algorithm)
+ 	const auto xa = fpcast<f64[4]>(a);
+ 	const auto xb = fpcast<f64[4]>(b);
 diff --git a/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp b/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
 index e694d44e7..7275bd0c6 100644
 --- a/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
@@ -8203,6 +8417,705 @@ index e65fa1043..8d0cb1a3b 100644
  	}
  
  	return CELL_OK;
+diff --git a/rpcs3/Emu/Cell/ps4_ppu_live.h b/rpcs3/Emu/Cell/ps4_ppu_live.h
+new file mode 100644
+index 000000000..a5bdcf4b3
+--- /dev/null
++++ b/rpcs3/Emu/Cell/ps4_ppu_live.h
+@@ -0,0 +1,693 @@
++#pragma once
++
++// PS4 (rpcs3): stores of guest registers and flags to ppu_thread that nothing can read again.
++//
++// The PPU translator makes one LLVM function per basic block (5 guest instructions on average) and every
++// block writes each register and each condition bit it changed back to ppu_thread before it jumps on. In
++// Tekken 6's executable 30% of the instructions a block runs are those stores, and nearly half of the
++// condition bits and a fifth of the registers written are overwritten by the blocks that follow before
++// anything looks at them (docs: ppc-ideas-assessment.md).
++//
++// This pass runs over one compiled part (one LLVM module) after all its blocks are translated and before
++// LLVM's own passes. It works on what the translator emitted, so there is no second model of the PowerPC
++// instruction set: a load from ppu_thread is a read, a store is a write, a tail call to another block of
++// the part carries that block's needs back, and everything else that could look at ppu_thread - a helper
++// call, an indirect jump, a block of another part, a return to the gateway - keeps every slot alive.
++//
++// Two things the gateway does are part of the model:
++// - the state check at a block's head: its cold path calls ppu_check and returns; ppu_thread::exec_task
++//   enters the block again from its start. Nothing is read there but what the block itself reads, so that
++//   path adds nothing.
++// - r0, r1 and r2 travel in host registers from block to block and are loaded from ppu_thread only when
++//   the gateway enters a block. Their copies in ppu_thread are needed wherever the block (or one it hands
++//   the register on to) still uses the value it was given: a use of the argument counts as a read.
++
++#include <llvm/ADT/StringExtras.h>
++#include <llvm/IR/Module.h>
++#include <llvm/IR/Function.h>
++#include <llvm/IR/Instructions.h>
++#include <llvm/IR/IntrinsicInst.h>
++#include <llvm/IR/DataLayout.h>
++#include <llvm/IR/Constants.h>
++#include <llvm/IR/CFG.h>
++#include <llvm/IR/ValueHandle.h>
++#include <llvm/Analysis/ValueTracking.h>
++#include <llvm/Transforms/Utils/Local.h>
++
++#include <bitset>
++#include <cstdint>
++#include <deque>
++#include <unordered_map>
++#include <vector>
++
++namespace ps4_ppu_live
++{
++	// context_t as PPUTranslator builds it (PPUTranslator.h, m_locals): 0 padding, 1 state, 2 padding, 3.. gpr[32],
++	// 35.. fpr[32], 67.. vr[32], 99.. cr[32] (a byte per bit), 131.. fpscr bits[32], 163 lr, 164 ctr, 165 vrsave,
++	// 166 cia, 167 so, 168 ov, 169 ca, 170 cnt, 171 nj, 172 padding, 173 sat, 174 jm_mask
++	constexpr unsigned c_slots = 175;
++	constexpr unsigned c_first = 3;   // gpr[0]
++	constexpr unsigned c_cia = 166;   // read by the gateway and by C++ only: its stores always stay
++	constexpr unsigned c_pad = 172;
++
++	using mask_t = std::bitset<192>;
++
++	struct result
++	{
++		std::uint64_t functions = 0; // translated blocks seen
++		std::uint64_t opaque = 0;    // blocks left alone: ppu_thread used in a way not understood
++		std::uint64_t stores = 0;    // stores of whole slots
++		std::uint64_t dead = 0;      // of them removed (or poisoned)
++		std::uint64_t dead_gpr = 0, dead_cr = 0, dead_fp = 0, dead_other = 0;
++		std::uint64_t stores_gpr = 0, stores_cr = 0;
++	};
++
++	struct event
++	{
++		enum kind_t : std::uint8_t { read, write, block_call, barrier };
++
++		kind_t kind = barrier;
++		bool deletable = false;        // write: a plain store of whole slots that may go if none of them is alive
++		std::uint32_t callee = 0;      // block_call: the block jumped to
++		mask_t mask;                   // read: slots read; write: slots overwritten whole
++		llvm::StoreInst* store = nullptr;
++	};
++
++	struct block
++	{
++		enum end_t : std::uint8_t { fall, ret_all, ret_check };
++
++		std::vector<event> events;        // in program order
++		std::vector<std::uint32_t> succ;  // successors inside the function
++		end_t end = fall;
++		mask_t in;
++	};
++
++	struct func
++	{
++		llvm::Function* f = nullptr;
++		std::vector<block> blocks;
++		std::vector<std::uint32_t> callers;
++		mask_t arg_use;  // r0 - r2: the value handed in is used by the block itself
++		mask_t live_in;
++		bool opaque = false;
++		bool queued = false;
++	};
++
++	inline bool is_block_function(const llvm::Function& f)
++	{
++		return !f.isDeclaration() && f.getCallingConv() == llvm::CallingConv::GHC && f.arg_size() == 7 && f.getName().starts_with("__0x");
++	}
++
++	// 1: ptr is thread + off; 0: nothing to do with ppu_thread; -1: derived from it in a way not understood
++	inline int ctx_offset(const llvm::DataLayout& dl, const llvm::Value* ptr, const llvm::Value* thread, std::int64_t& off)
++	{
++		if (!ptr->getType()->isPointerTy())
++		{
++			return 0;
++		}
++
++		llvm::APInt ap(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
++		const llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, ap, true);
++
++		if (base == thread)
++		{
++			off = ap.getSExtValue();
++			return 1;
++		}
++
++		return llvm::getUnderlyingObject(base) == thread ? -1 : 0;
++	}
++
++	struct range_info
++	{
++		mask_t touched; // tracked slots the bytes reach
++		mask_t whole;   // of them, covered completely
++		bool outside = false; // bytes that are no tracked slot (state, padding) or beyond the struct
++	};
++
++	inline range_info slots_of(const llvm::DataLayout& dl, llvm::StructType* st, const llvm::StructLayout& sl, std::int64_t off, std::uint64_t size)
++	{
++		range_info r;
++
++		if (off < 0 || size == 0 || static_cast<std::uint64_t>(off) + size > sl.getSizeInBytes())
++		{
++			r.outside = true;
++			return r;
++		}
++
++		const std::uint64_t begin = static_cast<std::uint64_t>(off);
++		const std::uint64_t end = begin + size;
++
++		for (unsigned i = sl.getElementContainingOffset(begin); i < st->getNumElements(); i++)
++		{
++			const std::uint64_t eo = sl.getElementOffset(i);
++
++			if (eo >= end)
++			{
++				break;
++			}
++
++			const std::uint64_t es = dl.getTypeStoreSize(st->getElementType(i)).getFixedValue();
++
++			if (eo + es <= begin)
++			{
++				continue; // alignment gap before the access
++			}
++
++			if (i < c_first || i == c_pad)
++			{
++				r.outside = true;
++				continue;
++			}
++
++			r.touched.set(i);
++
++			if (begin <= eo && end >= eo + es)
++			{
++				r.whole.set(i);
++			}
++		}
++
++		return r;
++	}
++
++	// A tail call to another translated block of this module: "call ghccc @__0x...(exec, thread, seg0, base, r0, r1, r2); ret void"
++	inline const llvm::Function* block_call_target(const llvm::CallBase& cb, const llvm::Value* thread)
++	{
++		const llvm::Function* callee = cb.getCalledFunction();
++
++		if (!callee || !is_block_function(*callee) || cb.getCallingConv() != llvm::CallingConv::GHC || cb.arg_size() != 7 || cb.getArgOperand(1) != thread)
++		{
++			return nullptr;
++		}
++
++		const llvm::Instruction* next = cb.getNextNode();
++		return next && llvm::isa<llvm::ReturnInst>(next) ? callee : nullptr;
++	}
++
++	inline mask_t all_slots()
++	{
++		mask_t m;
++
++		for (unsigned i = c_first; i < c_slots; i++)
++		{
++			if (i != c_pad)
++			{
++				m.set(i);
++			}
++		}
++
++		return m;
++	}
++
++	inline void scan(func& fn, const std::unordered_map<const llvm::Function*, std::uint32_t>& index, llvm::StructType* st, const llvm::StructLayout& sl, result& res)
++	{
++		llvm::Function& f = *fn.f;
++		const llvm::DataLayout& dl = f.getParent()->getDataLayout();
++		const llvm::Value* thread = f.getArg(1);
++
++		std::unordered_map<const llvm::BasicBlock*, std::uint32_t> bb_index;
++
++		for (llvm::BasicBlock& bb : f)
++		{
++			bb_index.emplace(&bb, static_cast<std::uint32_t>(bb_index.size()));
++		}
++
++		fn.blocks.resize(bb_index.size());
++
++		const llvm::BasicBlock* entry = &f.getEntryBlock();
++		std::uint32_t bi = 0;
++
++		for (llvm::BasicBlock& bb : f)
++		{
++			block& b = fn.blocks[bi++];
++			bool last_was_block_call = false;
++
++			for (llvm::Instruction& inst : bb)
++			{
++				const bool was_block_call = last_was_block_call;
++				last_was_block_call = false;
++				std::int64_t off = 0;
++
++				if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst))
++				{
++					const int k = ctx_offset(dl, load->getPointerOperand(), thread, off);
++
++					if (k < 0)
++					{
++						fn.opaque = true;
++					}
++					else if (k > 0)
++					{
++						const range_info r = slots_of(dl, st, sl, off, dl.getTypeStoreSize(load->getType()).getFixedValue());
++
++						if (r.touched.any())
++						{
++							event e;
++							e.kind = event::read;
++							e.mask = r.touched;
++							b.events.push_back(e);
++						}
++					}
++
++					continue;
++				}
++
++				if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
++				{
++					std::int64_t voff = 0;
++
++					if (ctx_offset(dl, store->getValueOperand(), thread, voff) != 0)
++					{
++						fn.opaque = true; // the address of a slot is written somewhere
++					}
++
++					const int k = ctx_offset(dl, store->getPointerOperand(), thread, off);
++
++					if (k < 0)
++					{
++						fn.opaque = true;
++					}
++					else if (k > 0)
++					{
++						const range_info r = slots_of(dl, st, sl, off, dl.getTypeStoreSize(store->getValueOperand()->getType()).getFixedValue());
++
++						if (r.whole.any())
++						{
++							event e;
++							e.kind = event::write;
++							e.mask = r.whole;
++							e.store = store;
++							e.deletable = !store->isVolatile() && !store->isAtomic() && !r.outside && r.touched == r.whole && !r.whole.test(c_cia);
++							b.events.push_back(e);
++
++							res.stores++;
++							const unsigned first = sl.getElementContainingOffset(static_cast<std::uint64_t>(off));
++							res.stores_gpr += first < 35;
++							res.stores_cr += first >= 99 && first < 131;
++						}
++					}
++
++					continue;
++				}
++
++				if (llvm::isa<llvm::GetElementPtrInst>(inst))
++				{
++					continue; // judged where it is used
++				}
++
++				if (llvm::isa<llvm::AtomicRMWInst>(inst) || llvm::isa<llvm::AtomicCmpXchgInst>(inst))
++				{
++					const llvm::Value* ptr = llvm::isa<llvm::AtomicRMWInst>(inst) ? llvm::cast<llvm::AtomicRMWInst>(inst).getPointerOperand() : llvm::cast<llvm::AtomicCmpXchgInst>(inst).getPointerOperand();
++					const int k = ctx_offset(dl, ptr, thread, off);
++
++					if (k < 0 || (k > 0 && slots_of(dl, st, sl, off, 4).touched.any()))
++					{
++						fn.opaque = true; // only the state word is expected here
++					}
++
++					continue;
++				}
++
++				if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst))
++				{
++					const llvm::Function* callee = cb->getCalledFunction();
++
++					if (callee && callee->isIntrinsic() && cb->doesNotAccessMemory())
++					{
++						continue; // bswap, ctlz, sqrt, vector intrinsics...
++					}
++
++					if (const llvm::Function* target = block_call_target(*cb, thread))
++					{
++						event e;
++						e.kind = event::block_call;
++						e.callee = index.at(target);
++						b.events.push_back(e);
++						last_was_block_call = true;
++						continue;
++					}
++
++					// The state check at the block's head: "atomicrmw or state; call __check(thread, addr); ret" reached from the entry block only
++					if (callee && callee->getName() == "__check" && &bb != entry && bb.getSinglePredecessor() == entry && b.events.empty() && fn.blocks[0].events.empty() &&
++						cb->getNextNode() && llvm::isa<llvm::ReturnInst>(cb->getNextNode()))
++					{
++						b.end = block::ret_check;
++						continue;
++					}
++
++					// A state check elsewhere in the function (the check of a block that was joined into a region): __check
++					// returns to the dispatcher, which enters the function of the block at that address - the same as a jump to it
++					if (callee && callee->getName() == "__check" && cb->arg_size() == 2 && cb->getNextNode() && llvm::isa<llvm::ReturnInst>(cb->getNextNode()))
++					{
++						if (const auto* addr = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(1)))
++						{
++							const llvm::Function* own = f.getParent()->getFunction("__0x" + llvm::utohexstr(addr->getZExtValue(), true));
++
++							if (own && is_block_function(*own) && index.count(own))
++							{
++								event e;
++								e.kind = event::block_call;
++								e.callee = index.at(own);
++								b.events.push_back(e);
++								last_was_block_call = true;
++								continue;
++							}
++						}
++					}
++
++					event e;
++					e.kind = event::barrier;
++					b.events.push_back(e);
++					continue;
++				}
++
++				if (llvm::isa<llvm::ReturnInst>(inst))
++				{
++					if (b.end != block::ret_check)
++					{
++						b.end = block::ret_all;
++
++						if (!was_block_call)
++						{
++							// back to the gateway (after a helper call, a system call...): everything must be in ppu_thread
++							event e;
++							e.kind = event::barrier;
++							b.events.push_back(e);
++						}
++					}
++
++					continue;
++				}
++
++				if (inst.isTerminator())
++				{
++					for (const llvm::BasicBlock* s : llvm::successors(&bb))
++					{
++						b.succ.push_back(bb_index.at(s));
++					}
++
++					if (b.succ.empty())
++					{
++						// unreachable and the like
++						b.end = block::ret_all;
++						event e;
++						e.kind = event::barrier;
++						b.events.push_back(e);
++					}
++
++					continue;
++				}
++
++				// Anything else must not touch a pointer into ppu_thread
++				for (const llvm::Use& op : inst.operands())
++				{
++					std::int64_t o = 0;
++
++					if (ctx_offset(dl, op.get(), thread, o) != 0)
++					{
++						fn.opaque = true;
++					}
++				}
++			}
++		}
++
++		// r0, r1, r2 as handed in: any use but handing them on in the same place to another block
++		for (unsigned k = 0; k < 3; k++)
++		{
++			for (const llvm::Use& u : f.getArg(4 + k)->uses())
++			{
++				const auto* cb = llvm::dyn_cast<llvm::CallBase>(u.getUser());
++
++				if (cb && cb->isArgOperand(&u) && cb->getArgOperandNo(&u) == 4 + k && block_call_target(*cb, thread))
++				{
++					continue;
++				}
++
++				fn.arg_use.set(c_first + k);
++			}
++		}
++	}
++
++	inline mask_t flow(const std::vector<func>& fs, const block& b, mask_t live, std::vector<llvm::StoreInst*>* dead)
++	{
++		static const mask_t s_all = all_slots();
++
++		for (auto it = b.events.rbegin(); it != b.events.rend(); ++it)
++		{
++			switch (it->kind)
++			{
++			case event::read:
++			{
++				live |= it->mask;
++				break;
++			}
++			case event::write:
++			{
++				if (dead && it->deletable && (live & it->mask).none())
++				{
++					dead->push_back(it->store);
++				}
++
++				live &= ~it->mask;
++				break;
++			}
++			case event::block_call:
++			{
++				live = fs[it->callee].live_in;
++				break;
++			}
++			case event::barrier:
++			{
++				live = s_all;
++				break;
++			}
++			}
++		}
++
++		return live;
++	}
++
++	// Liveness inside one function with the callees' needs as they stand; true if the function's own need changed
++	inline bool solve(std::vector<func>& fs, func& fn, std::vector<llvm::StoreInst*>* dead)
++	{
++		static const mask_t s_all = all_slots();
++
++		if (fn.opaque)
++		{
++			const bool changed = fn.live_in != s_all;
++			fn.live_in = s_all;
++			return changed;
++		}
++
++		for (bool again = true; again;)
++		{
++			again = false;
++
++			for (std::size_t i = fn.blocks.size(); i-- > 0;)
++			{
++				block& b = fn.blocks[i];
++				mask_t in;
++
++				if (b.end != block::ret_check)
++				{
++					mask_t out;
++
++					for (std::uint32_t s : b.succ)
++					{
++						out |= fn.blocks[s].in;
++					}
++
++					in = flow(fs, b, out, nullptr);
++				}
++
++				if (in != b.in)
++				{
++					b.in = in;
++					again = true;
++				}
++			}
++		}
++
++		if (dead)
++		{
++			for (block& b : fn.blocks)
++			{
++				if (b.end == block::ret_check)
++				{
++					continue;
++				}
++
++				mask_t out;
++
++				for (std::uint32_t s : b.succ)
++				{
++					out |= fn.blocks[s].in;
++				}
++
++				flow(fs, b, out, dead);
++			}
++		}
++
++		const mask_t live_in = fn.blocks.empty() ? s_all : (fn.blocks[0].in | fn.arg_use);
++		const bool changed = live_in != fn.live_in;
++		fn.live_in = live_in;
++		return changed;
++	}
++
++	// A value no code should ever see: for the test mode that leaves the dead stores in and writes rubbish with them
++	inline llvm::Value* poison_of(llvm::StoreInst* store)
++	{
++		llvm::Value* val = store->getValueOperand();
++		llvm::Type* type = val->getType();
++
++		if (type->isIntegerTy(1))
++		{
++			// a flag bit: the opposite one
++			return llvm::BinaryOperator::CreateNot(val, "", store->getIterator());
++		}
++
++		const unsigned bits = static_cast<unsigned>(type->getPrimitiveSizeInBits().getFixedValue());
++
++		if (!bits)
++		{
++			return nullptr;
++		}
++
++		llvm::Constant* pattern = llvm::ConstantInt::get(type->getContext(), llvm::APInt::getSplat(bits, llvm::APInt(8, 0xDE)));
++		return type->isIntegerTy() ? pattern : llvm::ConstantExpr::getBitCast(pattern, type);
++	}
++
++	// Runs over all translated blocks of the module. poison: test mode (see poison_of)
++#ifdef PS4_PPU_LIVE_TEST
++	inline bool (*test_filter)(const llvm::StoreInst* store, unsigned slot) = nullptr;
++#endif
++
++	inline result run(llvm::Module& m, llvm::StructType* thread_type, bool poison = false)
++	{
++		result res;
++
++		if (!thread_type || thread_type->getNumElements() != c_slots)
++		{
++			return res;
++		}
++
++		const llvm::DataLayout& dl = m.getDataLayout();
++		const llvm::StructLayout& sl = *dl.getStructLayout(thread_type);
++
++		std::vector<func> fs;
++		std::unordered_map<const llvm::Function*, std::uint32_t> index;
++
++		for (llvm::Function& f : m)
++		{
++			if (is_block_function(f))
++			{
++				index.emplace(&f, static_cast<std::uint32_t>(fs.size()));
++				fs.emplace_back().f = &f;
++			}
++		}
++
++		for (func& fn : fs)
++		{
++			scan(fn, index, thread_type, sl, res);
++		}
++
++		for (std::uint32_t i = 0; i < fs.size(); i++)
++		{
++			for (const block& b : fs[i].blocks)
++			{
++				for (const event& e : b.events)
++				{
++					if (e.kind == event::block_call)
++					{
++						fs[e.callee].callers.push_back(i);
++					}
++				}
++			}
++		}
++
++		// Needs flow from a block back to the blocks that jump to it: the last blocks first
++		std::deque<std::uint32_t> work;
++
++		for (std::uint32_t i = static_cast<std::uint32_t>(fs.size()); i-- > 0;)
++		{
++			work.push_back(i);
++			fs[i].queued = true;
++		}
++
++		while (!work.empty())
++		{
++			const std::uint32_t i = work.front();
++			work.pop_front();
++			fs[i].queued = false;
++
++			if (solve(fs, fs[i], nullptr))
++			{
++				for (std::uint32_t c : fs[i].callers)
++				{
++					if (!fs[c].queued)
++					{
++						fs[c].queued = true;
++						work.push_back(c);
++					}
++				}
++			}
++		}
++
++		std::vector<llvm::StoreInst*> dead;
++
++		for (func& fn : fs)
++		{
++			res.functions++;
++
++			if (fn.opaque)
++			{
++				res.opaque++;
++				continue;
++			}
++
++			solve(fs, fn, &dead);
++		}
++
++		llvm::SmallVector<llvm::WeakTrackingVH, 16> operands;
++
++		for (llvm::StoreInst* store : dead)
++		{
++			std::int64_t off = 0;
++			ctx_offset(dl, store->getPointerOperand(), store->getFunction()->getArg(1), off);
++			const unsigned slot = sl.getElementContainingOffset(static_cast<std::uint64_t>(off));
++
++#ifdef PS4_PPU_LIVE_TEST
++			if (test_filter && !test_filter(store, slot))
++			{
++				continue; // (host tool only) this one stays as it is
++			}
++#endif
++
++			res.dead++;
++			res.dead_gpr += slot < 35;
++			res.dead_fp += slot >= 35 && slot < 99;
++			res.dead_cr += slot >= 99 && slot < 131;
++			res.dead_other += slot >= 131;
++
++			if (poison)
++			{
++				if (llvm::Value* p = poison_of(store))
++				{
++					store->setOperand(0, p);
++				}
++
++				continue;
++			}
++
++			operands.emplace_back(store->getValueOperand());
++			operands.emplace_back(store->getPointerOperand());
++			store->eraseFromParent();
++		}
++
++		// What only the removed stores used: the flag compares, the copy of XER.SO, the slot addresses
++		llvm::RecursivelyDeleteTriviallyDeadInstructionsPermissive(operands);
++		return res;
++	}
++}
 diff --git a/rpcs3/Emu/Io/PadHandler.cpp b/rpcs3/Emu/Io/PadHandler.cpp
 index a711d628e..b8e495d0a 100644
 --- a/rpcs3/Emu/Io/PadHandler.cpp

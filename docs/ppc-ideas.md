@@ -163,3 +163,35 @@ on record.
 - More LLVM passes on PPU blocks: `ppu-o2` showed there is nothing left inside a block.
 - A quick tier for the PPU: it would shorten first starts only.
 - Counting on AVX for the SPU: the 256-bit paths are rightly off for `btver2`.
+
+## v03.07 (2026-12-02): step 1 is in the main line
+
+`ppu-live`, `ppu-thin-checks` and `ppu-vmaddfp-fast` - the two commits 33cbed456 and 089f785e6 of the side branch
+`ppu-live` (`~/rpcs3-ppu/src/rpcs3`), cherry-picked onto the main line as bacd2c9a0 and 43bffbcf7. Nothing else of
+that branch: not the loops and whole regions (no gain on the console), not `spu-check-lanes`, `spu-insert-blend`
+(no measurable gain), the IR dump switches or the hook changes. `ps4_ppu_live.h` and `PPUTranslator.cpp` are
+byte for byte the branch tip's, and the branch's later commits change nothing of step 1 in `PPUThread.cpp`, so
+this is the code the Pro ran.
+
+- **Why now:** Alice: Madness Returns on the base PS4 (v03.06), sampled in gameplay for 60 s: 13-14 frames/s, the
+  PPU main thread 76-79% busy with 75% of its samples in translated PPU code (flat: the busiest function 3.5%),
+  the render thread, the RSX thread and the five SPU threads all waiting part of the time. The frame is bound by
+  that thread's translated code - the first scene on record where step 1 can show in the frame rate.
+- **What was measured before (Pro, test builds of the branch, 2026-11-30):** Tekken 6, PPU main thread CPU time a
+  frame 11.6 ms in the fight against 13.2 with all three off (-12 to -15%), the test mode (`ppu-live-poison.txt`)
+  passed in menus and fight; GTA IV: picture the same, frame rate the same (that game is bound by SPU threads).
+  **In Alice it is not measured**: expect 13 -> at most 15 frames/s.
+- **Every game compiles its PPU modules once more**: the cache name of a compiled part is now `v8-kup07-...`
+  (1 live + 2 thin checks + 4 vmaddfp; `v8-kusa` with all three off, as before). For Alice that was about 20
+  minutes on the base PS4. The Pro's `v8-kup07` objects of Tekken 6 and GTA IV from the test builds have the same
+  names and are used as they are.
+- **Switch files** in `/data/rpcs3`, read once at the start, each changing the cache name: `no-ppu-live.txt`,
+  `no-ppu-thin-checks.txt`, `no-ppu-vmaddfp-fast.txt` (all three = the code of v03.06, its caches used again);
+  `ppu-live-poison.txt` = the test mode (the stores the pass calls dead stay and write rubbish: a game that runs
+  with it never reads them). One line in the trace after a compile: `ppu live: ... blocks compiled so far ...`.
+- `ppu-vmaddfp-fast` is a change of results, not only of speed: vmaddfp becomes a single-precision multiply and
+  an add when Use Accurate DFMA is off (the default here), as the scalar fmadd family and the SPU's FMA already
+  are; vnmsubfp stays exact.
+- Built the shipping way. The build log names `ppu_initialize`, `PPUTranslator::Translate`, `PPUTranslator::VMADDFP`
+  and static initialisers of `PPUThread.cpp` without a profile: code that runs while a game's modules compile,
+  not while it plays. **Not run on a console in this build** - packaged and uploaded only.
