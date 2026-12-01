@@ -941,6 +941,80 @@ ps4_reserve(uint64_t addr, uint64_t size)
    return sceKernelReserveVirtualRange(&a, size, PS4_MAP_FIXED, 0) == 0 && a == (void *)(uintptr_t)addr;
 }
 
+/* The tessellation factor ring (ps4-kit's Mesa patch 0034, vig8-ps4 v00.03). On the PS4 the system
+ * programs VGT_TF_MEMORY_BASE, VGT_TF_RING_SIZE and VGT_HS_OFFCHIP_PARAM: an app's writes to them
+ * (RADV's preamble) are ignored. The factor ring is at a fixed address - the one libSceGnmDriver's
+ * sceGnmGetTheTessellationFactorRingBufferBaseAddress returns, 0xFF0000000 - where the app maps
+ * memory of its own: the hull shaders write the tess factors there and the tessellator reads them.
+ * Without it the first tessellated draw ends the app ("GPU Protection fault ... Unmapped page
+ * access, addr(VA): 0x0000000ff0000000"). 256 KiB: VGT_TF_RING_SIZE counts 16 bits of dwords.
+ * rpcs3: mapped when RADV first asks for it (a queue that needs tessellation rings) rather than
+ * with the device as in ps4-kit - RPCS3's renderer never tessellates, so nothing is mapped. */
+#define PS4_TF_RING_VA 0xff0000000ull
+#define PS4_TF_RING_SIZE 0x40000ull
+static uint64_t ps4_tf_ring_va;
+static bool ps4_tf_ring_tried;
+
+static void
+ps4_map_tess_factor_ring(void)
+{
+   if (ps4_tf_ring_tried)
+      return;
+   ps4_tf_ring_tried = true;
+   struct ps4_vq_info vq;
+   memset(&vq, 0, sizeof(vq));
+   /* flags 1 = find next: the first mapping at or after the ring's address */
+   if (!sceKernelVirtualQuery((void *)(uintptr_t)PS4_TF_RING_VA, 1, &vq, sizeof(vq)) &&
+       (uint64_t)(uintptr_t)vq.start < PS4_TF_RING_VA + PS4_TF_RING_SIZE &&
+       (uint64_t)(uintptr_t)vq.end > PS4_TF_RING_VA) {
+      ps4_log("radv/ps4: tessellation factor ring: %p..%p already mapped ('%.32s'), not mapped\n",
+              vq.start, vq.end, vq.name);
+      return;
+   }
+   off_t phys;
+   int r = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), PS4_TF_RING_SIZE,
+                                         0x10000, PS4_WC_GARLIC, &phys);
+   if (r) {
+      ps4_log("radv/ps4: tessellation factor ring: no direct memory (%#x)\n", r);
+      return;
+   }
+   void *addr = (void *)(uintptr_t)PS4_TF_RING_VA;
+   r = sceKernelMapDirectMemory(&addr, PS4_TF_RING_SIZE, PS4_PROT_CPU_RW | PS4_PROT_GPU_RW,
+                                PS4_MAP_FIXED, phys, 0x10000);
+   if (r) {
+      /* the way the SDK's samples map it: the address as a hint */
+      ps4_log("radv/ps4: tessellation factor ring: fixed mapping refused (%#x), trying the hint\n", r);
+      addr = (void *)(uintptr_t)PS4_TF_RING_VA;
+      r = sceKernelMapDirectMemory(&addr, PS4_TF_RING_SIZE, PS4_PROT_CPU_RW | PS4_PROT_GPU_RW, 0, phys,
+                                   0x10000);
+   }
+   if (r || addr != (void *)(uintptr_t)PS4_TF_RING_VA) {
+      ps4_log("radv/ps4: tessellation factor ring: mapping at %#llx failed (%#x, %p)\n",
+              PS4_TF_RING_VA, r, addr);
+      if (!r)
+         sceKernelMunmap(addr, PS4_TF_RING_SIZE);
+      sceKernelReleaseDirectMemory(phys, PS4_TF_RING_SIZE);
+      return;
+   }
+   memset(addr, 0, PS4_TF_RING_SIZE);
+   ps4_tf_ring_va = PS4_TF_RING_VA;
+   ps4_log("radv/ps4: tessellation factor ring mapped at %#llx (%llu KiB, the system's fixed address)\n",
+           PS4_TF_RING_VA, PS4_TF_RING_SIZE >> 10);
+}
+
+/* radv_queue.c: false if it could not be mapped (then RADV's own buffer, as on Linux) */
+bool ac_ps4_tess_factor_ring(uint64_t *va, uint32_t *size);
+bool
+ac_ps4_tess_factor_ring(uint64_t *va, uint32_t *size)
+{
+   ps4_map_tess_factor_ring();
+   if (!ps4_tf_ring_va)
+      return false;
+   *va = ps4_tf_ring_va;
+   *size = (uint32_t)PS4_TF_RING_SIZE;
+   return true;
+}
+
 /* Something other than our reservation inside [addr, addr + size) of a GPU VA window? (Then a
  * MAP_FIXED would silently replace someone else's memory, and their writes would land in ours.)
  * Logs the first few, returns true if found. */
@@ -1284,6 +1358,23 @@ int
 ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
 {
    return 0;
+}
+
+/* rpcs3 (v03.06, the driver at ps4-kit's level): VK_EXT_map_memory_placed. ps4-kit's layer maps a
+ * buffer's direct memory once more at the application's address (Wine's 32-bit processes need it);
+ * RPCS3 never asks for one, so a placed map fails here as it did before (then the driver returned
+ * NULL for every fixed-address map), and no buffer ever has one to take away. */
+int
+ac_ps4_bo_cpu_map_placed(ac_drm_device *dev, ac_drm_bo bo, void *addr)
+{
+   ps4_log("radv/ps4: placed cpu map of bo %u at %p: not in this build\n", bo.abo->handle, addr);
+   return -ENOMEM;
+}
+
+bool
+ac_ps4_bo_cpu_unmap_placed(ac_drm_device *dev, ac_drm_bo bo, bool reserve)
+{
+   return false;
 }
 
 int
@@ -2136,11 +2227,17 @@ ac_ps4_get_submit_stats(char *out, size_t size)
  * once per mapping); bit 1 (v02.43) = "submit-done-throttle" (sceGnmSubmitDone at most every 12 ms,
  * not after every queue submit) */
 static unsigned ps4_app_opts = 1;
+/* rpcs3 (v03.06): bit 2 = ps4-kit's cheaper pipeline switches (Mesa patches 0028 and 0032 in
+ * radv_cmd_buffer.c: a switch binds, emits and prefetches only the shader stages that change);
+ * clear = all of upstream's work at every switch, to measure them (switch "radv-pipeline-switch"). */
+extern int ac_ps4_full_pipeline_switch;
+
 void ac_ps4_set_options(unsigned opts);
 void
 ac_ps4_set_options(unsigned opts)
 {
    __atomic_store_n(&ps4_app_opts, opts, __ATOMIC_RELAXED);
+   __atomic_store_n(&ac_ps4_full_pipeline_switch, (opts & 4) ? 0 : 1, __ATOMIC_RELAXED);
 }
 
 /* rpcs3 (v02.34): a PS4 Pro in its own mode ("Neo"). v02.33 ran RADV's base-PS4 setup there and the

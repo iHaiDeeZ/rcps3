@@ -21541,10 +21541,10 @@ index 000000000..c920b31a1
 +}
 diff --git a/rpcs3/ps4/ps4_main.cpp b/rpcs3/ps4/ps4_main.cpp
 new file mode 100644
-index 000000000..9aa9b93ee
+index 000000000..212fec10d
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_main.cpp
-@@ -0,0 +1,3738 @@
+@@ -0,0 +1,3739 @@
 +// rpcs3: RPCS3's PS4 frontend.
 +//
 +// No Qt: the emulator's callbacks are set up here (as rpcs3/headless_application.cpp and
@@ -22160,6 +22160,7 @@ index 000000000..9aa9b93ee
 +	{"vk-threaded-record", 16384, "Vulkan commands recorded on a worker thread (RSX Recorder) instead of the RSX thread; read when the device is created (ps4_vulkan.cpp)"},
 +	{"fifo-fast-path", 32768, "RSX FIFO: plain method packets straight from FIFO memory, one tight loop, handlers given the FIFO state they expect (RSXFIFO.cpp)"},
 +	{"submit-no-dma-sync", 65536, "the RSX thread doesn't wait for the offloader (and its previous queue submit) before closing a command buffer; the submit goes behind the offloader's copies anyway (VKGSRender.cpp)"},
++	{"radv-pipeline-switch", 2251799813685248ull, "the Vulkan driver at ps4-kit's level (v03.06): a switch between two pipelines binds, emits and prefetches only the shader stages that change, and keeps the descriptor sets and push constants of the stages that stay (Mesa radv_cmd_buffer.c, ps4-kit patches 0028 and 0032); off = every stage again at every switch, as before"},
 +	{"submit-done-throttle", 131072, "sceGnmSubmitDone at most every 12 ms instead of after every queue submit (ac_ps4_drm.c)"},
 +	{"fifo-reg-table", 262144, "RSX FIFO fast path: one byte per register (handler bit, state signal class) instead of the 128 KiB handler and 64 KiB signal tables (RSXFIFO.cpp)"},
 +	{"fp-memo-fast", 524288, "fragment program memo: the entry used last first, only its instruction slots compared; a new entry made in one pass (RSXThread.cpp)"},
@@ -22208,7 +22209,7 @@ index 000000000..9aa9b93ee
 +	const u64 off = s_ps4_opt_master ? s_ps4_opt_user_off.load() : ~u64{0};
 +	g_ps4_rsx_off = static_cast<u32>(off);
 +	g_ps4_rsx_off2 = static_cast<u32>(off >> 32);
-+	ac_ps4_set_options(((g_ps4_rsx_off & 256) ? 0u : 1u) | ((g_ps4_rsx_off & 131072) ? 0u : 2u));
++	ac_ps4_set_options(((g_ps4_rsx_off & 256) ? 0u : 1u) | ((g_ps4_rsx_off & 131072) ? 0u : 2u) | ((g_ps4_rsx_off2 & (1u << 19)) ? 0u : 4u));
 +}
 +
 +bool ps4_opt_on(u32 bit)

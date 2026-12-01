@@ -2,4 +2,6 @@ Upstream RPCS3 the PS4 patch applies to (cloned by scripts/clone-rpcs3.sh, submo
 url: https://github.com/RPCS3/rpcs3
 base: 304d544bc1b3af4f15400a47b34132ff49b1bc69
 llvm: 21.1.8 release (scripts/build-llvm.sh + scripts/patch-llvm-ps4.py)
-mesa: Crema's tree (DolphinPS4 Mesa 26.0.8 + mesa-ps4.patch), port/mesa/ac_ps4_drm.c
+mesa: 26.0.8 + ps4-kit's 34 PS4 patches (its Mesa branch at 4f1149aa2184, github.com/iHaiDeeZ/ps4-kit gpu/mesa-patches;
+      scripts/sync-mesa-kit.sh) + patches/mesa/*.patch, and port/mesa/ac_ps4_drm.c as the GNM layer (from v03.06;
+      before: Crema's tree, the first 13 of those patches)

@@ -35,6 +35,7 @@ git -C ~/rpcs3-build/src/rpcs3 checkout -b ps4 && git -C ~/rpcs3-build/src/rpcs3
 toolchain/rpcs3-overlay.sh        # libc overlay additions (PS4 ucontext layout, savefpu, elf.h, getpagesizes)
 scripts/build-deps.sh ffmpeg      # FFmpeg for cellVdec/cellAdec/ATRAC
 scripts/build-llvm.sh             # LLVM 21.1.8 libraries (X86) for the recompilers
+scripts/sync-mesa-kit.sh          # the Mesa source at ps4-kit's level (its 34 PS4 patches) + patches/mesa
 scripts/build-mesa.sh setup       # RADV on GNM
 scripts/rebuild-rpcs3.sh          # configure + build (logs in ~/rpcs3-build/logs)
 RPCS3_VERSION=01.00 scripts/package-rpcs3.sh [upload]

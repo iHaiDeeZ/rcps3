@@ -1,0 +1,57 @@
+From d664f1b3496c257def372844cab4b00f90f43c01 Mon Sep 17 00:00:00 2001
+From: ShiroKlein <23220202+iHaiDeeZ@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:11:19 +0300
+Subject: [PATCH] rpcs3: ac_ps4_full_pipeline_switch - the cheaper pipeline
+ switches (c60f4ba, decf02e) behind a run-time switch, set by the app through
+ ac_ps4_set_options, to measure them live
+
+---
+ src/amd/vulkan/radv_cmd_buffer.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 04271d1..2908711 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -3869,6 +3869,11 @@ gfx103_emit_vrs_state(struct radv_cmd_buffer *cmd_buffer)
+  * pre-rasterization stages as one group (on merged-shader chips their registers are combined), and the
+  * fragment shader. A switch between pipelines that share a vertex shader (an emulator's pipelines often
+  * differ only in the fragment shader) then emits only the fragment shader's registers. */
++/* rpcs3: 1 = a pipeline switch does all of upstream's work again (every stage bound, every shader register
++ * emitted, every shader prefetched, descriptors and push constants dirty) - the app's switch
++ * "radv-pipeline-switch" off (ac_ps4_set_options), to measure what the three functions below save. */
++int ac_ps4_full_pipeline_switch = 0;
++
+ static void
+ radv_ps4_kept_shaders(const struct radv_cmd_buffer *cmd_buffer, const struct radv_graphics_pipeline *emitted,
+                       bool *pre_rast_kept, bool *ps_kept)
+@@ -3879,7 +3884,7 @@ radv_ps4_kept_shaders(const struct radv_cmd_buffer *cmd_buffer, const struct rad
+ 
+    *pre_rast_kept = false;
+    *ps_kept = false;
+-   if (!emitted)
++   if (!emitted || ac_ps4_full_pipeline_switch)
+       return;
+ 
+    *ps_kept = (now & fs_bit) == (then & fs_bit) &&
+@@ -3976,6 +3981,8 @@ radv_emit_graphics_shaders(struct radv_cmd_buffer *cmd_buffer, const struct radv
+ static bool
+ radv_ps4_same_graphics_shaders(const struct radv_graphics_pipeline *a, const struct radv_graphics_pipeline *b)
+ {
++   if (ac_ps4_full_pipeline_switch)
++      return false;
+    if (a->active_stages != b->active_stages || a->base.gs_copy_shader != b->base.gs_copy_shader)
+       return false;
+    radv_foreach_stage (s, a->active_stages & RADV_GRAPHICS_STAGE_BITS) {
+@@ -8913,7 +8920,7 @@ radv_bind_rt_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_ray_tracin
+ static bool
+ radv_ps4_rebind_skippable(const struct radv_shader *shader, mesa_shader_stage stage)
+ {
+-   if (shader->info.merged_shader_compiled_separately)
++   if (shader->info.merged_shader_compiled_separately || ac_ps4_full_pipeline_switch)
+       return false;
+    switch (stage) {
+    case MESA_SHADER_VERTEX:
+-- 
+2.53.0
+

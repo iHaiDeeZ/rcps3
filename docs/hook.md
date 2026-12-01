@@ -2372,3 +2372,46 @@ database values on top) is the user's decision, and it wants a look at other gam
 this scene at 21.1-21.6 fps, the installed v03.03 at 21.5-22.4 in the same sessions, and the law's own tuning run
 had shown 20.7-21.0 against 21.8: about 3% of the frame rate, for no output dropouts instead of 3-24 every 10 s.
 The law keeps cellAudio's period from lengthening, so the game's sound threads are asked for every block on time.
+
+## The Vulkan driver at ps4-kit's level (v03.06, 2026-12-01; built and packaged, NOT run on a console)
+
+RPCS3's Mesa copy had stopped at the 13 PS4 patches Crema's tree had when `seed-build-tree.sh` copied it; ps4-kit's
+Mesa branch is the same 13 plus 21 more (a plain fast-forward: `scripts/sync-mesa-kit.sh`, the old state keeps the
+tag `pre-kit-sync`). What the 21 are, for RPCS3:
+
+- **Pipeline switches** (kit patches 0028 and 0032, `radv_cmd_buffer.c`): a switch between two pipelines no longer
+  binds every stage, emits every shader register, prefetches every shader and marks all descriptor sets and push
+  constants dirty - only the stages whose shader changes. The kit's test app measured a switch at +1.9 us of CPU per
+  draw over a plain draw (0.47 us) on a base PS4 before 0032; on the PC bench 0.246 -> 0.068 us for a same-shader
+  switch. RPCS3 switches pipelines for state changes around the same shader pair all the time. Behind the switch
+  **`radv-pipeline-switch`** (bit 51, on; `ac_ps4_set_options` bit 2 -> `ac_ps4_full_pipeline_switch`, this repo's
+  one Mesa patch in `patches/mesa`): off = all of upstream's work at every switch, so `tools/scene_ab.py` can measure
+  it live in one start (`scene_ab.py <ip> main infamous 30 3 "opt radv-pipeline-switch on" "opt radv-pipeline-switch
+  off"`). Expected: a few percent of the RSX thread in scenes it limits (the driver was 12.6% of it), nothing where
+  SPU code limits. **Not measured**: the user wanted the package only.
+- **Wait-only queue submissions** (no command buffers, only waits) wait for their sync points to be submitted
+  instead of exporting a sync file (0029). The GNM layer answers that export with ENOSYS, and RADV then reported the
+  device lost: a real fix for any path of the renderer that submits waits alone.
+- **Opt-in, unused by RPCS3 so far:** `VK_PRIMITIVE_TOPOLOGY_META_QUAD_LIST_PS4` (12: the GPU's own quad lists) and
+  big-endian index types (`(VkIndexType)0x7fc50001/2`: the GPU byte-swaps indices as it fetches them). RPCS3 turns
+  quads into triangle indices and swaps index data on the CPU; using these two is renderer work, not done.
+- **No effect on RPCS3's renderer:** typed vertex fetches aligned to their element size (RPCS3 fetches vertices
+  through buffer views, not vertex input), geometry shader ring sizes and their probe, tessellation (the factor ring
+  at the system's fixed address 0xFF0000000 - the GNM layer here maps it when RADV first asks, never at start),
+  placed memory maps (Wine; stubs here), the Mesa disk cache patches (the disk cache stays off in this build), the
+  flush-after-every-draw diagnostic (`ac_ps4_flush_all_draws`, one test of a global per draw).
+- **The driver's cache identity** now also holds the GPU address window and the vertex fetch rule, and the build id
+  is the Mesa tree's new commit: every game's `cache/vulkan/<title>-<window>.bin` is refused once and written anew
+  (`VKPipelineCompiler.cpp` starts empty when the driver refuses the file) - a first session of driver shader
+  compiles per game, as after any driver change.
+
+Not taken: the kit's GNM layer file. `port/mesa/ac_ps4_drm.c` keeps its own state (video memory sizes, the Pro's
+clock, submit options, the GPU address window fix); from the kit's it got only what the newer driver calls -
+`ac_ps4_tess_factor_ring`, `ac_ps4_bo_cpu_map_placed`/`_unmap_placed`. The kit's larger flight recorder ring (32
+submissions), its shader code capture and its device answers header (`ac_ps4_info.h`, for a PC build that fills the
+disk cache) are not in this layer.
+
+Built the shipping way; the four functions the build log names without a profile (`run_remote_line`, `main`, the
+perf monitor's thread, a callback) have been so in every build that compiled `ps4_main.cpp` since v02.94. The v03.05
+executable with the old driver is kept as `~/rpcs3-build/build/rpcs3-base0305` for a start-by-start comparison
+(`tools/push_exe.py <ip> base0305 rpcs3-base0305`, `tools/ab_twin.py <ip> 2 tekken infamous --exe base0305 main`).
