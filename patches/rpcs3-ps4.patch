@@ -7408,6 +7408,44 @@ index b405788ca..310328ac4 100644
  		lv2_obj::prepare_for_sleep(ppu);
  
  		std::lock_guard lock(queue.mutex);
+diff --git a/rpcs3/Emu/Cell/lv2/sys_net/network_context.cpp b/rpcs3/Emu/Cell/lv2/sys_net/network_context.cpp
+index 37715cb7e..c07c3434c 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_net/network_context.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_net/network_context.cpp
+@@ -322,6 +322,12 @@ void p2p_thread::operator()()
+ 
+ 			wake_threads();
+ 		}
++#ifdef __ORBIS__
++		else if (ret_p2p < 0 && errno == EINTR)
++		{
++			// PS4: the port's own signal interrupted the wait (sys_net_helpers.cpp, convert_error) - poll again
++		}
++#endif
+ 		else if (ret_p2p < 0)
+ 		{
+ 			sys_net.error("[P2P] Error poll on master P2P socket: %d", get_last_error(false));
+diff --git a/rpcs3/Emu/Cell/lv2/sys_net/sys_net_helpers.cpp b/rpcs3/Emu/Cell/lv2/sys_net/sys_net_helpers.cpp
+index 6bc03320c..560163b53 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_net/sys_net_helpers.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_net/sys_net_helpers.cpp
+@@ -57,6 +57,16 @@ sys_net_error convert_error(bool is_blocking, int native_error, [[maybe_unused]]
+ 		// TODO: We don't currently support EFAULT or EINTR
+ 		// ERROR_CASE(EFAULT);
+ 		// ERROR_CASE(EINTR);
++#ifdef __ORBIS__
++	// PS4 (v03.01): the port's perf monitor signals every thread every 5 s (SIGUSR2, port/ps4_sampler.cpp), and a
++	// socket call or poll() it interrupts fails with EINTR - which ended Dark Sector's network thread here
++	// ("Unknown/illegal socket error"). Nothing went wrong: "would block", and the call is made again (a blocking
++	// one goes back to the poll thread, which is how RPCS3 waits on sockets anyway).
++	case EINTR:
++		result = SYS_NET_EWOULDBLOCK;
++		name = "EINTR";
++		break;
++#endif
+ 
+ 		ERROR_CASE(EBADF);
+ 		ERROR_CASE(EACCES);
 diff --git a/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp b/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp
 index e5c556d3b..c990d1f89 100644
 --- a/rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp

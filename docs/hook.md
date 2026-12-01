@@ -2187,3 +2187,32 @@ the wait, the four allocation functions as said, the segments are v02.94's. **No
 read after Dark Sector's next start on it - 208 of its parts were compiled when v02.94 ended, the second
 resolver part was not: the heap figure of the performance lines while the rest compiles (a climb of some hundred
 MiB, not of a gigabyte), and no `heaps full: overflow heap` lines a few milliseconds apart.
+
+## Dark Sector on v03.00: the compile got through, then a network error (2026-12-01)
+
+Two results of the start after v03.00 was installed (boot-trace-prev.log, 04:18 UTC):
+
+- **The compile.** The 7 parts left of v02.94's run compiled in 10 s, with one overflow heap (256 MiB) mapped
+  once - no burst and no heaps mapped milliseconds apart.
+- **A new error 282 s in**, with the game at 24 fps (SPU thread and an SPU compiler near 98%, the PPU main thread
+  85%):
+
+      FATAL SIG: Network P2P Thread Thread terminated due to fatal error: sys_net get_last_error(is_blocking=0,
+      native_error=4): Unknown/illegal socket error (... sys_net_helpers.cpp:99, in 'convert_error') (errno=4=Interrupted system call)
+
+  The fatal-error path of v02.94 handled it: the app restarted to the game list and showed the error, with no
+  crash report in the PS4's error history. That is the first time that path ran for real.
+
+**Cause.** errno 4 is EINTR. The port's perf monitor signals every thread every 5 s (SIGUSR2,
+port/ps4_sampler.cpp). The handler is installed with SA_RESTART, but the kernel never restarts `poll()`, and
+RPCS3's P2P thread waits in `poll(fds, n, 1)` all the time once a game opens a P2P port. `convert_error` has no case
+for EINTR ("TODO: We don't currently support EFAULT or EINTR") and throws. Desktop RPCS3 sends its threads no such
+signal, so upstream never meets it. Any game that opens a P2P port (online or local multiplayer code, often
+started without the player asking) was exposed, a few seconds to minutes after the port opened.
+
+**Fixed in v03.01** (emulator tree 8c69cff46). On the PS4, `convert_error` turns EINTR into "would block"
+(`SYS_NET_EWOULDBLOCK`): a non-blocking call reports it to the game, which tries again; a blocking one returns to
+RPCS3's poll thread, which is how it waits on sockets anyway. The P2P thread's `poll()` polls again on EINTR
+without logging an error. Package md5 8a1cb2b0905f2f262241f5e03afd78ba, executable
+45eb58a6e40a47b2f039e4aab6bb98f6, on both consoles in place of v03.00's. Only `convert_error` and the P2P thread
+lost their profile (neither is hot). **Not run on a console.**
