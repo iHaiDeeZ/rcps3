@@ -2072,5 +2072,24 @@ the boot fails, Big Picture stays). `ab_setting.py` ends with it. The remote com
 
 State on 2026-12-01: both fixes and the two hook commands are built as the test executable (`rpcs3-t94`, profile-
 guided + ThinLTO; the functions that lost their profile through the change are `fs::file`'s constructor,
-`fs::is_optical_raw_device`, the syscall and the remote command handler - none of them hot). Nothing of it has run
-on a console yet.
+`fs::is_optical_raw_device`, the syscall and the remote command handler - none of them hot).
+
+**v02.94 is the package with both fixes** (2026-12-01; 120,127,488 bytes, md5 b369cdb391052e561b9dd79f5f3c2d16, its
+executable 1dd59b3a0f346c90183bca011683c401; in `/data/pkg` on both consoles in place of v02.93's, put there by
+`tools/push_pkg.py`, which reads the upload back and compares it before the package gets its name). It is the
+normal build folder's build (profile-guided + ThinLTO) of the test executable's source plus one line: the game list
+removes an empty `last-error.txt` - the one this crash left would have stayed for good, and the Boost Mode tip
+keeps away while the file exists.
+
+**It was packaged without having run on a console**: offered the ten-minute check first (ASURA'S WRATH past the
+call, `menu`, `fatal-test`, all in a test executable), the user chose the package. What was checked is on the PC:
+the syscall calls ps4_random.c's `fill` and copies the bytes out, the three scans hold the bound (the thread's
+stack end from its TLS, else the page), each checked function makes the calls it makes in the test executable, and
+the segments are the same as the test executable's. So the first start of v02.94 on a console is the test. What to
+read after it: the boot trace's `random:` line (both `ok`), and in ASURA'S WRATH whether `cache/RPCS3.log` goes on
+after `sys_ss_random_number_generator` - the game stopped there 20 minutes into its first start, most of it
+compiling, and what comes after that call has never run on the PS4.
+
+Also new to an installed build with v02.94: the submit-cause counters and the `spu-wake-seq` switch (starts off;
+both ran on the base PS4 as a test executable on 2026-11-30), and the fix for Multithreaded RSX with frame
+generation together with the test settings' take-back at a stop (never run on a console).

@@ -241,6 +241,23 @@ folder is configured this way, and **v02.93 is that build** (package 120,127,488
 d984b0d01b880a9cf38ed596eaade4bb, on both consoles; one executable, no twin). Before it was packaged its executable
 ran Sonic's scene from `/data/rpcs3/exe`: 38.52 fps, as the `lto` test build (38.58), nothing alarming in the trace.
 
+**v02.94** (2026-12-01) is the same build of the newer source (package 120,127,488 bytes, md5
+b369cdb391052e561b9dd79f5f3c2d16; built in 138 s - 83 objects, the rest out of the ThinLTO cache). It was not run
+before it was packaged (docs/hook.md, the crash of 2026-12-01). The build log has 24 lines of functions without
+their profile; two were there in v02.93 (the remote control's command handler and `main`), the rest came with the
+changes since: `VKGSRender::flush_command_queue` (its busiest block ran 10.1 million times in the training run -
+the submit-cause counters), `spu_thread::push_snr` (4.0 million - the `spu-wake-seq` switch),
+`VKGSRender::on_access_violation` (277,000), `fs::file`'s constructor (125,000), `ps4_fg::submit` (108,000), the
+hook's command runner, and start-up code. The profile in use has 108.7 billion counts and calls a block hot from
+526,771 on: the busiest of the new ones is 0.009% of the counts. Nothing to train again for.
+
+**A folder keeps its configuration** (since 2026-12-01). `configure-rpcs3.sh` without a `-DPS4_LTO` argument used
+to take that for "no LTO" and configure the folder from scratch - `rebuild-rpcs3.sh`, which runs a bare configure,
+would have turned the normal folder into a plain build without a word. Now a missing argument means "as the folder
+is" (`-DPS4_LTO=` asks for none), `rebuild-rpcs3.sh` gives a new normal folder (its `clean`, or a first build) the
+shipping configuration when the profile is there and prints `PS4_PGO` / `PS4_LTO` after the build, and
+`package-rpcs3.sh` says which build it packages, with a note when it is not the profile-guided + ThinLTO one.
+
 ## The profile in use
 
 The dumps, all taken with v02.91, are in `out/pgo/raw/` of the repository folder (not in git): Tekken 6, inFamous,

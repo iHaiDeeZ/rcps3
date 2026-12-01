@@ -12,12 +12,24 @@ export PS4_SYSROOT="$SYSROOT"
 export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig"
 unset PKG_CONFIG_PATH
 # -DPS4_LTO=thin (link-time optimisation, docs/pgo.md) needs LLVM 21's linker and archiver in place of
-# PacBrew's LLVM 12 ones, which cannot read clang 21's bitcode
-TOOLS=()
+# PacBrew's LLVM 12 ones, which cannot read clang 21's bitcode.
+# Without a -DPS4_LTO argument the build folder keeps what it was configured with. The normal folder is the
+# profile-guided + ThinLTO build that ships, and a bare "configure-rpcs3.sh" (scripts/rebuild-rpcs3.sh runs one)
+# took the missing argument for "no LTO": it configured the folder from scratch, as a plain build - a package
+# built after that would have been a third slower without a word (found 2026-12-01, before it cost one).
+LTO=""
 case " $* " in
-    *" -DPS4_LTO=thin "*)
-        TOOLS=(-DCMAKE_LINKER=/usr/bin/ld.lld-21 -DCMAKE_AR=/usr/bin/llvm-ar-21 -DCMAKE_RANLIB=/usr/bin/llvm-ranlib-21) ;;
+    *" -DPS4_LTO=thin "*) LTO=thin ;;
+    *" -DPS4_LTO="*) LTO="" ;;
+    *)
+        if [ -f "$BUILD/CMakeCache.txt" ]; then
+            LTO="$(sed -n 's/^PS4_LTO:[A-Z]*=//p' "$BUILD/CMakeCache.txt")"
+        fi ;;
 esac
+TOOLS=()
+if [ "$LTO" = thin ]; then
+    TOOLS=(-DCMAKE_LINKER=/usr/bin/ld.lld-21 -DCMAKE_AR=/usr/bin/llvm-ar-21 -DCMAKE_RANLIB=/usr/bin/llvm-ranlib-21)
+fi
 # A build folder remembers its linker and archiver outside the cache (CMakeFiles/<version>/CMake*Compiler.cmake),
 # and that wins over -D: when they change, the folder is configured from scratch (its objects are rebuilt anyway).
 if [ -f "$BUILD/CMakeCache.txt" ]; then

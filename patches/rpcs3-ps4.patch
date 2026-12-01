@@ -16989,10 +16989,10 @@ index 000000000..eb3a2e72e
 +}
 diff --git a/rpcs3/ps4/ps4_firmware.cpp b/rpcs3/ps4/ps4_firmware.cpp
 new file mode 100644
-index 000000000..e079dc774
+index 000000000..5e26de464
 --- /dev/null
 +++ b/rpcs3/ps4/ps4_firmware.cpp
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,599 @@
 +// rpcs3: installing the PS3 firmware and packages from files put on the console (there is no file
 +// picker): /data/rpcs3/PS3UPDAT.PUP and /data/rpcs3/packages/*.pkg, at start.
 +// The firmware installation is RPCS3's (rpcs3qt/main_window.cpp HandlePupInstallation) without
@@ -17469,12 +17469,13 @@ index 000000000..e079dc774
 +		text = f.to_string();
 +	}
 +
++	fs::remove_file(path); // also an empty one: v02.93's fatal-error path crashed right after creating it
++
 +	if (text.empty())
 +	{
 +		return;
 +	}
 +
-+	fs::remove_file(path);
 +	std::thread([text]()
 +	{
 +		std::this_thread::sleep_for(std::chrono::seconds(3)); // Big Picture up first

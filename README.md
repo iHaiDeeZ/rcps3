@@ -42,3 +42,7 @@ RPCS3_VERSION=01.00 scripts/package-rpcs3.sh [upload]
 
 Run the scripts from WSL through `~/rpcs3` (the space in "PS4 Projects" breaks linker flags).
 `scripts/save-patch.sh "message"` commits the RPCS3 tree and exports `patches/rpcs3-ps4.patch`.
+The build that ships is profile-guided with ThinLTO (docs/pgo.md); `rebuild-rpcs3.sh` configures a new build
+folder that way once a profile exists, and `package-rpcs3.sh` says which build it packages.
+Where WSL does not reach the console, `python tools/push_pkg.py <console ip> out/rpcs3-vXX.YY.pkg` (on Windows)
+does the upload: into `/data/pkg`, read back and compared, the superseded rpcs3 package removed.

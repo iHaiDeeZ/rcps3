@@ -34,6 +34,13 @@ kind() {
         *) echo plain ;;
     esac
 }
+# Say which build goes into the package: the one that ships is profile-guided + ThinLTO (docs/pgo.md), and a
+# folder configured another way packages just as quietly.
+LTO_KIND="$(sed -n 's/^PS4_LTO:[A-Z]*=//p' "$BUILD/CMakeCache.txt" 2>/dev/null || true)"
+echo "packaging the $(kind "$BUILD")${LTO_KIND:++lto} build in $BUILD as v$VERSION" >&2
+if [ "$(kind "$BUILD")" != profile-guided ] || [ "$LTO_KIND" != thin ]; then
+    echo "NOTE: not the build that ships (profile-guided + ThinLTO) - fine for a test package, slower as a release" >&2
+fi
 cp "$HERE/../sce_sys/icon0.png" "$STAGE/sce_sys/"
 echo "$VERSION" > "$STAGE/version.txt"
 # RPCS3's per-game recommended settings (scripts/make-config-db.py), applied at boot as on desktop
