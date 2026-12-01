@@ -80,11 +80,21 @@ def to_menu(ip):
     PS4 like that (2026-11-30), and the app ended six minutes later with a crash report in the console's error
     history. v02.94 has the hook's "menu" for this; an older executable does not know it and is told to boot a path
     that does not exist instead, which also ends in the list (the app restarts, the boot fails, Big Picture stays).
-    Returns the version / build / game / state lines of "info" once the app is back; Lost when it is not."""
+    Returns the version / build / game / state lines of "info" once the app is back; Lost when it is not.
+    Nothing is sent when the app is at a game list already ("info": no game, state running - after a "quit" it is the
+    stopped game's ID and state stopped)."""
+    def brief(info):
+        return " | ".join(l for l in info.splitlines() if l.split(" ")[0] in ("version", "build", "game", "state"))
+
+    def at_list(info):
+        return bool(re.search(r"^game\s*$", info, re.M)) and bool(re.search(r"^state running", info, re.M))
+
     try:
-        before = _uptime(ip)[0]
+        before, info = _uptime(ip)
     except OSError:
-        before = None
+        before, info = None, ""
+    if at_list(info):
+        return brief(info)
     for line in ("menu", "boot /data/rpcs3/games/-"):
         try:
             s = socket.create_connection((ip, ps4hook.PORT), timeout=30)
@@ -105,12 +115,16 @@ def to_menu(ip):
             except OSError:
                 continue
             if up is not None and (before is None or up < before):  # a new process
-                time.sleep(10)  # (an older executable: the boot that fails, then the list)
-                try:
-                    info = _uptime(ip)[1]
-                except OSError:
-                    pass
-                return " | ".join(l for l in info.splitlines() if l.split(" ")[0] in ("version", "build", "game", "state"))
+                t1 = time.time()
+                while time.time() - t1 < 60:  # (an older executable: the boot that fails, then the list)
+                    time.sleep(4)
+                    try:
+                        info = _uptime(ip)[1]
+                    except OSError:
+                        continue
+                    if at_list(info):
+                        return brief(info)
+                raise Lost("the app restarted but is not at its game list: " + brief(info))
     raise Lost("the app did not go back to its game list")
 
 
